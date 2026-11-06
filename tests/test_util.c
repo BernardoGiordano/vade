@@ -185,6 +185,39 @@ static void test_log_error(void)
     test_home_end();
 }
 
+static void test_replace_and_one_line(void)
+{
+    static const struct {
+        const char *text, *name, *value, *want;
+    } replace[] = {
+        {"", "@X@", "v", NULL},
+        {"plain", "@X@", "v", "plain"},
+        {"@X@ and @X@", "@X@", "v", "v and v"},
+        {"a@X@b", "@X@", "", "ab"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(replace); k++) {
+        struct buf out = BUF_INIT;
+        buf_replace(replace[k].text, replace[k].name, replace[k].value, &out);
+        CHECK_STR(out.ptr, replace[k].want);
+        buf_free(&out);
+    }
+
+    static const struct {
+        const char *in;
+        size_t max;
+        const char *want;
+    } lines[] = {
+        {"short", 10, "short"},    {"a\nb\tc\rd", 10, "a b c d"}, {"exactly", 7, "exactly"},
+        {"too long", 3, "too..."}, {"caf\xc3\xa9", 4, "caf..."},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(lines); k++) {
+        struct buf out = BUF_INIT;
+        one_line(lines[k].in, lines[k].max, &out);
+        CHECK_STR(out.ptr, lines[k].want);
+        buf_free(&out);
+    }
+}
+
 void suite_util(void)
 {
     RUN(test_buf);
@@ -195,4 +228,5 @@ void suite_util(void)
     RUN(test_shell_quote);
     RUN(test_self_path);
     RUN(test_log_error);
+    RUN(test_replace_and_one_line);
 }

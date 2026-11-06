@@ -14,10 +14,12 @@ struct config {
     char *model_key_env; /* environment variable holding the API key */
     char *curl;          /* curl binary used for API calls */
     char *claude;        /* Claude Code binary the session-end hook runs */
+    char *digest_file;   /* where vade digest also writes its text; NULL if unset */
     long long model_max_tokens;
     long long model_timeout; /* seconds */
     int review;              /* write global entries without committing them */
     int project_review;      /* the same for project knowledge bases */
+    int digest_shell;        /* the first interactive shell of the week prints the digest */
 };
 
 /* The file vade init writes: every key, commented out, with its default. */

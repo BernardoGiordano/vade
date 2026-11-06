@@ -53,6 +53,9 @@ void hook_shell_capture(const char *line, const char *cwd, struct capture *c);
 /* The snippet for eval "$(vade shell-init <shell>)". Returns -1 for a shell vade does not know. */
 int hook_shell_init(const char *shell, const char *vade, struct buf *out);
 
+/* The line for that snippet that prints the digest in the first interactive shell of the week. */
+void hook_shell_digest(const char *vade, struct buf *out);
+
 /* What to add to Claude Code's settings.json, and the MCP command, for the vade at path vade. */
 int hook_claude_setup(sqlite3 *db, const char *vade, struct buf *out, struct buf *err);
 

@@ -93,6 +93,12 @@ void log_error(const char *who, const char *msg);
 /* s quoted for a POSIX shell; left bare when it needs no quoting. */
 void shell_quote(const char *s, struct buf *out);
 
+/* Copy text to out with every occurrence of name replaced by value. */
+void buf_replace(const char *text, const char *name, const char *value, struct buf *out);
+
+/* s on one line, cut to at most max bytes on a UTF-8 boundary with "..." after the cut. */
+void one_line(const char *s, size_t max, struct buf *out);
+
 /* Absolute path of this program from argv[0], searching PATH for a bare name; argv0 if not found.
  */
 void self_path(const char *argv0, struct buf *out);

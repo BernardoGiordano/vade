@@ -492,6 +492,99 @@ done:
     return rc;
 }
 
+/* Sweeping hand edits ------------------------------------------------------- */
+
+void author_sweep_free(struct author_sweep *s)
+{
+    strlist_free(&s->left);
+    memset(s, 0, sizeof *s);
+}
+
+/* <tool>/<slug>.md, the only place an entry can live. */
+static int is_entry_path(const char *rel)
+{
+    const char *slash = strchr(rel, '/');
+    size_t n = strlen(rel);
+    return slash && rel[0] != '.' && slash[1] != '.' && !strchr(slash + 1, '/') && n > 3 &&
+           strcmp(rel + n - 3, ".md") == 0;
+}
+
+static int sweep_entry(const struct kb *kb, const char *rel, int *scrubbed, struct buf *err)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT, clean = BUF_INIT, why = BUF_INIT;
+    struct entry e;
+    char *want = xstrndup(rel, strlen(rel) - 3);
+    int n = 0, rc = -1;
+    buf_printf(&path, "%s/%s", kb->root, rel);
+    if (access(path.ptr, F_OK) != 0) {
+        rc = 0; /* deleted: the commit records that */
+    } else if (read_file(path.ptr, ENTRY_MAX_SIZE, &text) != 0) {
+        buf_puts(&why, strerror(errno));
+    } else {
+        n = entry_scrub(text.ptr, &clean);
+        if (entry_parse(clean.ptr, &e, &why) == 0) {
+            if (entry_check(&e, &why) == 0) {
+                if (strcmp(e.id, want) != 0)
+                    buf_printf(&why, "id '%s' does not match the file's path", e.id);
+                else
+                    rc = 0;
+            }
+            entry_free(&e);
+        }
+        if (rc == 0 && n > 0 && write_file(path.ptr, clean.ptr, clean.len) != 0) {
+            buf_puts(&why, strerror(errno));
+            rc = -1;
+        }
+    }
+    if (rc == 0)
+        *scrubbed += n;
+    else
+        buf_printf(err, "%s%s: %s", err->len ? "\n" : "", rel, buf_str(&why));
+    free(want);
+    buf_free(&path);
+    buf_free(&text);
+    buf_free(&clean);
+    buf_free(&why);
+    return rc;
+}
+
+int author_sweep(struct author *a, struct kb *kb, struct author_sweep *s, struct buf *warn,
+                 struct buf *err)
+{
+    struct strlist changed = STRLIST_INIT, paths = STRLIST_INIT;
+    struct buf msg = BUF_INIT;
+    memset(s, 0, sizeof *s);
+    s->review = kb->project ? a->review_project : a->review_global;
+    int rc = kb_git_changed(kb->root, &changed, err);
+    for (size_t k = 0; rc == 0 && k < changed.n; k++) {
+        if (strcmp(changed.v[k], "index.tsv") == 0)
+            continue;
+        if (is_entry_path(changed.v[k])) {
+            s->entries++;
+            strlist_push(&paths, changed.v[k]);
+        } else {
+            strlist_push(&s->left, changed.v[k]);
+        }
+    }
+    for (size_t k = 0; rc == 0 && !s->review && k < paths.n; k++)
+        if (sweep_entry(kb, paths.v[k], &s->scrubbed, err) != 0)
+            rc = -1;
+    if (rc == 0 && !s->review) {
+        rc = kb_reindex(kb, warn, err);
+        strlist_push(&paths, "index.tsv");
+        if (s->entries)
+            buf_printf(&msg, "vade: sync %d entr%s", s->entries, s->entries == 1 ? "y" : "ies");
+        else
+            buf_puts(&msg, "vade: rebuild the index");
+        if (rc == 0)
+            rc = kb_commit(kb, (const char *const *)paths.v, paths.n, msg.ptr, &s->committed, err);
+    }
+    strlist_free(&changed);
+    strlist_free(&paths);
+    buf_free(&msg);
+    return rc;
+}
+
 /* Entry points ------------------------------------------------------------- */
 
 int author_documented(sqlite3 *db, const struct kbset *kbs, struct buf *err)

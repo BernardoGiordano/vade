@@ -67,5 +67,9 @@ void suite_draft(void);
 void suite_author(void);
 void suite_hook(void);
 void suite_mcp(void);
+void suite_digest(void);
+void suite_quiz(void);
+void suite_sync(void);
+void suite_complete(void);
 
 #endif

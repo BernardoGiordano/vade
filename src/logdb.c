@@ -30,6 +30,25 @@ static const char schema_v1[] =
     "CREATE INDEX IF NOT EXISTS invocations_fine ON invocations(fine);"
     "CREATE INDEX IF NOT EXISTS invocations_coarse ON invocations(coarse);";
 
+static const char schema_v2[] =
+    "CREATE TABLE IF NOT EXISTS opened ("
+    "  id TEXT    PRIMARY KEY,"
+    "  ts INTEGER NOT NULL" /* Unix milliseconds */
+    ") STRICT, WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS digests ("
+    "  week  TEXT PRIMARY KEY," /* ISO 8601, as in 2026-W45 */
+    "  shown INTEGER"           /* Unix milliseconds; NULL until first shown */
+    ") STRICT, WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS digest_picks ("
+    "  week    TEXT    NOT NULL REFERENCES digests(week) ON DELETE CASCADE,"
+    "  pos     INTEGER NOT NULL,"
+    "  id      TEXT    NOT NULL,"
+    "  fine    TEXT    NOT NULL,"
+    "  runs    INTEGER NOT NULL,"
+    "  example TEXT    NOT NULL," /* redacted */
+    "  PRIMARY KEY (week, pos)"
+    ") STRICT, WITHOUT ROWID;";
+
 static int fail(sqlite3 *db, struct buf *err, const char *what)
 {
     buf_printf(err, "%s: %s", what, db ? sqlite3_errmsg(db) : "no database");
@@ -75,10 +94,12 @@ static int migrate(sqlite3 *db, struct buf *err)
         return -1;
     if (user_version(db, &version, err) != 0)
         goto rollback;
-    if (version == 0) {
-        if (exec(db, schema_v1, err) != 0 || exec(db, "PRAGMA user_version = 1", err) != 0)
-            goto rollback;
-    }
+    if (version < 1 && exec(db, schema_v1, err) != 0)
+        goto rollback;
+    if (version < 2 && exec(db, schema_v2, err) != 0)
+        goto rollback;
+    if (exec(db, "PRAGMA user_version = 2", err) != 0)
+        goto rollback;
     return exec(db, "COMMIT", err);
 
 rollback:
@@ -370,4 +391,175 @@ int logdb_context(sqlite3 *db, const char *fine, struct sig_context *c, struct b
         return -1;
     }
     return 0;
+}
+
+int logdb_agent_uses(sqlite3 *db, long long since_ms, agent_use_fn fn, void *ud, struct buf *err)
+{
+    static const char sql[] =
+        "SELECT i.fine, MIN(i.tool), COUNT(*) AS n, MAX(c.ts) AS last,"
+        "  (SELECT i2.argv FROM invocations i2 JOIN captures c2 ON c2.id = i2.capture_id"
+        "    WHERE i2.fine = i.fine AND c2.agent != ?2 ORDER BY c2.ts DESC, c2.id DESC LIMIT 1),"
+        "  EXISTS (SELECT 1 FROM invocations i3 JOIN captures c3 ON c3.id = i3.capture_id"
+        "    WHERE i3.fine = i.fine AND c3.agent = ?2 AND COALESCE(c3.exit_code, 0) = 0)"
+        " FROM invocations i JOIN captures c ON c.id = i.capture_id"
+        " WHERE c.ts >= ?1 AND c.agent != ?2"
+        " GROUP BY i.fine"
+        " ORDER BY n DESC, last DESC, i.fine";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare agent uses");
+    sqlite3_bind_int64(st, 1, since_ms);
+    bind_text(st, 2, LOGDB_AGENT_USER);
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        struct agent_use u = {
+            col(st, 0),
+            col(st, 1),
+            sqlite3_column_int64(st, 2),
+            sqlite3_column_int64(st, 3),
+            col(st, 4),
+            sqlite3_column_int(st, 5),
+        };
+        if (fn(&u, ud)) {
+            rc = SQLITE_DONE;
+            break;
+        }
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "read agent uses");
+}
+
+void digest_picks_add(struct digest_picks *p, const char *id, const char *fine, const char *example,
+                      long long runs)
+{
+    struct digest_pick pick = {xstrdup(id), xstrdup(fine), xstrdup(example), runs};
+    VEC_PUSH(p->v, p->n, p->cap, pick);
+}
+
+void digest_picks_free(struct digest_picks *p)
+{
+    for (size_t k = 0; k < p->n; k++) {
+        free(p->v[k].id);
+        free(p->v[k].fine);
+        free(p->v[k].example);
+    }
+    free(p->v);
+    memset(p, 0, sizeof *p);
+}
+
+int logdb_digest_load(sqlite3 *db, const char *week, struct digest_picks *p, struct buf *err)
+{
+    static const char sql[] = "SELECT id, fine, example, runs FROM digest_picks"
+                              " WHERE week = ?1 ORDER BY pos";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare digest");
+    bind_text(st, 1, week);
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+        digest_picks_add(p, col(st, 0), col(st, 1), col(st, 2), sqlite3_column_int64(st, 3));
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "read digest");
+}
+
+int logdb_digest_store(sqlite3 *db, const char *week, const struct digest_picks *p, struct buf *err)
+{
+    sqlite3_stmt *wk = NULL, *ins = NULL;
+    if (exec(db, "BEGIN IMMEDIATE", err) != 0)
+        return -1;
+    if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO digests (week) VALUES (?1)", -1, &wk, NULL) !=
+            SQLITE_OK ||
+        sqlite3_prepare_v2(db,
+                           "INSERT OR IGNORE INTO digest_picks (week, pos, id, fine, runs, example)"
+                           " VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                           -1, &ins, NULL) != SQLITE_OK) {
+        fail(db, err, "prepare digest");
+        goto rollback;
+    }
+    bind_text(wk, 1, week);
+    if (sqlite3_step(wk) != SQLITE_DONE) {
+        fail(db, err, "store digest");
+        goto rollback;
+    }
+    for (size_t k = 0; k < p->n; k++) {
+        sqlite3_reset(ins);
+        bind_text(ins, 1, week);
+        sqlite3_bind_int64(ins, 2, (sqlite3_int64)k);
+        bind_text(ins, 3, p->v[k].id);
+        bind_text(ins, 4, p->v[k].fine);
+        sqlite3_bind_int64(ins, 5, p->v[k].runs);
+        bind_text(ins, 6, p->v[k].example);
+        if (sqlite3_step(ins) != SQLITE_DONE) {
+            fail(db, err, "store digest");
+            goto rollback;
+        }
+    }
+    sqlite3_finalize(wk);
+    sqlite3_finalize(ins);
+    return exec(db, "COMMIT", err);
+
+rollback:
+    sqlite3_finalize(wk);
+    sqlite3_finalize(ins);
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return -1;
+}
+
+int logdb_digest_seen(sqlite3 *db, struct strlist *ids, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT DISTINCT id FROM digest_picks", -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare digest history");
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+        strlist_push(ids, col(st, 0));
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "read digest history");
+}
+
+int logdb_digest_claim(sqlite3 *db, const char *week, long long ts_ms, int *claimed,
+                       struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    *claimed = 0;
+    if (sqlite3_prepare_v2(db, "UPDATE digests SET shown = ?2 WHERE week = ?1 AND shown IS NULL",
+                           -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare digest claim");
+    bind_text(st, 1, week);
+    sqlite3_bind_int64(st, 2, ts_ms);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE)
+        return fail(db, err, "claim digest");
+    *claimed = sqlite3_changes(db) > 0;
+    return 0;
+}
+
+int logdb_open_mark(sqlite3 *db, const char *id, long long ts_ms, struct buf *err)
+{
+    static const char sql[] = "INSERT INTO opened (id, ts) VALUES (?1, ?2)"
+                              " ON CONFLICT (id) DO UPDATE SET ts = MAX(ts, excluded.ts)";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare opened");
+    bind_text(st, 1, id);
+    sqlite3_bind_int64(st, 2, ts_ms);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "record opened");
+}
+
+int logdb_open_last(sqlite3 *db, const char *id, long long *ts_ms, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT ts FROM opened WHERE id = ?1", -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare opened");
+    bind_text(st, 1, id);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW)
+        *ts_ms = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return fail(db, err, "read opened");
+    return rc == SQLITE_ROW ? 0 : 1;
 }

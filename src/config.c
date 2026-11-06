@@ -30,7 +30,11 @@ const char config_template[] =
     "\n"
     "# Write entries without committing them, so you can review the diff first.\n"
     "# review = false\n"
-    "# project_review = true\n";
+    "# project_review = true\n"
+    "\n"
+    "# Where the weekly digest reaches you, besides `vade digest` itself.\n"
+    "# digest_file = \"~/vade-digest.md\"\n"
+    "# digest_shell = false   # print it in the first interactive shell of the week\n";
 
 void config_defaults(struct config *c)
 {
@@ -49,6 +53,7 @@ void config_free(struct config *c)
     free(c->model_key_env);
     free(c->curl);
     free(c->claude);
+    free(c->digest_file);
     memset(c, 0, sizeof *c);
 }
 
@@ -66,10 +71,12 @@ static const struct key keys[] = {
     KEY("model_key_env", TOML_STRING, model_key_env),
     KEY("curl", TOML_STRING, curl),
     KEY("claude", TOML_STRING, claude),
+    KEY("digest_file", TOML_STRING, digest_file),
     KEY("model_max_tokens", TOML_INT, model_max_tokens),
     KEY("model_timeout", TOML_INT, model_timeout),
     KEY("review", TOML_BOOL, review),
     KEY("project_review", TOML_BOOL, project_review),
+    KEY("digest_shell", TOML_BOOL, digest_shell),
 };
 
 static const char *type_name(enum toml_type t)

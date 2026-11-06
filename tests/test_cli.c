@@ -761,6 +761,317 @@ static void test_add_stream(void)
     test_home_end();
 }
 
+/* A capture one hour ago, in the digest's window. */
+static void capture_recent(const char *agent, const char *command, int code)
+{
+    struct buf json = BUF_INIT;
+    buf_printf(&json,
+               "{\"command\": \"%s\", \"agent\": \"%s\", \"exit_code\": %d, \"timestamp\": %lld}",
+               command, agent, code, (long long)time(NULL) - 3600);
+    struct result r = CLI(json.ptr, "capture");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    buf_free(&json);
+}
+
+static void test_digest_command(void)
+{
+    const char *home = test_home_begin();
+    struct result r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "run 'vade init'") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "digest", "--once");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    CHECK_STR(r.err, "");
+    result_free(&r);
+    r = CLI(NULL, "digest", "--frob");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade digest [--once]\n");
+    result_free(&r);
+
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "Nothing for this week") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "digest", "--once");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    result_free(&r);
+
+    capture_recent("claude-code", "git merge --no-ff main", 0);
+
+    /* VADE_DISABLE silences the shell's call, and consumes nothing. */
+    setenv("VADE_DISABLE", "1", 1);
+    r = CLI(NULL, "digest", "--once");
+    CHECK_STR(r.out, "");
+    result_free(&r);
+    unsetenv("VADE_DISABLE");
+
+    r = CLI(NULL, "digest", "--once");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "One operation agents ran lately") != NULL);
+    CHECK(strstr(r.out, "## git/merge-branch\n") != NULL);
+    CHECK(strstr(r.out, "- Command: `git merge --no-ff main`, run 1 time\n") != NULL);
+    CHECK(strstr(r.out, "- Flag: `--no-ff`\n") != NULL);
+    CHECK(strstr(r.out, "- Why: `--no-ff` keeps a merge commit.\n") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "digest", "--once");
+    CHECK_STR(r.out, "");
+    result_free(&r);
+
+    /* The week stays pinned: asking again shows the same picks, without rework. */
+    capture_recent("claude-code", "git merge --no-ff other", 0);
+    r = CLI(NULL, "digest");
+    CHECK(strstr(r.out, "run 1 time") != NULL);
+    result_free(&r);
+
+    /* digest_file receives the same text. */
+    struct buf cfg = BUF_INIT, want = BUF_INIT;
+    buf_printf(&cfg, "digest_file = \"%s/picks.md\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 0);
+    buf_printf(&want, "%s/picks.md", home);
+    char *written = test_slurp(want.ptr);
+    CHECK_STR(written, r.out);
+    free(written);
+    result_free(&r);
+
+    test_file("config.toml", "digest_file = \"relative.md\"\n");
+    r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "digest_file must be an absolute path: relative.md") != NULL);
+    result_free(&r);
+
+    char *saved = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    setenv("HOME", home, 1);
+    test_file("config.toml", "digest_file = \"~/tilde.md\"\n");
+    r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    buf_reset(&want);
+    buf_printf(&want, "%s/tilde.md", home);
+    written = test_slurp(want.ptr);
+    CHECK(written && strstr(written, "## git/merge-branch"));
+    free(written);
+    test_file("config.toml", "digest_file = \"~/missing/dir/x.md\"\n");
+    r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade digest: write ") != NULL);
+    result_free(&r);
+    if (saved)
+        setenv("HOME", saved, 1);
+    else
+        unsetenv("HOME");
+    free(saved);
+
+    buf_free(&cfg);
+    buf_free(&want);
+    test_home_end();
+}
+
+static const char stale_entry[] = "---\n"
+                                  "id: jq/raw-output\n"
+                                  "tools: [jq]\n"
+                                  "aliases: [print strings bare]\n"
+                                  "signatures: [jq::-r]\n"
+                                  "verified: 2020-01-01\n"
+                                  "---\n"
+                                  "## Goal\nPrint strings without quotes.\n\n"
+                                  "## Commands\njq -r .name\n\n"
+                                  "## Why these flags\n`-r` drops the quotes. Handy in pipes.\n\n"
+                                  "## Gotchas\nNone.\n";
+
+static void test_quiz_command(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "quiz");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "run 'vade init'") != NULL);
+    result_free(&r);
+    static const char *const bad[][3] = {
+        {"quiz", "-n", "0"}, {"quiz", "-n", "x"}, {"quiz", "-x", NULL}};
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        r = cli(NULL, (const char *const[]){"vade", bad[k][0], bad[k][1], bad[k][2], NULL});
+        CHECK_INT(r.rc, 2);
+        result_free(&r);
+    }
+
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(stale_entry, "add");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+
+    /* q stops before the answer and leaves the entry due. */
+    r = CLI("q\n", "quiz");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "1 of 1  jq/raw-output\n  jq -r .name\nWhat does `-r` do here?\n") != NULL);
+    CHECK(strstr(r.out, "drops the quotes") == NULL);
+    result_free(&r);
+
+    r = CLI("\n", "quiz", "-n", "2");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "\n`-r` drops the quotes. Handy in pipes.\n") != NULL);
+    result_free(&r);
+
+    /* The answer counts as reading the entry, so it is no longer due. */
+    r = CLI(NULL, "quiz");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "Nothing to ask") != NULL);
+    result_free(&r);
+    test_home_end();
+}
+
+static void test_lookup_marks_opened(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(stale_entry, "add");
+    result_free(&r);
+    r = CLI(NULL, "print", "strings", "bare");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "jq -r .name") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "quiz");
+    CHECK(strstr(r.out, "Nothing to ask") != NULL);
+    result_free(&r);
+    test_home_end();
+}
+
+static void test_sync_command(void)
+{
+    const char *home = test_home_begin();
+    struct result r = CLI(NULL, "sync");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "run 'vade init'") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "sync", "--frob");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade sync\n");
+    result_free(&r);
+
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(NULL, "sync");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "no remote: commits stay here") != NULL);
+    result_free(&r);
+
+    struct buf cmd = BUF_INIT;
+    buf_printf(
+        &cmd,
+        "git init -q --bare '%s/remote.git' && git -C '%s/kb' remote add origin '%s/remote.git'",
+        home, home, home);
+    CHECK_INT(system(cmd.ptr), 0);
+    test_file("kb/notes.txt", "scratch\n");
+    test_file("kb/jq/raw-output.md", stale_entry);
+    r = CLI(NULL, "sync");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "committed  1 entry\n") != NULL);
+    CHECK(strstr(r.out, "left       notes.txt;") != NULL);
+    CHECK(strstr(r.out, "pushed     3 commits to origin/") == NULL);
+    CHECK(strstr(r.out, "pushed     2 commits to origin/") != NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "sync");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "up to date with origin/") != NULL);
+    result_free(&r);
+
+    test_file("config.toml", "review = true\n");
+    test_file("kb/jq/select-field.md",
+              "---\nid: jq/select-field\ntools: [jq]\nsignatures: [jq]\n---\n## Goal\nG\n");
+    r = CLI(NULL, "sync");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "review     1 entry left uncommitted") != NULL);
+    result_free(&r);
+    test_file("config.toml", "");
+
+    /* A secret in an edit is scrubbed and reported; a broken entry stops the sync. */
+    test_file("kb/jq/select-field.md",
+              "---\nid: jq/select-field\ntools: [jq]\nsignatures: [jq]\n---\n## Goal\n"
+              "curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789'\n");
+    r = CLI(NULL, "sync");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.err, "vade sync: redacted ") != NULL);
+    result_free(&r);
+
+    test_file("kb/jq/bad.md", "not an entry\n");
+    r = CLI(NULL, "sync");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade sync: jq/bad.md: ") != NULL);
+    result_free(&r);
+    buf_free(&cmd);
+    test_home_end();
+}
+
+static void test_completion_command(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "completion", "bash");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "complete -o default -F _vade vade") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "completion", "fish");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "vade completion: no snippet for 'fish'; use zsh or bash\n");
+    result_free(&r);
+    r = CLI(NULL, "completion");
+    CHECK_INT(r.rc, 2);
+    result_free(&r);
+
+    r = CLI(NULL, "__complete", "ids");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    result_free(&r);
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    capture_recent("claude-code", "rg -l foo", 0);
+    capture_recent("claude-code", "git merge --no-ff main", 0);
+    r = CLI(NULL, "__complete", "ids");
+    CHECK_STR(r.out, "git/merge-branch\n");
+    result_free(&r);
+    r = CLI(NULL, "__complete", "sigs");
+    CHECK_STR(r.out, "rg::-l\n");
+    result_free(&r);
+    r = CLI(NULL, "__complete", "other");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    result_free(&r);
+    test_home_end();
+}
+
+static void test_shell_init_digest(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "shell-init", "zsh");
+    CHECK(strstr(r.out, "digest --once") == NULL);
+    result_free(&r);
+    test_file("config.toml", "digest_shell = true\n");
+    r = CLI(NULL, "shell-init", "zsh");
+    CHECK(strstr(r.out, "if [ -t 1 ]; then ") != NULL);
+    CHECK(strstr(r.out, " digest --once 2>/dev/null; fi\n") != NULL);
+    result_free(&r);
+
+    /* A broken config never stops the shell's own snippet. */
+    test_file("config.toml", "nonsense\n");
+    r = CLI(NULL, "shell-init", "bash");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "PROMPT_COMMAND=") != NULL);
+    result_free(&r);
+    test_home_end();
+}
+
 void suite_cli(void)
 {
     RUN(test_init_and_index);
@@ -776,4 +1087,10 @@ void suite_cli(void)
     RUN(test_shell_init_setup);
     RUN(test_mcp);
     RUN(test_add_stream);
+    RUN(test_digest_command);
+    RUN(test_quiz_command);
+    RUN(test_lookup_marks_opened);
+    RUN(test_sync_command);
+    RUN(test_completion_command);
+    RUN(test_shell_init_digest);
 }

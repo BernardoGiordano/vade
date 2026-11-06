@@ -336,3 +336,32 @@ void self_path(const char *argv0, struct buf *out)
     buf_free(&cand);
     buf_puts(out, argv0);
 }
+
+void buf_replace(const char *text, const char *name, const char *value, struct buf *out)
+{
+    size_t n = strlen(name);
+    for (const char *p = text; *p;) {
+        const char *at = strstr(p, name);
+        if (!at) {
+            buf_puts(out, p);
+            break;
+        }
+        buf_put(out, p, (size_t)(at - p));
+        buf_puts(out, value);
+        p = at + n;
+    }
+}
+
+void one_line(const char *s, size_t max, struct buf *out)
+{
+    size_t n = strlen(s);
+    if (n > max) {
+        n = max;
+        while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
+            n--;
+    }
+    for (size_t k = 0; k < n; k++)
+        buf_putc(out, strchr("\n\r\t", s[k]) ? ' ' : s[k]);
+    if (n < strlen(s))
+        buf_puts(out, "...");
+}

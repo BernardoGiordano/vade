@@ -134,6 +134,10 @@ int main(int argc, char *argv[])
     suite_author();
     suite_hook();
     suite_mcp();
+    suite_digest();
+    suite_quiz();
+    suite_sync();
+    suite_complete();
     suite_cli();
 
     printf("%d tests, %d failed\n", tests_run, tests_failed);

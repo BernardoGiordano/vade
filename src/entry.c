@@ -1,6 +1,7 @@
 #include "entry.h"
 
 #include "redact.h"
+#include "sig.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -726,6 +727,209 @@ char *entry_section(const char *body, const char *name)
     size_t n = (size_t)(end - start);
     trim(&start, &n);
     return xstrndup(start, n);
+}
+
+/* Teaching notes ------------------------------------------------------------- */
+
+/* Past the sentence that starts at s and the space after it. */
+static const char *sentence_end(const char *s)
+{
+    static const char *const abbreviations[] = {"e.g", "i.e", "etc", "vs"};
+    int tick = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '`')
+            tick = !tick;
+        if (tick || !strchr(".!?", *p) || (p[1] && !isspace((unsigned char)p[1])))
+            continue;
+        int abbreviated = 0;
+        for (size_t k = 0; k < ARRAY_LEN(abbreviations) && !abbreviated; k++) {
+            size_t n = strlen(abbreviations[k]);
+            abbreviated = (size_t)(p - s) >= n && strncasecmp(p - n, abbreviations[k], n) == 0 &&
+                          (p - n == s || !isalpha((unsigned char)(p - n)[-1]));
+        }
+        if (abbreviated)
+            continue;
+        for (p++; isspace((unsigned char)*p); p++)
+            ;
+        return p;
+    }
+    return s + strlen(s);
+}
+
+char *entry_sentences(const char *text, int count)
+{
+    const char *end = text;
+    for (int k = 0; k < count; k++)
+        end = sentence_end(end);
+    size_t n = (size_t)(end - text);
+    trim(&text, &n);
+    return xstrndup(text, n);
+}
+
+/* The paragraphs and list items of a section, outside code fences, each on one line. */
+static void section_blocks(const char *section, struct strlist *out)
+{
+    struct buf b = BUF_INIT;
+    struct line l;
+    const char *p = section;
+    int fence = 0;
+    while (next_line(&p, &l)) {
+        const char *s = l.s;
+        size_t n = l.n;
+        trim(&s, &n);
+        int code = fence || is_fence(&l);
+        int item = n > 2 && strchr("-*", s[0]) && s[1] == ' ';
+        fence ^= is_fence(&l);
+        if ((code || n == 0 || item) && b.len) {
+            strlist_push(out, b.ptr);
+            buf_reset(&b);
+        }
+        if (code || n == 0)
+            continue;
+        if (item) {
+            s += 2;
+            n -= 2;
+            trim(&s, &n);
+        }
+        if (b.len)
+            buf_putc(&b, ' ');
+        buf_put(&b, s, n);
+    }
+    if (b.len)
+        strlist_push(out, b.ptr);
+    buf_free(&b);
+}
+
+/*
+ * The first flag in block, copied to flag, and where it stands. With want,
+ * only a flag it lists counts. Without want, a flag inside a backtick span
+ * counts only as the span's first word.
+ */
+static const char *block_flag(const char *block, const struct strlist *want, char *flag, size_t cap)
+{
+    int tick = 0, first = 0;
+    const char *p = block;
+    while (*p) {
+        if (*p == '`') {
+            tick = !tick;
+            first = tick;
+            p++;
+            continue;
+        }
+        if (isspace((unsigned char)*p)) {
+            p++;
+            continue;
+        }
+        size_t n = strcspn(p, "` \t\r\n");
+        const char *w = p;
+        size_t wn = n;
+        while (wn && strchr("*_(\"'[", *w)) {
+            w++;
+            wn--;
+        }
+        while (wn && strchr(",.;:)*_\"'!?]", w[wn - 1]))
+            wn--;
+        char *word = xstrndup(w, wn);
+        int found = sig_flag(word, flag, cap) && (want ? strlist_has(want, flag) : !tick || first);
+        free(word);
+        if (found)
+            return p;
+        first = 0;
+        p += n;
+    }
+    return NULL;
+}
+
+/* The flags a fine signature lists: "tshark::-Y,-r" -> -Y, -r. */
+static void signature_flags(const char *fine, struct strlist *out)
+{
+    const char *colon = fine ? strchr(fine, ':') : NULL;
+    colon = colon ? strchr(colon + 1, ':') : NULL;
+    if (!colon)
+        return;
+    for (const char *p = colon + 1; *p;) {
+        size_t n = strcspn(p, ",");
+        char *flag = xstrndup(p, n);
+        strlist_push(out, flag);
+        free(flag);
+        p += n + (p[n] == ',');
+    }
+}
+
+void flag_note_free(struct flag_note *note)
+{
+    free(note->flag);
+    free(note->why);
+    memset(note, 0, sizeof *note);
+}
+
+int entry_flag_note(const char *body, const char *fine, struct flag_note *note)
+{
+    struct strlist blocks = STRLIST_INIT, want = STRLIST_INIT;
+    char *section = entry_section(body, "Why these flags");
+    char flag[64];
+    memset(note, 0, sizeof *note);
+    if (section)
+        section_blocks(section, &blocks);
+    signature_flags(fine, &want);
+    for (int pass = want.n ? 0 : 1; pass < 2 && !note->flag; pass++) {
+        for (size_t k = 0; k < blocks.n && !note->flag; k++) {
+            const char *start = blocks.v[k];
+            const char *hit = block_flag(start, pass == 0 ? &want : NULL, flag, sizeof flag);
+            if (!hit)
+                continue;
+            for (const char *next; (next = sentence_end(start)) <= hit;)
+                start = next;
+            note->flag = xstrdup(flag);
+            note->why = entry_sentences(start, 2);
+        }
+    }
+    strlist_free(&blocks);
+    strlist_free(&want);
+    free(section);
+    return note->flag ? 0 : 1;
+}
+
+/* Whether line holds flag as a word of its own, so -r does not match --rebase. */
+static int line_uses(const char *line, const char *flag)
+{
+    size_t n = strlen(flag);
+    for (const char *p = line; (p = strstr(p, flag)) != NULL; p++) {
+        int before = p == line || isspace((unsigned char)p[-1]) || strchr("'\"(", p[-1]);
+        int after = !p[n] || (!isalnum((unsigned char)p[n]) && p[n] != '-');
+        if (before && after)
+            return 1;
+    }
+    return 0;
+}
+
+char *entry_command(const char *body, const char *flag)
+{
+    char *section = entry_section(body, "Commands");
+    char *first = NULL, *match = NULL;
+    const char *p = section ? section : "";
+    struct line l;
+    while (!match && next_line(&p, &l)) {
+        const char *s = l.s;
+        size_t n = l.n;
+        trim(&s, &n);
+        if (n == 0 || is_fence(&l) || s[0] == '#')
+            continue;
+        char *text = xstrndup(s, n);
+        if (flag && line_uses(text, flag)) {
+            match = text;
+        } else if (!first) {
+            first = text;
+        } else {
+            free(text);
+        }
+    }
+    free(section);
+    if (match) {
+        free(first);
+        return match;
+    }
+    return first;
 }
 
 void entry_add_variation(struct entry *e, const char *text)

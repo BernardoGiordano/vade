@@ -56,6 +56,16 @@ void kb_entry_path(const struct kb *kb, const char *id, struct buf *path);
 int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const char *msg,
               int *committed, struct buf *err);
 
+/*
+ * Run git -C root args..., with args NULL-terminated. *status is git's exit
+ * code, and a nonzero one adds git's message to err. out may be NULL.
+ */
+int kb_git_run(const char *root, const char *const *args, int timeout_s, struct buf *out,
+               int *status, struct buf *err);
+
+/* Paths changed or untracked in root's work tree, relative to the repository's top. */
+int kb_git_changed(const char *root, struct strlist *paths, struct buf *err);
+
 int kb_git_init(const char *root, struct buf *err);
 int kb_git_clone(const char *url, const char *root, struct buf *err);
 

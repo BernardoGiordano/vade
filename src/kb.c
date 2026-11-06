@@ -327,11 +327,12 @@ int kb_write_entry(const struct kb *kb, const struct entry *e, struct buf *err)
 }
 
 /* Run git; *status is its exit code. A nonzero status adds git's message to err under what. */
-static int git(const char *const *args, const char *what, int *status, struct buf *err)
+static int git(const char *const *args, const char *what, int timeout_s, struct buf *out,
+               int *status, struct buf *err)
 {
     struct buf gout = BUF_INIT, gerr = BUF_INIT;
-    struct proc p = {args, NULL, 0, 0};
-    int rc = proc_run(&p, &gout, &gerr, status, err);
+    struct proc p = {args, NULL, 0, timeout_s};
+    int rc = proc_run(&p, out ? out : &gout, &gerr, status, err);
     if (rc == 0 && *status == 127) {
         buf_puts(err, "git is not installed");
         rc = -1;
@@ -360,7 +361,7 @@ static int git_paths(const char *root, const char *const *args, size_t nargs,
     for (size_t m = 0; m < npaths; m++)
         argv[k++] = paths[m];
     argv[k] = NULL;
-    int rc = git(argv, args[0], status, err);
+    int rc = git(argv, args[0], 0, NULL, status, err);
     free(argv);
     return rc;
 }
@@ -396,18 +397,48 @@ int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const cha
     return 0;
 }
 
+int kb_git_run(const char *root, const char *const *args, int timeout_s, struct buf *out,
+               int *status, struct buf *err)
+{
+    size_t n = 0;
+    while (args[n])
+        n++;
+    const char **argv = xreallocarray(NULL, n + 4, sizeof *argv);
+    argv[0] = "git";
+    argv[1] = "-C";
+    argv[2] = root;
+    for (size_t k = 0; k <= n; k++)
+        argv[k + 3] = args[k];
+    int rc = git(argv, args[0], timeout_s, out, status, err);
+    free(argv);
+    return rc;
+}
+
+int kb_git_changed(const char *root, struct strlist *paths, struct buf *err)
+{
+    static const char *const args[] = {
+        "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", NULL};
+    struct buf out = BUF_INIT;
+    int status;
+    int rc = kb_git_run(root, args, 0, &out, &status, err) == 0 && status == 0 ? 0 : -1;
+    for (size_t k = 0; rc == 0 && k + 3 < out.len; k += strlen(out.ptr + k) + 1)
+        strlist_push(paths, out.ptr + k + 3);
+    buf_free(&out);
+    return rc;
+}
+
 int kb_git_init(const char *root, struct buf *err)
 {
     const char *const argv[] = {"git", "init", "-q", root, NULL};
     int status;
-    return git(argv, "init", &status, err) == 0 && status == 0 ? 0 : -1;
+    return git(argv, "init", 0, NULL, &status, err) == 0 && status == 0 ? 0 : -1;
 }
 
 int kb_git_clone(const char *url, const char *root, struct buf *err)
 {
     const char *const argv[] = {"git", "clone", "-q", "--", url, root, NULL};
     int status;
-    return git(argv, "clone", &status, err) == 0 && status == 0 ? 0 : -1;
+    return git(argv, "clone", 0, NULL, &status, err) == 0 && status == 0 ? 0 : -1;
 }
 
 int kb_lock(int *fd, struct buf *err)

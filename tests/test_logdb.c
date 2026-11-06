@@ -233,6 +233,141 @@ static void test_context(void)
     buf_free(&err);
 }
 
+static void test_migrate_v1(void)
+{
+    const char *home = test_home_begin();
+    struct buf path = BUF_INIT, err = BUF_INIT;
+    sqlite3 *db;
+    buf_printf(&path, "%s/log.db", home);
+    CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
+    insert(db, 1000, "git status");
+    sqlite3_exec(db,
+                 "DROP TABLE digest_picks; DROP TABLE digests; DROP TABLE opened;"
+                 " PRAGMA user_version = 1",
+                 NULL, NULL, NULL);
+    sqlite3_close(db);
+
+    CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
+    CHECK_INT(count(db, "PRAGMA user_version"), LOGDB_SCHEMA_VERSION);
+    CHECK_INT(count(db, "SELECT COUNT(*) FROM captures"), 1);
+    CHECK_INT(count(db, "SELECT COUNT(*) FROM opened"), 0);
+    CHECK_INT(count(db, "SELECT COUNT(*) FROM digest_picks"), 0);
+    sqlite3_close(db);
+    buf_free(&path);
+    buf_free(&err);
+    test_home_end();
+}
+
+static void test_opened(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT;
+    long long ts = -1;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    CHECK_INT(logdb_open_last(db, "git/x", &ts, &err), 1);
+    CHECK_INT(ts, -1);
+    CHECK_INT(logdb_open_mark(db, "git/x", 500, &err), 0);
+    CHECK_INT(logdb_open_last(db, "git/x", &ts, &err), 0);
+    CHECK_INT(ts, 500);
+    CHECK_INT(logdb_open_mark(db, "git/x", 900, &err), 0);
+    CHECK_INT(logdb_open_mark(db, "git/x", 700, &err), 0);
+    CHECK_INT(logdb_open_last(db, "git/x", &ts, &err), 0);
+    CHECK_INT(ts, 900);
+    sqlite3_close(db);
+    buf_free(&err);
+}
+
+static int record_use(const struct agent_use *u, void *ud)
+{
+    buf_printf(ud, "%s %s %lld %lld [%s] %d\n", u->fine, u->tool, u->count, u->last_ms, u->example,
+               u->yours);
+    return 0;
+}
+
+static int stop_use(const struct agent_use *u, void *ud)
+{
+    (void)u;
+    (*(int *)ud)++;
+    return 1;
+}
+
+static void insert_agent(sqlite3 *db, long long ts, const char *agent, const char *cmd, int code)
+{
+    struct analysis a;
+    struct buf err = BUF_INIT;
+    analyze(cmd, &a);
+    struct log_row row = {ts, agent, NULL, NULL, a.redacted, 1, code};
+    CHECK_INT(logdb_insert(db, &row, &a, &err), 0);
+    analysis_free(&a);
+    buf_free(&err);
+}
+
+static void test_agent_uses(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT, rows = BUF_INIT;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    insert_agent(db, 50, "claude-code", "git merge --no-ff old", 0); /* before the window */
+    insert_agent(db, 100, "claude-code", "git merge --no-ff a", 0);
+    insert_agent(db, 200, "claude-code", "git merge --no-ff b", 0);
+    insert_agent(db, 300, "shim", "jq -r .x", 0);
+    insert_agent(db, 400, "claude-code", "rg -l foo", 0);
+    insert_agent(db, 500, LOGDB_AGENT_USER, "jq -r .y", 0);  /* the user knows this one */
+    insert_agent(db, 500, LOGDB_AGENT_USER, "rg -l bar", 1); /* but failed at this one */
+    insert_agent(db, 600, LOGDB_AGENT_USER, "make -j4", 0);  /* no agent ran this */
+    CHECK_INT(logdb_agent_uses(db, 100, record_use, &rows, &err), 0);
+    CHECK_STR(rows.ptr, "git:merge:--no-ff git 2 200 [git merge --no-ff b] 0\n"
+                        "rg::-l rg 1 400 [rg -l foo] 0\n"
+                        "jq::-r jq 1 300 [jq -r .x] 1\n");
+    int calls = 0;
+    CHECK_INT(logdb_agent_uses(db, 0, stop_use, &calls, &err), 0);
+    CHECK_INT(calls, 1);
+    sqlite3_close(db);
+    buf_free(&err);
+    buf_free(&rows);
+}
+
+static void test_digest_storage(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT;
+    struct digest_picks in = {NULL, 0, 0}, out = {NULL, 0, 0};
+    struct strlist seen = STRLIST_INIT;
+    int claimed = -1;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    CHECK_INT(logdb_digest_load(db, "2026-W45", &out, &err), 0);
+    CHECK_INT(out.n, 0);
+    CHECK_INT(logdb_digest_claim(db, "2026-W45", 1, &claimed, &err), 0);
+    CHECK_INT(claimed, 0);
+
+    digest_picks_add(&in, "git/a", "git:a:--x", "git a --x", 5);
+    digest_picks_add(&in, "git/b", "git:b", "git b", 2);
+    CHECK_INT(logdb_digest_store(db, "2026-W45", &in, &err), 0);
+    CHECK_INT(logdb_digest_store(db, "2026-W45", &in, &err), 0);
+    CHECK_INT(logdb_digest_load(db, "2026-W45", &out, &err), 0);
+    CHECK_INT(out.n, 2);
+    CHECK_STR(out.v[0].id, "git/a");
+    CHECK_STR(out.v[0].fine, "git:a:--x");
+    CHECK_STR(out.v[0].example, "git a --x");
+    CHECK_INT(out.v[0].runs, 5);
+    CHECK_STR(out.v[1].id, "git/b");
+
+    CHECK_INT(logdb_digest_claim(db, "2026-W45", 9, &claimed, &err), 0);
+    CHECK_INT(claimed, 1);
+    CHECK_INT(logdb_digest_claim(db, "2026-W45", 9, &claimed, &err), 0);
+    CHECK_INT(claimed, 0);
+
+    CHECK_INT(logdb_digest_seen(db, &seen, &err), 0);
+    CHECK_INT(seen.n, 2);
+    CHECK(strlist_has(&seen, "git/a") && strlist_has(&seen, "git/b"));
+
+    digest_picks_free(&in);
+    digest_picks_free(&out);
+    strlist_free(&seen);
+    sqlite3_close(db);
+    buf_free(&err);
+}
+
 void suite_logdb(void)
 {
     RUN(test_documented_and_session);
@@ -241,4 +376,8 @@ void suite_logdb(void)
     RUN(test_null_fields);
     RUN(test_error_paths);
     RUN(test_schema_version);
+    RUN(test_migrate_v1);
+    RUN(test_opened);
+    RUN(test_agent_uses);
+    RUN(test_digest_storage);
 }

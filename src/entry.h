@@ -71,6 +71,27 @@ void entry_drop_stray_fence(char *text);
 /* Redact secret-looking words in text. Returns how many were replaced. */
 int entry_scrub(const char *text, struct buf *out);
 
+/* The first count sentences of text. Dots inside backticks and in e.g. end no sentence. */
+char *entry_sentences(const char *text, int count);
+
+/* What an entry's Why these flags section says about one flag. */
+struct flag_note {
+    char *flag;
+    char *why; /* at most two sentences on one line, from the one that names the flag */
+};
+
+void flag_note_free(struct flag_note *note);
+
+/*
+ * Find the flag that carries the meaning: the first flag the section names
+ * that fine lists, else the section's first flag. The --graph in `git log
+ * --graph` counts only when fine lists it. Returns 1 when no flag qualifies.
+ */
+int entry_flag_note(const char *body, const char *fine, struct flag_note *note);
+
+/* The first line of the Commands section that uses flag, else its first line, or NULL. */
+char *entry_command(const char *body, const char *flag);
+
 /* tool/slug, with a lowercase hyphenated slug. */
 int entry_valid_id(const char *id);
 int entry_valid_tool(const char *tool);

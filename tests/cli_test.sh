@@ -309,4 +309,103 @@ printf 'tail -n 5 /dev/null\n' | "$VADE" hook shell --exit-code 0 --cwd /tmp
 wait_for "tail::-n"
 expect_has "$("$VADE" setup claude-code)" '"PostToolUseFailure": [' "setup claude-code"
 
+# Digest, quiz, sync, completion ------------------------------------------------
+
+# A home of their own: the sections above left a log full of other picks.
+BASE=$VADE_HOME
+trap 'rm -rf "$BASE"' EXIT
+VADE_HOME=$BASE/surface
+mkdir -p "$VADE_HOME"
+"$VADE" init >/dev/null
+
+# The digest picks what agents ran, and its first shell of the week prints it once.
+"$VADE" add >/dev/null <<'ENTRY'
+---
+id: tar/extract-archive
+tools: [tar]
+aliases: [unpack an archive]
+signatures: ["tar::-xzf"]
+verified: 2020-01-01
+---
+## Goal
+Unpack a gzipped archive.
+
+## Commands
+tar -xzf <archive>
+
+## Why these flags
+`-xzf` extracts, gunzips and names the file. The order of the letters matters for `-f`.
+
+## Gotchas
+Without `-C` it unpacks into the current directory.
+ENTRY
+now=$(date +%s)
+printf '{"command": "tar -xzf a.tgz", "agent": "claude-code", "exit_code": 0, "timestamp": %s}' \
+    "$((now - 3600))" | "$VADE" capture
+digest=$("$VADE" digest --once)
+expect_has "$digest" "## tar/extract-archive" "digest picks what the agent ran"
+expect_has "$digest" 'Flag: `-xzf`' "digest names the flag"
+expect_eq "$("$VADE" digest --once)" "" "digest --once prints once a week"
+expect_has "$("$VADE" digest)" "tar/extract-archive" "digest prints on request"
+
+printf 'digest_shell = true\n' > "$VADE_HOME/config.toml"
+expect_has "$("$VADE" shell-init zsh)" " digest --once 2>/dev/null; fi" "digest_shell adds the line"
+printf 'digest_file = "%s/digest.md"\n' "$VADE_HOME" > "$VADE_HOME/config.toml"
+"$VADE" digest >/dev/null
+expect_has "$(cat "$VADE_HOME/digest.md")" "tar/extract-archive" "digest_file receives it"
+rm -f "$VADE_HOME/config.toml"
+
+# Reading the digest counts as reading the entry, so the quiz waits a month for it.
+expect_not "$("$VADE" quiz </dev/null)" "tar/extract-archive" "a digest pick is not due"
+
+# Sync pushes to a remote, through a second home that receives it.
+git init -q --bare "$VADE_HOME/remote.git"
+git -C "$VADE_HOME/kb" remote add origin "$VADE_HOME/remote.git"
+expect_has "$("$VADE" sync)" "pushed " "sync pushes"
+expect_has "$("$VADE" sync)" "up to date with origin/" "sync again has nothing to do"
+HOME2="$VADE_HOME/second"
+mkdir -p "$HOME2"
+VADE_HOME="$HOME2" "$VADE" init "$VADE_HOME/remote.git" >/dev/null
+expect_has "$(VADE_HOME="$HOME2" "$VADE" unpack an archive)" "tar -xzf" "a clone reads what was pushed"
+
+# Completion, through the shells themselves.
+if command -v bash >/dev/null 2>&1; then
+    got=$(bash --norc -c '
+        eval "$("$1" completion bash)"
+        COMP_LINE="vade sy" COMP_POINT=7 COMP_CWORD=1 COMP_WORDS=(vade sy)
+        _vade; printf "%s\n" "${COMPREPLY[@]}"
+        COMP_LINE="vade tar/" COMP_POINT=9 COMP_CWORD=1 COMP_WORDS=(vade tar/)
+        _vade; printf "%s\n" "${COMPREPLY[@]}"
+        COMP_LINE="vade digest --" COMP_POINT=14 COMP_CWORD=2 COMP_WORDS=(vade digest --)
+        _vade; printf "%s\n" "${COMPREPLY[@]}"
+    ' sh "$VADE")
+    expect_eq "$got" "sync
+tar/extract-archive
+--once" "bash completes commands, ids and flags"
+
+    # A queued signature with a colon, and one that tries to run a command.
+    printf '{"command": "git rebase --autosquash main", "agent": "t"}' | "$VADE" capture
+    printf '%s' '{"command": "tool --$(touch owned)", "agent": "t"}' | "$VADE" capture
+    got=$(cd "$VADE_HOME" && bash --norc -c '
+        eval "$("$1" completion bash)"
+        COMP_LINE="vade write git:reb" COMP_POINT=18 COMP_CWORD=4 COMP_WORDS=(vade write git : reb)
+        _vade; printf "%s\n" "${COMPREPLY[@]}"
+        COMP_LINE="vade write " COMP_POINT=11 COMP_CWORD=2 COMP_WORDS=(vade write "")
+        _vade >/dev/null
+    ' sh "$VADE")
+    expect_eq "$got" "rebase:--autosquash" "bash strips what it will not replace"
+    [ ! -e "$VADE_HOME/owned" ] || fail "completion ran a command from the log"
+    ok
+fi
+if command -v zsh >/dev/null 2>&1; then
+    got=$(zsh -f -c '
+        autoload -Uz compinit && compinit -D -u
+        eval "$("$1" completion zsh)"
+        whence -w _vade
+        _vade_words digest
+    ' sh "$VADE")
+    expect_eq "$got" "_vade: function
+--once" "zsh loads the completion"
+fi
+
 echo "cli_test: $passed checks passed"

@@ -13,6 +13,7 @@
  *   author_signature  draft or enrich from what the log knows (vade write, vade why)
  *   author_add        store an entry written elsewhere, as by an agent (vade add)
  *   author_alias      teach an entry a phrasing that missed (vade <query>)
+ *   author_sweep      bring hand edits under the same rules (vade sync)
  */
 
 struct author {
@@ -52,6 +53,24 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
 int author_add(struct author *a, const char *text, struct author_result *r, struct buf *err);
 int author_alias(struct author *a, const struct kb *kb, const char *id, const char *alias,
                  struct author_result *r, struct buf *err);
+
+struct author_sweep {
+    int entries;         /* entry files that changed */
+    int scrubbed;        /* secret-looking words replaced */
+    int committed;       /* 0 when nothing needed committing or review holds it back */
+    int review;          /* review is on, so the changes were left alone */
+    struct strlist left; /* changed files that are not entries, which vade does not commit */
+};
+
+void author_sweep_free(struct author_sweep *s);
+
+/*
+ * Validate and scrub every entry file that changed in kb's work tree, rebuild
+ * the index and commit them. One invalid entry fails the sweep before anything
+ * is committed. With review on, changes stay as they are.
+ */
+int author_sweep(struct author *a, struct kb *kb, struct author_sweep *s, struct buf *warn,
+                 struct buf *err);
 
 /* Tell the log which signatures the visible knowledge bases document, so its queue skips them. */
 int author_documented(sqlite3 *db, const struct kbset *kbs, struct buf *err);

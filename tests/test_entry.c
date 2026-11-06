@@ -440,6 +440,101 @@ static void test_split(void)
     CHECK_STR(text, "## Goal\n```\ncode\n```\n");
 }
 
+static void test_sentences(void)
+{
+    static const struct {
+        const char *in;
+        int count;
+        const char *want;
+    } cases[] = {
+        {"One. Two. Three.", 2, "One. Two."},
+        {"One. Two. Three.", 1, "One."},
+        {"Only one", 2, "Only one"},
+        {"Ask! Why? Now.", 2, "Ask! Why?"},
+        {"Use `git log .` here. Next. Last.", 2, "Use `git log .` here. Next."},
+        {"Tools, e.g. git, i.e. this. Next. Last.", 2, "Tools, e.g. git, i.e. this. Next."},
+        {"Version 1.2 ships. Next. Last.", 2, "Version 1.2 ships. Next."},
+        {"", 2, ""},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        char *got = entry_sentences(cases[k].in, cases[k].count);
+        CHECK_STR(got, cases[k].want);
+        free(got);
+    }
+}
+
+static void test_flag_note(void)
+{
+    static const struct {
+        const char *why;
+        const char *fine;
+        const char *flag; /* NULL when no flag qualifies */
+        const char *text;
+    } cases[] = {
+        {"`--no-ff` keeps a merge commit. Without it the feature vanishes. Third.", NULL, "--no-ff",
+         "`--no-ff` keeps a merge commit. Without it the feature vanishes."},
+        {"First sentence. `-r` drops quotes. Then more. And more.", NULL, "-r",
+         "`-r` drops quotes. Then more."},
+        {"`-a` archives.\n\n`--delete` removes extras. It is dangerous.", "rsync::--delete,-a",
+         "-a", "`-a` archives."},
+        {"`-a` archives.\n\n`--delete` removes extras. It is dangerous.", "rsync::--delete",
+         "--delete", "`--delete` removes extras. It is dangerous."},
+        {"`-a` archives.", "rsync::--delete", "-a", "`-a` archives."},
+        {"Stays visible in `git log --graph` later. Nothing else.", NULL, NULL, NULL},
+        {"Stays visible in `git log --graph` later. Nothing else.", "git:log:--graph", "--graph",
+         "Stays visible in `git log --graph` later. Nothing else."},
+        {"- `--force`: overwrite.\n- `--dry-run`: only report.", "x::--dry-run", "--dry-run",
+         "`--dry-run`: only report."},
+        {"--bare forces it. **--mirror** implies that.", "git:clone:--mirror", "--mirror",
+         "**--mirror** implies that."},
+        {"Wrapped over\ntwo lines, `--color=auto` sets it.", NULL, "--color",
+         "Wrapped over two lines, `--color=auto` sets it."},
+        {"```\n--inside a fence\n```\nNo flag carries meaning.", NULL, NULL, NULL},
+        {"None carries meaning.", "git:status", NULL, NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf body = BUF_INIT;
+        struct flag_note note;
+        buf_printf(&body, "## Goal\nG\n\n## Why these flags\n%s\n\n## Gotchas\nX\n", cases[k].why);
+        int rc = entry_flag_note(body.ptr, cases[k].fine, &note);
+        CHECK_INT(rc, cases[k].flag ? 0 : 1);
+        CHECK_STR(note.flag, cases[k].flag);
+        CHECK_STR(note.why, cases[k].text);
+        flag_note_free(&note);
+        buf_free(&body);
+    }
+
+    struct flag_note none;
+    CHECK_INT(entry_flag_note("## Goal\nG\n", NULL, &none), 1);
+    flag_note_free(&none);
+}
+
+static void test_command(void)
+{
+    static const struct {
+        const char *commands;
+        const char *flag;
+        const char *want;
+    } cases[] = {
+        {"git merge --no-ff main\n", "--no-ff", "git merge --no-ff main"},
+        {"git fetch\ngit merge --no-ff main\n", "--no-ff", "git merge --no-ff main"},
+        {"git pull --rebase x\ngrep -r y\n", "-r", "grep -r y"},
+        {"git pull --rebase x\n", "-r", "git pull --rebase x"},
+        {"# a comment\n\n```sh\njq -r .a\n```\n", NULL, "jq -r .a"},
+        {"run it --color=auto\n", "--color", "run it --color=auto"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf body = BUF_INIT;
+        buf_printf(&body, "## Commands\n%s\n## Gotchas\nX\n", cases[k].commands);
+        char *got = entry_command(body.ptr, cases[k].flag);
+        CHECK_STR(got, cases[k].want);
+        free(got);
+        buf_free(&body);
+    }
+    CHECK(entry_command("## Goal\nG\n", NULL) == NULL);
+    CHECK(entry_command("## Commands\n\n## Gotchas\nG\n", "-x") == NULL);
+}
+
 void suite_entry(void)
 {
     RUN(test_parse);
@@ -452,4 +547,7 @@ void suite_entry(void)
     RUN(test_scrub);
     RUN(test_highlight);
     RUN(test_split);
+    RUN(test_sentences);
+    RUN(test_flag_note);
+    RUN(test_command);
 }

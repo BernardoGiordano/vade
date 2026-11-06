@@ -168,7 +168,7 @@ void hook_shell_capture(const char *line, const char *cwd, struct capture *c)
     memset(c, 0, sizeof *c);
     c->command = xstrndup(line, n);
     c->cwd = cwd ? xstrdup(cwd) : NULL;
-    c->agent = xstrdup("user");
+    c->agent = xstrdup(LOGDB_AGENT_USER);
     c->ts_ms = now_ms();
 }
 
@@ -225,22 +225,6 @@ static const char bash_init[] =
     "  PROMPT_COMMAND=\"__vade_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"\n"
     "fi\n";
 
-/* Copy text to out with every @NAME@ replaced by value. */
-static void fill(const char *text, const char *name, const char *value, struct buf *out)
-{
-    size_t n = strlen(name);
-    for (const char *p = text; *p;) {
-        const char *at = strstr(p, name);
-        if (!at) {
-            buf_puts(out, p);
-            break;
-        }
-        buf_put(out, p, (size_t)(at - p));
-        buf_puts(out, value);
-        p = at + n;
-    }
-}
-
 int hook_shell_init(const char *shell, const char *vade, struct buf *out)
 {
     const char *text = strcmp(shell, "zsh") == 0    ? zsh_init
@@ -250,9 +234,17 @@ int hook_shell_init(const char *shell, const char *vade, struct buf *out)
         return -1;
     struct buf q = BUF_INIT;
     shell_quote(vade, &q);
-    fill(text, "@VADE@", q.ptr, out);
+    buf_replace(text, "@VADE@", q.ptr, out);
     buf_free(&q);
     return 0;
+}
+
+void hook_shell_digest(const char *vade, struct buf *out)
+{
+    struct buf q = BUF_INIT;
+    shell_quote(vade, &q);
+    buf_printf(out, "if [ -t 1 ]; then %s digest --once 2>/dev/null; fi\n", q.ptr);
+    buf_free(&q);
 }
 
 /* Claude Code setup -------------------------------------------------------- */
@@ -295,8 +287,8 @@ int hook_claude_setup(sqlite3 *db, const char *vade, struct buf *out, struct buf
     if (sqlite3_prepare_v2(db, "SELECT json_quote(?1)", -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, cmd.ptr, -1, SQLITE_STATIC);
         if (sqlite3_step(st) == SQLITE_ROW) {
-            fill(claude_setup, "@CMD@", col(st, 0), &step);
-            fill(step.ptr, "@VADE@", path.ptr, out);
+            buf_replace(claude_setup, "@CMD@", col(st, 0), &step);
+            buf_replace(step.ptr, "@VADE@", path.ptr, out);
             rc = 0;
         }
     }
@@ -348,21 +340,6 @@ static const char agent_request[] =
     "operation, not its flags. Quote a signature that contains a comma, as in\n"
     "\"tshark::-Y,-r\". Never include secrets: write placeholders such as <token>,\n"
     "<host> or <branch>. If nothing is worth an entry, reply with only: NONE\n";
-
-/* s on one line, cut to at most max bytes without splitting a UTF-8 character. */
-static void one_line(const char *s, size_t max, struct buf *out)
-{
-    size_t n = strlen(s);
-    if (n > max) {
-        n = max;
-        while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
-            n--;
-    }
-    for (size_t k = 0; k < n; k++)
-        buf_putc(out, strchr("\n\r\t", s[k]) ? ' ' : s[k]);
-    if (n < strlen(s))
-        buf_puts(out, "...");
-}
 
 void hook_agent_prompt(const struct strlist *sigs, const struct strlist *examples, struct buf *out)
 {

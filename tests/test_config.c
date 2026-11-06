@@ -47,6 +47,8 @@ static void test_values(void)
     CHECK_INT(c.model_timeout, 120);
     CHECK_INT(c.review, 0);
     CHECK_INT(c.project_review, 1);
+    CHECK(c.digest_file == NULL);
+    CHECK_INT(c.digest_shell, 0);
     CHECK_INT(config_parse("model = 'openai:llama3.2'\nmodel_url = \"http://localhost:1/v1\"\n"
                            "model_key_env = \"K\"\ncurl = \"/opt/curl\"\nmodel_max_tokens = 100\n"
                            "model_timeout = 9\nreview = true\nproject_review = false\n"
@@ -58,10 +60,13 @@ static void test_values(void)
     CHECK_INT(config_parse("model = 'openai:llama3.2'\nmodel_url = \"http://localhost:1/v1\"\n"
                            "model_key_env = \"K\"\ncurl = \"/opt/curl\"\nmodel_max_tokens = 100\n"
                            "model_timeout = 9\nreview = true\nproject_review = false\n"
-                           "claude = \"/opt/claude\"\n",
+                           "claude = \"/opt/claude\"\n"
+                           "digest_file = \"~/d.md\"\ndigest_shell = true\n",
                            &c, &err),
               0);
     CHECK_STR(c.claude, "/opt/claude");
+    CHECK_STR(c.digest_file, "~/d.md");
+    CHECK_INT(c.digest_shell, 1);
     CHECK_STR(c.model, "openai:llama3.2");
     CHECK_STR(c.model_url, "http://localhost:1/v1");
     CHECK_STR(c.model_key_env, "K");
