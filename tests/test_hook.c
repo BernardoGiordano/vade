@@ -1,0 +1,450 @@
+#include "test.h"
+
+#include "hook.h"
+#include "kb.h"
+
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static sqlite3 *memdb(void)
+{
+    sqlite3 *db = NULL;
+    sqlite3_open(":memory:", &db);
+    return db;
+}
+
+#define BASH(event, extra)                                                                         \
+    "{\"session_id\": \"abc-1\", \"cwd\": \"/src/app\", \"hook_event_name\": \"" event "\","       \
+    " \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"make -j4 test\"" extra "}"
+
+static void test_claude_payloads(void)
+{
+    static const struct {
+        const char *payload;
+        enum hook_kind kind;
+        int has_exit;
+        int exit_code;
+    } cases[] = {
+        {BASH("PostToolUse",
+              "") ", \"tool_response\": {\"stdout\": \"ok\", \"interrupted\": false}}",
+         HOOK_CAPTURE, 1, 0},
+        {BASH("PostToolUse", "") "}", HOOK_CAPTURE, 1, 0},
+        {BASH("PostToolUse", ", \"run_in_background\": true") "}", HOOK_CAPTURE, 0, 0},
+        {BASH("PostToolUse", "") ", \"tool_response\": {\"interrupted\": true}}", HOOK_CAPTURE, 0,
+         0},
+        {BASH("PostToolUseFailure", "") ", \"error\": \"Exit code 2\\nmake: *** [test] Error 1\"}",
+         HOOK_CAPTURE, 1, 2},
+        {BASH("PostToolUseFailure", "") ", \"error\": \"Command timed out after 2m 0s\"}",
+         HOOK_CAPTURE, 0, 0},
+        {BASH("PostToolUseFailure", "") ", \"error\": \"Exit code 130\", \"is_interrupt\": true}",
+         HOOK_CAPTURE, 0, 0},
+        {BASH("PostToolUseFailure", "") ", \"error\": 7}", HOOK_CAPTURE, 0, 0},
+        {"{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Write\","
+         " \"tool_input\": {\"file_path\": \"/x\"}}",
+         HOOK_IGNORE, 0, 0},
+        {"{\"hook_event_name\": \"Stop\", \"session_id\": \"abc-1\"}", HOOK_IGNORE, 0, 0},
+    };
+    sqlite3 *db = memdb();
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct hook_action a;
+        struct buf err = BUF_INIT;
+        CHECK_INT(hook_claude_code(db, cases[k].payload, &a, &err), 0);
+        CHECK_INT(a.kind, cases[k].kind);
+        if (a.kind == HOOK_CAPTURE) {
+            CHECK_STR(a.capture.command, "make -j4 test");
+            CHECK_STR(a.capture.cwd, "/src/app");
+            CHECK_STR(a.capture.agent, "claude-code");
+            CHECK_STR(a.capture.session_id, "abc-1");
+            CHECK_INT(a.capture.has_exit, cases[k].has_exit);
+            CHECK_INT(a.capture.exit_code, cases[k].exit_code);
+        }
+        hook_action_free(&a);
+        buf_free(&err);
+    }
+    sqlite3_close(db);
+}
+
+static void test_claude_session_end(void)
+{
+    sqlite3 *db = memdb();
+    struct hook_action a;
+    struct buf err = BUF_INIT;
+    CHECK_INT(hook_claude_code(db,
+                               "{\"session_id\": \"9f1c-22\", \"cwd\": \"/src/app\","
+                               " \"hook_event_name\": \"SessionEnd\", \"reason\": \"other\"}",
+                               &a, &err),
+              0);
+    CHECK_INT(a.kind, HOOK_SESSION_END);
+    CHECK_STR(a.session_id, "9f1c-22");
+    CHECK_STR(a.cwd, "/src/app");
+    hook_action_free(&a);
+
+    CHECK_INT(hook_claude_code(db, "{\"session_id\": \"s\", \"hook_event_name\": \"SessionEnd\"}",
+                               &a, &err),
+              0);
+    CHECK(a.cwd == NULL);
+    hook_action_free(&a);
+    buf_free(&err);
+    sqlite3_close(db);
+}
+
+static void test_claude_errors(void)
+{
+    static const struct {
+        const char *payload, *err;
+    } cases[] = {
+        {"not json", "claude-code: the payload is not valid JSON"},
+        {"[1]", "claude-code: the payload must be a JSON object"},
+        {"{\"tool_name\": \"Bash\"}", "claude-code: the payload has no hook_event_name"},
+        {"{\"hook_event_name\": \"SessionEnd\"}",
+         "claude-code: SessionEnd carries no usable session_id"},
+        {"{\"hook_event_name\": \"SessionEnd\", \"session_id\": \"--resume\"}",
+         "claude-code: SessionEnd carries no usable session_id"},
+        {"{\"hook_event_name\": \"SessionEnd\", \"session_id\": 4}",
+         "claude-code: SessionEnd carries no usable session_id"},
+        {"{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {}}",
+         "capture: command must be a string"},
+        {"{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Bash\","
+         " \"tool_input\": {\"command\": \"ls\"}, \"cwd\": 3}",
+         "capture: cwd must be a string"},
+    };
+    sqlite3 *db = memdb();
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct hook_action a;
+        struct buf err = BUF_INIT;
+        CHECK_INT(hook_claude_code(db, cases[k].payload, &a, &err), -1);
+        CHECK_STR(err.ptr, cases[k].err);
+        CHECK(a.session_id == NULL && a.capture.command == NULL);
+        buf_free(&err);
+    }
+    sqlite3_close(db);
+}
+
+static void test_exit_code(void)
+{
+    static const struct {
+        const char *in;
+        int rc, code;
+    } cases[] = {
+        {"Exit code 1", 0, 1},
+        {"Exit code 127\ncommand not found", 0, 127},
+        {"Exit code 0\r\n", 0, 0},
+        {"Exit code -1", -1, 0},
+        {"Exit code 3x", -1, 0},
+        {"Exit code ", -1, 0},
+        {"Exit code 99999999999", -1, 0},
+        {"exit code 1", -1, 0},
+        {"Command timed out", -1, 0},
+        {NULL, -1, 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        int code = 0;
+        CHECK_INT(hook_exit_code(cases[k].in, &code), cases[k].rc);
+        CHECK_INT(code, cases[k].code);
+    }
+}
+
+static void test_valid_session(void)
+{
+    static const struct {
+        const char *id;
+        int ok;
+    } cases[] = {
+        {"0b1c6f3e-9a2d-4f1e-8c3b-2d4e5f6a7b8c", 1},
+        {"session_1.2", 1},
+        {"", 0},
+        {"-x", 0},
+        {"a b", 0},
+        {"a;rm", 0},
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+         "a"
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++)
+        CHECK_INT(hook_valid_session(cases[k].id), cases[k].ok);
+}
+
+static void test_shell_capture(void)
+{
+    static const struct {
+        const char *in, *want;
+    } cases[] = {
+        {"git status\n", "git status"},
+        {"git status\r\n", "git status"},
+        {"printf '%s\\n' 'a\nb'\n", "printf '%s\\n' 'a\nb'"},
+        {"ls", "ls"},
+        {"", ""},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct capture c;
+        hook_shell_capture(cases[k].in, k ? NULL : "/home", &c);
+        CHECK_STR(c.command, cases[k].want);
+        CHECK_STR(c.agent, "user");
+        CHECK_STR(c.cwd, k ? NULL : "/home");
+        CHECK(c.ts_ms > 0);
+        capture_free(&c);
+    }
+}
+
+static void test_shell_init(void)
+{
+    struct buf out = BUF_INIT;
+    CHECK_INT(hook_shell_init("zsh", "/usr/local/bin/vade", &out), 0);
+    CHECK(strstr(out.ptr, "add-zsh-hook preexec _vade_preexec") != NULL);
+    CHECK(strstr(out.ptr, "/usr/local/bin/vade hook shell --exit-code $rc") != NULL);
+    CHECK(strstr(out.ptr, "@VADE@") == NULL);
+    buf_reset(&out);
+
+    CHECK_INT(hook_shell_init("bash", "/opt/my tools/vade", &out), 0);
+    CHECK(strstr(out.ptr, "PROMPT_COMMAND=\"__vade_prompt") != NULL);
+    CHECK(strstr(out.ptr, "'/opt/my tools/vade' hook shell") != NULL);
+    buf_reset(&out);
+
+    CHECK_INT(hook_shell_init("fish", "vade", &out), -1);
+    CHECK_INT(out.len, 0);
+    buf_free(&out);
+}
+
+static void test_claude_setup(void)
+{
+    sqlite3 *db = memdb();
+    struct buf out = BUF_INIT, err = BUF_INIT;
+    CHECK_INT(hook_claude_setup(db, "/opt/it's/vade", &out, &err), 0);
+    CHECK(strstr(out.ptr, "\"command\": \"'/opt/it'\\\\''s/vade' hook claude-code\"") != NULL);
+    CHECK(strstr(out.ptr, "claude mcp add --scope user vade -- '/opt/it'\\''s/vade' mcp") != NULL);
+
+    /* The block between the first "{" line and the "}" line is valid JSON. */
+    const char *open = strstr(out.ptr, "\n{\n"), *close = strstr(out.ptr, "\n}\n");
+    CHECK(open && close && close > open);
+    if (open && close) {
+        char *json = xstrndup(open + 1, (size_t)(close + 2 - (open + 1)));
+        sqlite3_stmt *st = NULL;
+        sqlite3_prepare_v2(db,
+                           "SELECT json_valid(?1),"
+                           " json_extract(?1, '$.hooks.PostToolUseFailure[0].matcher'),"
+                           " json_type(?1, '$.hooks.SessionEnd[0].matcher')",
+                           -1, &st, NULL);
+        sqlite3_bind_text(st, 1, json, -1, SQLITE_STATIC);
+        CHECK_INT(sqlite3_step(st), SQLITE_ROW);
+        CHECK_INT(sqlite3_column_int(st, 0), 1);
+        CHECK_STR((const char *)sqlite3_column_text(st, 1), "Bash");
+        CHECK(sqlite3_column_type(st, 2) == SQLITE_NULL);
+        sqlite3_finalize(st);
+        free(json);
+    }
+    buf_free(&out);
+    buf_free(&err);
+    sqlite3_close(db);
+}
+
+static void test_agent_prompt(void)
+{
+    struct strlist sigs = STRLIST_INIT, examples = STRLIST_INIT;
+    struct buf out = BUF_INIT, long_cmd = BUF_INIT;
+    strlist_push(&sigs, "git:rebase:--autosquash,-i");
+    strlist_push(&examples, "git rebase -i --autosquash main");
+    strlist_push(&sigs, "tshark::-Y,-r");
+    buf_puts(&long_cmd, "tshark -r cap.pcap -Y 'line\none' ");
+    for (int i = 0; i < 100; i++)
+        buf_puts(&long_cmd, "\xc3\xa9");
+    strlist_push(&examples, long_cmd.ptr);
+    strlist_push(&sigs, "jq");
+
+    hook_agent_prompt(&sigs, &examples, &out);
+    CHECK(strstr(out.ptr, "  git:rebase:--autosquash,-i    git rebase -i --autosquash main\n") !=
+          NULL);
+    CHECK(strstr(out.ptr, "-Y 'line one' ") != NULL);
+    CHECK(strstr(out.ptr, "\xc3\xa9...\n") != NULL);
+    CHECK(strstr(out.ptr, "  jq    \n") != NULL);
+    CHECK(strstr(out.ptr, "reply with only: NONE") != NULL);
+    strlist_free(&sigs);
+    strlist_free(&examples);
+    buf_free(&out);
+    buf_free(&long_cmd);
+}
+
+/* Session-end authoring ------------------------------------------------------ */
+
+static const char agent_reply[] = "Here are the entries.\n"
+                                  "```markdown\n"
+                                  "---\n"
+                                  "id: make/parallel-test\n"
+                                  "tools: [make]\n"
+                                  "aliases: [run tests in parallel]\n"
+                                  "signatures: [\"make::-j\"]\n"
+                                  "---\n"
+                                  "## Goal\nRun the test target on four cores.\n\n"
+                                  "## Commands\nmake -j4 test\n\n"
+                                  "## Why these flags\n`-j4` runs four jobs.\n\n"
+                                  "## Gotchas\nOutput interleaves.\n"
+                                  "---\n"
+                                  "id: rsync/mirror-tree\n"
+                                  "tools: [rsync]\n"
+                                  "signatures: [\"rsync::-a,--delete\"]\n"
+                                  "---\n"
+                                  "## Goal\nMirror a tree.\n"
+                                  "```\n";
+
+static void capture_into_log(const char *command, const char *session)
+{
+    sqlite3 *db = NULL;
+    struct buf err = BUF_INIT;
+    struct capture c;
+    int stored = 0;
+    memset(&c, 0, sizeof c);
+    c.command = xstrdup(command);
+    c.agent = xstrdup("claude-code");
+    c.session_id = xstrdup(session);
+    c.ts_ms = now_ms();
+    CHECK_INT(capture_open(&db, &err), 0);
+    CHECK_INT(capture_store(db, &c, &stored, &err), 0);
+    sqlite3_close(db);
+    capture_free(&c);
+    buf_free(&err);
+}
+
+/* Run hook_session_end with its log in a file and return the log. */
+static char *session_end(const char *session, int agent, int *rc)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/session.log", getenv("VADE_HOME"));
+    FILE *log = fopen(path, "w");
+    *rc = hook_session_end(session, getenv("VADE_HOME"), agent, log);
+    fclose(log);
+    return test_slurp(path);
+}
+
+static void test_session_end(void)
+{
+    const char *home = test_home_begin();
+    struct buf cfg = BUF_INIT, kbroot = BUF_INIT, err = BUF_INIT;
+    int rc;
+
+    char *log = session_end("s1", 1, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "== ") != NULL && strstr(log, " session s1\n") != NULL);
+    CHECK(strstr(log, "no knowledge base yet") != NULL);
+    free(log);
+
+    buf_printf(&kbroot, "%s/kb", home);
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    CHECK_INT(kb_git_init(kbroot.ptr, &err), 0);
+    log = session_end("s1", 1, &rc);
+    CHECK(strstr(log, "nothing to write") != NULL);
+    free(log);
+
+    /* The fake claude records its arguments and replies with two entries, one broken. */
+    test_file("reply", agent_reply);
+    test_file("model", "#!/bin/sh\ncat > /dev/null\ncat \"$VADE_HOME/model.reply\"\n");
+    test_file("model.reply", "NO VARIATION\n");
+    chmod(test_file("claude", "#!/bin/sh\n"
+                              "printf '%s\\n' \"$@\" > \"$VADE_HOME/claude.argv\"\n"
+                              "echo \"disable=$VADE_DISABLE\" >> \"$VADE_HOME/claude.argv\"\n"
+                              "cat \"$VADE_HOME/reply\"\n"),
+          0755);
+    buf_printf(&cfg, "claude = \"%s/claude\"\n", home);
+    test_file("config.toml", cfg.ptr);
+
+    capture_into_log("make -j4 test", "s1");
+    capture_into_log("rsync -a --delete src/ dst/", "s1");
+    capture_into_log("cd /tmp", "s1");
+    capture_into_log("du -sh .", "other");
+
+    log = session_end("s1", 1, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "asking ") != NULL && strstr(log, "on 2 signatures") != NULL);
+    CHECK(strstr(log, "added      make/parallel-test") != NULL);
+    CHECK(strstr(log, "vade add: ") != NULL);
+    CHECK(strstr(log, "vade write skipped: no model is configured") != NULL);
+    free(log);
+    CHECK(access("kb/make/parallel-test.md", F_OK) == 0);
+    char *argv = test_slurp("claude.argv");
+    CHECK(argv && strstr(argv, "-p\n") && strstr(argv, "--resume\ns1\n--fork-session\n"));
+    CHECK(argv && strstr(argv, "--tools\n\n--strict-mcp-config\n"));
+    CHECK(argv && strstr(argv, "{\"disableAllHooks\":true}\n"));
+    CHECK(argv && strstr(argv, "rsync::--delete,-a    rsync -a") && !strstr(argv, "du -sh"));
+    CHECK(argv && strstr(argv, "disable=1\n"));
+    CHECK(getenv("VADE_DISABLE") == NULL);
+    free(argv);
+
+    /* Without the agent, vade write drafts what is left with the configured model. */
+    buf_reset(&cfg);
+    buf_printf(&cfg, "claude = \"%s/claude\"\nmodel = \"exec:'%s/model'\"\n", home, home);
+    test_file("config.toml", cfg.ptr);
+    unlink("claude.argv");
+    test_file("model.reply", "---\nid: rsync/mirror-tree\ntools: [rsync]\n---\n"
+                             "## Goal\nMirror a tree.\n\n## Commands\nrsync -a --delete <a> <b>\n\n"
+                             "## Why these flags\n`--delete` removes extras.\n\n"
+                             "## Gotchas\nA missing slash nests the tree.\n");
+    chmod("model", 0755);
+    log = session_end("s1", 0, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "created    rsync/mirror-tree") != NULL);
+    CHECK(strstr(log, "asking") == NULL);
+    free(log);
+    CHECK(access("claude.argv", F_OK) != 0);
+
+    /* A failing claude is reported, and vade write still runs. */
+    capture_into_log("tar -xzf a.tgz", "s2");
+    setenv("VADE_DISABLE", "0", 1);
+    test_file("claude", "#!/bin/sh\necho 'No conversation found; token "
+                        "ghp_abcdefghijklmnopqrstuvwxyz0123456789' >&2\nexit 1\n");
+    test_file("model.reply", "garbage\n");
+    log = session_end("s2", 1, &rc);
+    CHECK_INT(rc, -1);
+    CHECK(strstr(log, "exited with status 1: No conversation found") != NULL);
+    CHECK(strstr(log, "ghp_abcdef") == NULL);
+    CHECK(strstr(log, "vade: tar:") != NULL);
+    CHECK_STR(getenv("VADE_DISABLE"), "0");
+    unsetenv("VADE_DISABLE");
+    free(log);
+
+    /* NONE adds nothing; a missing binary is reported. */
+    test_file("claude", "#!/bin/sh\necho NONE\n");
+    test_file("model.reply", "NO VARIATION\n");
+    capture_into_log("curl -sSf https://example.com", "s3");
+    buf_reset(&cfg);
+    buf_printf(&cfg, "claude = \"%s/claude\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    log = session_end("s3", 1, &rc);
+    CHECK(strstr(log, "no entries: NONE") != NULL);
+    free(log);
+    test_file("config.toml", "claude = \"/nonexistent/claude\"\n");
+    log = session_end("s3", 1, &rc);
+    CHECK(strstr(log, "/nonexistent/claude exited with status 127") != NULL);
+    free(log);
+
+    test_file("config.toml", "bogus = 1\n");
+    log = session_end("s3", 1, &rc);
+    CHECK_INT(rc, -1);
+    CHECK(strstr(log, "unknown key 'bogus'") != NULL);
+    free(log);
+
+    FILE *f = fopen("session.log", "w");
+    CHECK_INT(hook_session_end("s3", "/nonexistent/dir", 0, f), -1);
+    fclose(f);
+    log = test_slurp("session.log");
+    CHECK(strstr(log, "cannot enter /nonexistent/dir") != NULL);
+    free(log);
+
+    buf_free(&cfg);
+    buf_free(&kbroot);
+    buf_free(&err);
+    test_home_end();
+}
+
+void suite_hook(void)
+{
+    RUN(test_claude_payloads);
+    RUN(test_claude_session_end);
+    RUN(test_claude_errors);
+    RUN(test_exit_code);
+    RUN(test_valid_session);
+    RUN(test_shell_capture);
+    RUN(test_shell_init);
+    RUN(test_claude_setup);
+    RUN(test_agent_prompt);
+    RUN(test_session_end);
+}

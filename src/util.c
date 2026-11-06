@@ -1,6 +1,8 @@
 #include "util.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -266,4 +268,71 @@ int write_file(const char *path, const char *data, size_t len)
     }
     buf_free(&tmp);
     return rc;
+}
+
+void log_error(const char *who, const char *msg)
+{
+    struct buf path = BUF_INIT, line = BUF_INIT;
+    if (vade_home(&path) == 0) {
+        buf_puts(&path, "/errors.log");
+        int fd = open(path.ptr, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            buf_printf(&line, "%lld %s: %s\n", now_ms(), who, msg);
+            ssize_t w = write(fd, line.ptr, line.len);
+            (void)w;
+            close(fd);
+        }
+    }
+    buf_free(&path);
+    buf_free(&line);
+}
+
+void shell_quote(const char *s, struct buf *out)
+{
+    size_t safe =
+        strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@%+=:,./_-");
+    if (*s && !s[safe]) {
+        buf_puts(out, s);
+        return;
+    }
+    buf_putc(out, '\'');
+    for (; *s; s++) {
+        if (*s == '\'')
+            buf_puts(out, "'\\''");
+        else
+            buf_putc(out, *s);
+    }
+    buf_putc(out, '\'');
+}
+
+static int resolve(const char *path, struct buf *out)
+{
+    char resolved[PATH_MAX];
+    if (access(path, X_OK) != 0 || !realpath(path, resolved))
+        return -1;
+    buf_puts(out, resolved);
+    return 0;
+}
+
+void self_path(const char *argv0, struct buf *out)
+{
+    if (strchr(argv0, '/')) {
+        if (resolve(argv0, out) != 0)
+            buf_puts(out, argv0);
+        return;
+    }
+    const char *path = getenv("PATH");
+    struct buf cand = BUF_INIT;
+    for (const char *p = path ? path : ""; *p;) {
+        size_t n = strcspn(p, ":");
+        buf_reset(&cand);
+        buf_printf(&cand, "%.*s/%s", (int)n, n ? p : ".", argv0);
+        if (resolve(cand.ptr, out) == 0) {
+            buf_free(&cand);
+            return;
+        }
+        p += n + (p[n] == ':');
+    }
+    buf_free(&cand);
+    buf_puts(out, argv0);
 }

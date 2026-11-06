@@ -25,4 +25,12 @@ struct proc {
 int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *status,
              struct buf *err);
 
+/*
+ * Fork a detached grandchild for work the caller must not wait on. It runs
+ * in its own session with /dev/null as stdin, stdout and stderr and no other
+ * inherited descriptors, so a caller waiting for EOF on a pipe sees it at
+ * once. Returns 0 in the grandchild, 1 in the caller and -1 when fork fails.
+ */
+int proc_detach(void);
+
 #endif

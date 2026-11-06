@@ -105,6 +105,8 @@ int main(int argc, char *argv[])
     unsetenv("VADE_AGENT");
     unsetenv("VADE_SESSION");
     unsetenv("NO_COLOR");
+    unsetenv("VADE_DISABLE");
+    unsetenv("CLAUDE_PROJECT_DIR");
 
     /* git must not read the developer's configuration, and needs an identity to commit. */
     setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
@@ -130,6 +132,8 @@ int main(int argc, char *argv[])
     suite_lookup();
     suite_draft();
     suite_author();
+    suite_hook();
+    suite_mcp();
     suite_cli();
 
     printf("%d tests, %d failed\n", tests_run, tests_failed);

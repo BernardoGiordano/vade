@@ -13,6 +13,7 @@ struct config {
     char *model_url;     /* endpoint override, as for a local OpenAI-compatible server */
     char *model_key_env; /* environment variable holding the API key */
     char *curl;          /* curl binary used for API calls */
+    char *claude;        /* Claude Code binary the session-end hook runs */
     long long model_max_tokens;
     long long model_timeout; /* seconds */
     int review;              /* write global entries without committing them */

@@ -87,4 +87,14 @@ int read_file(const char *path, size_t limit, struct buf *out);
 /* Replace path with data through a temporary file and rename. Returns -1 with errno set. */
 int write_file(const char *path, const char *data, size_t len);
 
+/* Append "<ms> who: msg" to $VADE_HOME/errors.log. For detached work with no terminal. */
+void log_error(const char *who, const char *msg);
+
+/* s quoted for a POSIX shell; left bare when it needs no quoting. */
+void shell_quote(const char *s, struct buf *out);
+
+/* Absolute path of this program from argv[0], searching PATH for a bare name; argv0 if not found.
+ */
+void self_path(const char *argv0, struct buf *out);
+
 #endif

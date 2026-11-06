@@ -53,6 +53,9 @@ int author_add(struct author *a, const char *text, struct author_result *r, stru
 int author_alias(struct author *a, const struct kb *kb, const char *id, const char *alias,
                  struct author_result *r, struct buf *err);
 
+/* Tell the log which signatures the visible knowledge bases document, so its queue skips them. */
+int author_documented(sqlite3 *db, const struct kbset *kbs, struct buf *err);
+
 /* Context for a command that is not in the log, as pasted into vade why. */
 void author_context_from(const char *fine, const char *coarse, const char *tool, const char *text,
                          struct sig_context *c);

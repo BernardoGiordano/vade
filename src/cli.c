@@ -6,15 +6,20 @@
 #include "config.h"
 #include "draft.h"
 #include "entry.h"
+#include "hook.h"
 #include "kb.h"
 #include "logdb.h"
 #include "lookup.h"
+#include "mcp.h"
+#include "proc.h"
 #include "sig.h"
 #include "util.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -45,6 +50,15 @@ static const char usage[] =
     "  capture                   log one capture, read as a JSON object on stdin\n"
     "  sig <command>             show how vade redacts and signs a command line\n"
     "\n"
+    "integrate:\n"
+    "  setup claude-code         print the Claude Code hooks and MCP command to install\n"
+    "  hook claude-code [--no-agent]\n"
+    "                            handle a Claude Code hook payload read on stdin\n"
+    "  hook shell [--exit-code N] [--cwd DIR] [--session ID]\n"
+    "                            log a command line typed at a shell, read on stdin\n"
+    "  shell-init zsh|bash       print the snippet that logs the commands you type\n"
+    "  mcp [--project DIR]       serve the knowledge base read-only over MCP on stdio\n"
+    "\n"
     "  help, version\n"
     "  -- <query>                look up a query that is also a command name\n"
     "\n"
@@ -53,7 +67,7 @@ static const char usage[] =
     "  VADE_SHELL                shell that vade-sh runs (default /bin/bash)\n"
     "  VADE_AGENT                agent name that vade-sh records (default shim)\n"
     "  VADE_SESSION              session id that vade-sh records\n"
-    "  VADE_DISABLE=1            vade-sh runs commands without capturing them\n"
+    "  VADE_DISABLE=1            vade-sh and vade hook capture nothing\n"
     "  NO_COLOR                  print entries without highlighting\n";
 
 static const char kb_readme[] =
@@ -130,21 +144,6 @@ static void format_time(long long ms, char *out, size_t cap)
         snprintf(out, cap, "?");
 }
 
-/* Tell the log which signatures the visible knowledge bases document. */
-static int load_documented(sqlite3 *db, const struct kbset *kbs, struct buf *err)
-{
-    struct view v;
-    struct strlist sigs = STRLIST_INIT;
-    kbset_view(kbs, &v);
-    for (size_t k = 0; k < v.n; k++)
-        for (size_t m = 0; m < v.v[k].e->signatures.n; m++)
-            strlist_add(&sigs, v.v[k].e->signatures.v[m]);
-    view_free(&v);
-    int rc = logdb_documented(db, &sigs, err);
-    strlist_free(&sigs);
-    return rc;
-}
-
 static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
 {
     struct rows rows = {NULL, 0, 0, 20};
@@ -173,7 +172,7 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
     if (rc == 0) {
         rc = capture_open(&db, &e);
         if (rc == 0)
-            rc = load_documented(db, &kbs, &e);
+            rc = author_documented(db, &kbs, &e);
         if (rc == 0)
             rc = logdb_queue(db, NULL, collect, &rows, &e);
         kbset_free(&kbs);
@@ -829,7 +828,7 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
     }
     if (rc == 0 && sigs.n == 0) {
         struct rows rows = {NULL, 0, 0, limit};
-        if (load_documented(db, &c.kbs, &e) != 0 ||
+        if (author_documented(db, &c.kbs, &e) != 0 ||
             logdb_queue(db, session, collect, &rows, &e) != 0) {
             fprintf(err, "vade: %s\n", e.ptr);
             rc = 1;
@@ -906,26 +905,242 @@ static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
 
     struct ctx c;
     struct kb *target = NULL;
-    rc = ctx_open(&c, err) == 0 && (target = ctx_target(&c, project, err)) != NULL &&
-                 ctx_lock(&c, err) == 0
-             ? 0
-             : 1;
-    if (rc == 0) {
+    int ready = ctx_open(&c, err) == 0 && (target = ctx_target(&c, project, err)) != NULL &&
+                ctx_lock(&c, err) == 0;
+    rc = ready ? 0 : 1;
+    /* A stream may hold several entries; a bad one does not stop the rest. */
+    struct strlist parts = STRLIST_INIT;
+    entry_split(text.ptr, &parts);
+    if (parts.n == 0)
+        strlist_push(&parts, text.ptr);
+    for (size_t k = 0; ready && k < parts.n; k++) {
         struct author a;
         struct author_result r;
+        buf_reset(&e);
         ctx_author(&c, target, &a);
-        if (author_add(&a, text.ptr, &r, &e) == 0) {
+        if (author_add(&a, parts.v[k], &r, &e) == 0) {
             report(&r, r.path, out, err);
             author_result_free(&r);
         } else {
-            fprintf(err, "vade add: %s\n", e.ptr);
+            if (parts.n > 1)
+                fprintf(err, "vade add: entry %zu: %s\n", k + 1, e.ptr);
+            else
+                fprintf(err, "vade add: %s\n", e.ptr);
             rc = 1;
         }
     }
+    strlist_free(&parts);
     ctx_close(&c);
     buf_free(&text);
     buf_free(&e);
     return rc;
+}
+
+/* vade hook ---------------------------------------------------------------- */
+
+static int disabled(void)
+{
+    const char *off = getenv("VADE_DISABLE");
+    return off && *off && strcmp(off, "0") != 0;
+}
+
+static FILE *authoring_log(void)
+{
+    struct buf path = BUF_INIT;
+    FILE *f = NULL;
+    if (vade_home(&path) == 0 && mkdir_p(path.ptr, 0700) == 0) {
+        buf_puts(&path, "/authoring.log");
+        int fd = open(path.ptr, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+        if (fd >= 0 && !(f = fdopen(fd, "a")))
+            close(fd);
+    }
+    buf_free(&path);
+    return f;
+}
+
+/* The detached half of vade hook claude-code. */
+static int hook_claude_work(const char *payload, int agent)
+{
+    struct hook_action a;
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    int stored = 0;
+    memset(&a, 0, sizeof a);
+    int rc = capture_open(&db, &e);
+    if (rc == 0)
+        rc = hook_claude_code(db, payload, &a, &e);
+    if (rc == 0 && a.kind == HOOK_CAPTURE)
+        rc = capture_store(db, &a.capture, &stored, &e);
+    sqlite3_close(db);
+    if (rc == 0 && a.kind == HOOK_SESSION_END) {
+        FILE *log = authoring_log();
+        rc = hook_session_end(a.session_id, a.cwd, agent, log ? log : stderr);
+        if (log)
+            fclose(log);
+        if (rc != 0)
+            buf_puts(&e, "session-end authoring failed; see authoring.log");
+    }
+    if (rc != 0)
+        log_error("vade hook claude-code", buf_str(&e));
+    hook_action_free(&a);
+    buf_free(&e);
+    return rc;
+}
+
+/* The detached half of vade hook shell. */
+static int hook_shell_work(const char *line, const char *cwd, const char *session, int has_exit,
+                           int code)
+{
+    struct capture c;
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    char here[PATH_MAX];
+    int stored = 0;
+    hook_shell_capture(line, cwd ? cwd : getcwd(here, sizeof here), &c);
+    c.session_id = session ? xstrdup(session) : NULL;
+    c.has_exit = has_exit;
+    c.exit_code = code;
+    int rc = capture_open(&db, &e);
+    if (rc == 0)
+        rc = capture_store(db, &c, &stored, &e);
+    if (rc != 0)
+        log_error("vade hook shell", buf_str(&e));
+    sqlite3_close(db);
+    capture_free(&c);
+    buf_free(&e);
+    return rc;
+}
+
+/*
+ * vade hook exits 0 whatever happens: Claude Code shows a hook's stderr to
+ * the model on exit 2, and a shell prompt must never stall or complain.
+ */
+static int cmd_hook(int argc, char *const argv[], FILE *in, FILE *err)
+{
+    const char *adapter = argc > 2 ? argv[2] : "";
+    int claude = strcmp(adapter, "claude-code") == 0, shell = strcmp(adapter, "shell") == 0;
+    int agent = 1, has_exit = 0, code = 0, bad = !claude && !shell;
+    const char *cwd = NULL, *session = NULL;
+    for (int i = 3; i < argc && !bad; i++) {
+        char *end;
+        if (claude && strcmp(argv[i], "--no-agent") == 0) {
+            agent = 0;
+        } else if (shell && strcmp(argv[i], "--exit-code") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], &end, 10);
+            bad = *end || end == argv[i] || v < 0 || v > INT_MAX;
+            has_exit = 1;
+            code = (int)v;
+        } else if (shell && strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
+            cwd = argv[++i];
+        } else if (shell && strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
+            session = argv[++i];
+        } else {
+            bad = 1;
+        }
+    }
+    if (bad) {
+        fputs("usage: vade hook claude-code [--no-agent]\n"
+              "       vade hook shell [--exit-code N] [--cwd DIR] [--session ID]\n",
+              err);
+        log_error("vade hook", "unknown adapter or argument");
+        return 0;
+    }
+
+    struct buf input = BUF_INIT;
+    if (read_all(in, HOOK_MAX_INPUT, &input) != 0) {
+        log_error("vade hook", "input unreadable or over 16 MiB");
+    } else if (!disabled()) {
+        int d = proc_detach();
+        if (d < 0)
+            log_error("vade hook", "cannot fork a detached process");
+        if (d == 0) {
+            int rc = claude ? hook_claude_work(input.ptr, agent)
+                            : hook_shell_work(input.ptr, cwd, session, has_exit, code);
+            buf_free(&input);
+            exit(rc == 0 ? 0 : 1);
+        }
+    }
+    buf_free(&input);
+    return 0;
+}
+
+/* vade shell-init, vade setup, vade mcp --------------------------------------- */
+
+static int cmd_shell_init(int argc, char *const argv[], FILE *out, FILE *err)
+{
+    if (argc != 3) {
+        fputs("usage: vade shell-init zsh|bash\n", err);
+        return 2;
+    }
+    struct buf self = BUF_INIT, text = BUF_INIT;
+    self_path(argv[0], &self);
+    int rc = hook_shell_init(argv[2], self.ptr, &text);
+    if (rc == 0)
+        fputs(text.ptr, out);
+    else
+        fprintf(err, "vade shell-init: no snippet for '%s'; use zsh or bash\n", argv[2]);
+    buf_free(&self);
+    buf_free(&text);
+    return rc == 0 ? 0 : 2;
+}
+
+static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
+{
+    if (argc != 3 || strcmp(argv[2], "claude-code") != 0) {
+        fputs("usage: vade setup claude-code\n", err);
+        return 2;
+    }
+    struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
+    sqlite3 *db = NULL;
+    self_path(argv[0], &self);
+    int rc = sqlite3_open(":memory:", &db) == SQLITE_OK ? 0 : -1;
+    if (rc == 0)
+        rc = hook_claude_setup(db, self.ptr, &text, &e);
+    if (rc == 0)
+        fputs(text.ptr, out);
+    else
+        fprintf(err, "vade setup: %s\n", e.len ? e.ptr : "cannot open SQLite");
+    sqlite3_close(db);
+    buf_free(&self);
+    buf_free(&text);
+    buf_free(&e);
+    return rc == 0 ? 0 : 1;
+}
+
+static int cmd_mcp(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+{
+    const char *project = NULL;
+    char cwd[PATH_MAX];
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--project") == 0 && i + 1 < argc && !project) {
+            project = argv[++i];
+        } else {
+            fputs("usage: vade mcp [--project DIR]\n", err);
+            return 2;
+        }
+    }
+
+    /* Claude Code names the project in the server's environment. */
+    const char *env = getenv("CLAUDE_PROJECT_DIR");
+    if (!project)
+        project = env && *env ? env : getcwd(cwd, sizeof cwd);
+
+    struct mcp m;
+    struct buf e = BUF_INIT;
+    if (mcp_open(&m, project, &e) != 0) {
+        fprintf(err, "vade mcp: %s\n", e.ptr);
+        buf_free(&e);
+        return 1;
+    }
+    struct sigaction ign, old;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ign, &old);
+    int rc = mcp_serve(&m, in, out);
+    sigaction(SIGPIPE, &old, NULL);
+    mcp_close(&m);
+    buf_free(&e);
+    return rc == 0 ? 0 : 1;
 }
 
 /* Dispatch ----------------------------------------------------------------- */
@@ -957,6 +1172,14 @@ int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         return cmd_write(argc, argv, out, err);
     if (strcmp(cmd, "add") == 0)
         return cmd_add(argc, argv, in, out, err);
+    if (strcmp(cmd, "hook") == 0)
+        return cmd_hook(argc, argv, in, err);
+    if (strcmp(cmd, "shell-init") == 0)
+        return cmd_shell_init(argc, argv, out, err);
+    if (strcmp(cmd, "setup") == 0)
+        return cmd_setup(argc, argv, out, err);
+    if (strcmp(cmd, "mcp") == 0)
+        return cmd_mcp(argc, argv, in, out, err);
     if (strcmp(cmd, "--") == 0)
         return cmd_query(argc, argv, 2, out, err);
     if (cmd[0] == '-') {

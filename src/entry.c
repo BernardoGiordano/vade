@@ -88,6 +88,80 @@ static int name_is(const char *name, size_t n, const char *want)
     return strlen(want) == n && strncasecmp(name, want, n) == 0;
 }
 
+/* Streams of entries --------------------------------------------------------- */
+
+void entry_drop_stray_fence(char *text)
+{
+    int fences = 0;
+    char *last = NULL;
+    for (char *p = text; *p;) {
+        char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        if (n >= 3 && strncmp(p, "```", 3) == 0) {
+            fences++;
+            last = p;
+        } else if (n > 0) {
+            last = NULL;
+        }
+        p += nl ? n + 1 : n;
+    }
+    if (last && fences % 2 == 1)
+        *last = '\0';
+}
+
+/* A frontmatter line: a lowercase key and a colon. */
+static int is_key_line(const struct line *l)
+{
+    size_t k = 0;
+    while (k < l->n && (islower((unsigned char)l->s[k]) || l->s[k] == '_'))
+        k++;
+    return k > 0 && k < l->n && l->s[k] == ':';
+}
+
+static void push_part(const char *s, size_t n, struct strlist *out)
+{
+    char *part = xstrndup(s, n);
+    entry_drop_stray_fence(part);
+    strlist_push(out, part);
+    free(part);
+}
+
+void entry_split(const char *text, struct strlist *out)
+{
+    enum { OUTSIDE, FRONT, BODY } state = OUTSIDE;
+    const char *start = text, *p = text;
+    int fenced = 0;
+    struct line l;
+    for (;;) {
+        const char *at = p;
+        if (!next_line(&p, &l))
+            break;
+        if (state == OUTSIDE) {
+            if (is_delim(&l)) {
+                start = at;
+                state = FRONT;
+            }
+        } else if (state == FRONT) {
+            if (is_delim(&l)) {
+                state = BODY;
+                fenced = 0;
+            }
+        } else if (is_fence(&l)) {
+            fenced = !fenced;
+        } else if (!fenced && is_delim(&l)) {
+            const char *q = p;
+            struct line next;
+            if (next_line(&q, &next) && is_key_line(&next)) {
+                push_part(start, (size_t)(at - start), out);
+                start = at;
+                state = FRONT;
+            }
+        }
+    }
+    if (state != OUTSIDE)
+        push_part(start, (size_t)(p - start), out);
+}
+
 /* Frontmatter parsing ------------------------------------------------------ */
 
 static int rest_is_comment(const char *s, size_t n)

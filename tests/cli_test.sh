@@ -10,7 +10,8 @@ SHIM="$BUILD/vade-sh"
 VADE_HOME=$(mktemp -d "${TMPDIR:-/tmp}/vade-cli.XXXXXX")
 TZ=UTC
 export VADE_HOME TZ
-unset VADE_SHELL VADE_AGENT VADE_SESSION VADE_DISABLE NO_COLOR ANTHROPIC_API_KEY
+unset VADE_SHELL VADE_AGENT VADE_SESSION VADE_DISABLE NO_COLOR ANTHROPIC_API_KEY \
+    CLAUDE_PROJECT_DIR
 trap 'rm -rf "$VADE_HOME"' EXIT
 
 # git must not read the developer's configuration, and needs an identity to commit.
@@ -194,5 +195,118 @@ ENTRY
 expect_has "$(cd "$VADE_HOME/app/src" && "$VADE" git merge x)" "merge queue" \
     "project entry shadows global"
 expect_has "$("$VADE" git merge x)" "branch's shape" "global entry outside the project"
+
+# Integrations ------------------------------------------------------------------
+
+# Waits up to 5 seconds for a file to contain a string.
+wait_file() {
+    i=0
+    while [ $i -lt 50 ]; do
+        if [ -f "$1" ] && grep -qF -- "$2" "$1"; then ok; return 0; fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    fail "'$2' never reached $1"
+}
+
+out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"cli-test","version":"1"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vade_lookup","arguments":{"query":"combine branches"}}}' \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vade_list","arguments":{"tool":"git"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vade_add","arguments":{}}}' \
+    | "$VADE" mcp)
+expect_eq "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 5 "mcp answers each request, no notification"
+expect_has "$out" '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"' "mcp initialize"
+expect_has "$out" '"id":2,"result":{"tools":[{"name":"vade_lookup"' "mcp tools/list"
+expect_has "$out" '"id":3,"result":{"content":[{"type":"text","text":"---\nid: git/merge-branch' \
+    "mcp vade_lookup"
+expect_has "$out" "\"text\":\"2 entries involve 'git':" "mcp vade_list"
+expect_has "$out" '"isError":false,"resultType":"complete"' "mcp stateless request"
+expect_has "$out" '"id":5,"error":{"code":-32602,"message":"Unknown tool: vade_add"}' \
+    "mcp is read-only"
+
+# Claude Code hook payloads land through the capture path, detached.
+printf '%s\n' '{"session_id":"cs1","cwd":"/src","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"rsync -a --delete src/ dst/"},"tool_response":{"stdout":"","stderr":"","interrupted":false}}' \
+    | "$VADE" hook claude-code
+printf '%s\n' '{"session_id":"cs1","cwd":"/src","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"make -j4 test"},"error":"Exit code 2\nmake: *** Error 1"}' \
+    | "$VADE" hook claude-code
+printf '%s\n' '{"session_id":"cs1","hook_event_name":"PostToolUse","tool_name":"Read","tool_input":{"file_path":"/etc/hosts"}}' \
+    | "$VADE" hook claude-code
+wait_for "rsync::--delete,-a"
+wait_for "make::-j"
+set +e; echo 'not json' | "$VADE" hook claude-code 2>/dev/null; rc=$?; set -e
+expect_eq "$rc" 0 "hook exits 0 on a bad payload"
+wait_file "$VADE_HOME/errors.log" "vade hook claude-code: claude-code: the payload is not valid JSON"
+
+# At session end a headless Claude Code run writes entries, then vade write drafts the rest.
+cat > "$VADE_HOME/claude" <<'SCRIPT'
+#!/bin/sh
+printf '%s\n' "$@" > "$VADE_HOME/claude.argv"
+cat <<'ENTRY'
+---
+id: make/parallel-test
+tools: [make]
+aliases: [run tests in parallel]
+signatures: ["make::-j"]
+---
+## Goal
+Run the test target on four cores.
+
+## Commands
+make -j4 test
+
+## Why these flags
+`-j4` runs four jobs at once.
+
+## Gotchas
+Output from the jobs interleaves.
+ENTRY
+SCRIPT
+chmod +x "$VADE_HOME/claude"
+cat > "$VADE_HOME/reply" <<'ENTRY'
+---
+id: rsync/mirror-tree
+tools: [rsync]
+aliases: [mirror a directory]
+---
+## Goal
+Make one tree an exact copy of another.
+
+## Commands
+rsync -a --delete <src>/ <dst>/
+
+## Why these flags
+`--delete` removes files the source no longer has.
+
+## Gotchas
+Without the trailing slash, rsync copies the directory into the target.
+ENTRY
+printf 'model = "exec:cat > /dev/null; cat %s/reply"\nclaude = "%s/claude"\n' \
+    "$VADE_HOME" "$VADE_HOME" > "$VADE_HOME/config.toml"
+printf '%s\n' "{\"session_id\":\"cs1\",\"cwd\":\"$VADE_HOME\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"prompt_input_exit\"}" \
+    | "$VADE" hook claude-code
+wait_file "$VADE_HOME/authoring.log" "created    rsync/mirror-tree"
+expect_has "$(cat "$VADE_HOME/authoring.log")" "added      make/parallel-test" \
+    "the agent's entry goes through vade add"
+expect_has "$(cat "$VADE_HOME/claude.argv")" "--resume
+cs1
+--fork-session" "the agent resumes the session"
+expect_has "$("$VADE" run tests in parallel)" "make -j4 test" "the agent's entry is found"
+expect_not "$("$VADE" new --all)" "rsync::" "the session's queue is drained"
+
+# The user's own shell, through the bash snippet in an interactive shell.
+expect_has "$("$VADE" shell-init zsh)" "add-zsh-hook preexec" "shell-init zsh"
+if command -v bash >/dev/null 2>&1; then
+    HISTFILE="$VADE_HOME/.bash_history" bash --norc -i >/dev/null 2>&1 <<SHELL
+eval "\$("$VADE" shell-init bash)"
+od -An -N1 /dev/zero >/dev/null
+SHELL
+    wait_for "od::-An,-N"
+fi
+printf 'tail -n 5 /dev/null\n' | "$VADE" hook shell --exit-code 0 --cwd /tmp
+wait_for "tail::-n"
+expect_has "$("$VADE" setup claude-code)" '"PostToolUseFailure": [' "setup claude-code"
 
 echo "cli_test: $passed checks passed"

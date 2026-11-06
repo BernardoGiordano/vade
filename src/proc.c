@@ -1,7 +1,9 @@
 #include "proc.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -147,4 +149,71 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
     if (!errout->ptr)
         buf_put(errout, "", 0);
     return rc;
+}
+
+/* The caller may wait for EOF on pipes it passed down, so drop every fd above stderr. */
+static void close_inherited_fds(void)
+{
+    int fds[1024];
+    size_t n = 0;
+    DIR *d = opendir("/dev/fd");
+    if (d) {
+        int self = dirfd(d);
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && n < ARRAY_LEN(fds)) {
+            long fd = strtol(e->d_name, NULL, 10);
+            if (fd > 2 && fd != self && fd < INT_MAX)
+                fds[n++] = (int)fd;
+        }
+        closedir(d);
+        for (size_t k = 0; k < n; k++)
+            close(fds[k]);
+        if (n < ARRAY_LEN(fds))
+            return;
+    }
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 65536)
+        max = 65536;
+    for (int fd = 3; fd < max; fd++)
+        close(fd);
+}
+
+static void detach_self(void)
+{
+    setsid();
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    int fd = open("/dev/null", O_RDWR);
+    if (fd >= 0) {
+        dup2(fd, STDIN_FILENO);
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > STDERR_FILENO)
+            close(fd);
+    }
+    close_inherited_fds();
+}
+
+int proc_detach(void)
+{
+    /* Buffered output must not be written twice, once by each process. */
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        /* The grandchild is reparented to init, so nobody has to reap it. */
+        pid_t g = fork();
+        if (g == 0) {
+            detach_self();
+            return 0;
+        }
+        _exit(g < 0 ? 1 : 0);
+    }
+    int ws = 0;
+    pid_t w;
+    while ((w = waitpid(pid, &ws, 0)) < 0 && errno == EINTR)
+        ;
+    return w == pid && WIFEXITED(ws) && WEXITSTATUS(ws) == 0 ? 1 : -1;
 }

@@ -65,5 +65,7 @@ void suite_kb(void);
 void suite_lookup(void);
 void suite_draft(void);
 void suite_author(void);
+void suite_hook(void);
+void suite_mcp(void);
 
 #endif

@@ -115,6 +115,76 @@ static void test_read_all(void)
     CHECK(now_ms() > 1700000000000LL);
 }
 
+static void test_shell_quote(void)
+{
+    static const struct {
+        const char *in, *want;
+    } cases[] = {
+        {"/usr/local/bin/vade", "/usr/local/bin/vade"},
+        {"a-b_c.d:e,f@g%h+i=j", "a-b_c.d:e,f@g%h+i=j"},
+        {"", "''"},
+        {"/opt/my tools/vade", "'/opt/my tools/vade'"},
+        {"it's", "'it'\\''s'"},
+        {"$HOME", "'$HOME'"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf b = BUF_INIT;
+        shell_quote(cases[k].in, &b);
+        CHECK_STR(b.ptr, cases[k].want);
+        buf_free(&b);
+    }
+}
+
+static void test_self_path(void)
+{
+    const char *home = test_home_begin();
+    struct buf b = BUF_INIT, want = BUF_INIT, path = BUF_INIT;
+    char real[1024];
+    char *saved = getenv("PATH") ? xstrdup(getenv("PATH")) : NULL;
+    chmod(test_file("bin/tool", "#!/bin/sh\n"), 0755);
+    test_file("bin/plain", "");
+    CHECK(realpath(home, real) != NULL);
+    buf_printf(&want, "%s/bin/tool", real);
+
+    self_path("./bin/tool", &b);
+    CHECK_STR(b.ptr, want.ptr);
+    buf_reset(&b);
+    self_path("./bin/missing", &b);
+    CHECK_STR(b.ptr, "./bin/missing");
+
+    buf_printf(&path, "/nonexistent::%s/bin", home);
+    setenv("PATH", path.ptr, 1);
+    buf_reset(&b);
+    self_path("tool", &b);
+    CHECK_STR(b.ptr, want.ptr);
+    buf_reset(&b);
+    self_path("plain", &b);
+    CHECK_STR(b.ptr, "plain");
+    unsetenv("PATH");
+    buf_reset(&b);
+    self_path("tool", &b);
+    CHECK_STR(b.ptr, "tool");
+
+    if (saved)
+        setenv("PATH", saved, 1);
+    free(saved);
+    buf_free(&b);
+    buf_free(&want);
+    buf_free(&path);
+    test_home_end();
+}
+
+static void test_log_error(void)
+{
+    test_home_begin();
+    log_error("vade hook", "first");
+    log_error("vade hook", "second");
+    char *text = test_slurp("errors.log");
+    CHECK(text && strstr(text, " vade hook: first\n") && strstr(text, " vade hook: second\n"));
+    free(text);
+    test_home_end();
+}
+
 void suite_util(void)
 {
     RUN(test_buf);
@@ -122,4 +192,7 @@ void suite_util(void)
     RUN(test_vade_home);
     RUN(test_mkdir_p);
     RUN(test_read_all);
+    RUN(test_shell_quote);
+    RUN(test_self_path);
+    RUN(test_log_error);
 }

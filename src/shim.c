@@ -1,17 +1,13 @@
 #include "shim.h"
 
 #include "capture.h"
+#include "proc.h"
 #include "sig.h"
 #include "util.h"
 
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 const char *shim_script(int argc, char *const argv[])
@@ -70,67 +66,6 @@ char **shim_argv(int argc, char *const argv[], const char *shell)
     return out;
 }
 
-/* The agent may wait for EOF on pipes it passed down, so drop every fd above stderr. */
-static void close_inherited_fds(void)
-{
-    int fds[1024];
-    size_t n = 0;
-    DIR *d = opendir("/dev/fd");
-    if (d) {
-        int self = dirfd(d);
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL && n < ARRAY_LEN(fds)) {
-            long fd = strtol(e->d_name, NULL, 10);
-            if (fd > 2 && fd != self && fd < INT_MAX)
-                fds[n++] = (int)fd;
-        }
-        closedir(d);
-        for (size_t k = 0; k < n; k++)
-            close(fds[k]);
-        if (n < ARRAY_LEN(fds))
-            return;
-    }
-    long max = sysconf(_SC_OPEN_MAX);
-    if (max < 0 || max > 65536)
-        max = 65536;
-    for (int fd = 3; fd < max; fd++)
-        close(fd);
-}
-
-static void detach(void)
-{
-    setsid();
-    signal(SIGHUP, SIG_IGN);
-    signal(SIGINT, SIG_IGN);
-    signal(SIGPIPE, SIG_IGN);
-    int fd = open("/dev/null", O_RDWR);
-    if (fd >= 0) {
-        dup2(fd, STDIN_FILENO);
-        dup2(fd, STDOUT_FILENO);
-        dup2(fd, STDERR_FILENO);
-        if (fd > STDERR_FILENO)
-            close(fd);
-    }
-    close_inherited_fds();
-}
-
-static void log_error(const char *msg)
-{
-    struct buf path = BUF_INIT, line = BUF_INIT;
-    if (vade_home(&path) == 0) {
-        buf_puts(&path, "/errors.log");
-        int fd = open(path.ptr, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            buf_printf(&line, "%lld vade-sh: %s\n", now_ms(), msg);
-            ssize_t w = write(fd, line.ptr, line.len);
-            (void)w;
-            close(fd);
-        }
-    }
-    buf_free(&path);
-    buf_free(&line);
-}
-
 int shim_capture(const char *script)
 {
     struct capture c;
@@ -151,7 +86,7 @@ int shim_capture(const char *script)
     if (rc == 0)
         rc = capture_store(db, &c, &stored, &err);
     if (rc != 0)
-        log_error(buf_str(&err));
+        log_error("vade-sh", buf_str(&err));
     sqlite3_close(db);
     capture_free(&c);
     buf_free(&err);
@@ -160,17 +95,6 @@ int shim_capture(const char *script)
 
 void shim_capture_async(const char *script)
 {
-    pid_t pid = fork();
-    if (pid < 0)
-        return;
-    if (pid == 0) {
-        /* The grandchild is reparented to init, so nobody has to reap it. */
-        if (fork() == 0) {
-            detach();
-            exit(shim_capture(script) == 0 ? 0 : 1);
-        }
-        _exit(0);
-    }
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
-        ;
+    if (proc_detach() == 0)
+        exit(shim_capture(script) == 0 ? 0 : 1);
 }

@@ -4,9 +4,11 @@
 #include "cli.h"
 #include "config.h"
 #include "entry.h"
+#include "hook.h"
 #include "sig.h"
 
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 struct result {
@@ -527,6 +529,238 @@ static void test_write_and_why(void)
     test_home_end();
 }
 
+/* Integrations ---------------------------------------------------------------- */
+
+static long long count(const char *sql)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    struct buf err = BUF_INIT;
+    long long n = -1;
+    if (capture_open(&db, &err) == 0 && sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW)
+        n = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    buf_free(&err);
+    return n;
+}
+
+/* Detached hooks land asynchronously; give one up to 15 seconds on a busy machine. */
+static long long wait_count(const char *sql, long long want)
+{
+    long long n = 0;
+    for (int i = 0; i < 300 && n != want; i++) {
+        struct timespec ts = {0, 50 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        n = count(sql);
+    }
+    return n;
+}
+
+static char *wait_file(const char *path, const char *needle)
+{
+    char *text = NULL;
+    for (int i = 0; i < 300; i++) {
+        free(text);
+        text = test_slurp(path);
+        if (text && strstr(text, needle))
+            break;
+        struct timespec ts = {0, 50 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    return text;
+}
+
+static void test_hook(void)
+{
+    test_home_begin();
+    static const char *const bad[][4] = {
+        {"hook", NULL},
+        {"hook", "cursor", NULL},
+        {"hook", "claude-code", "--exit-code", "1"},
+        {"hook", "shell", "--exit-code", "x"},
+        {"hook", "shell", "--no-agent", NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        struct result r = cli(
+            NULL, (const char *const[]){"vade", bad[k][0], bad[k][1], bad[k][2], bad[k][3], NULL});
+        CHECK_INT(r.rc, 0);
+        CHECK(strstr(r.err, "usage: vade hook claude-code") != NULL);
+        result_free(&r);
+    }
+    char *log = test_slurp("errors.log");
+    CHECK(log && strstr(log, "vade hook: unknown adapter or argument"));
+    free(log);
+
+    setenv("VADE_DISABLE", "1", 1);
+    struct result r = CLI("ls -1 /disabled\n", "hook", "shell");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    unsetenv("VADE_DISABLE");
+
+    r = CLI(
+        "{\"session_id\": \"s1\", \"cwd\": \"/src\", \"hook_event_name\": \"PostToolUseFailure\","
+        " \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"make -j4 test\"},"
+        " \"error\": \"Exit code 2\\nfailed\"}",
+        "hook", "claude-code");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    CHECK_STR(r.err, "");
+    result_free(&r);
+    CHECK_INT(wait_count("SELECT COUNT(*) FROM captures WHERE agent = 'claude-code' AND"
+                         " session_id = 's1' AND cwd = '/src' AND exit_code = 2",
+                         1),
+              1);
+
+    r = CLI("git log --oneline -3\n", "hook", "shell", "--exit-code", "141", "--cwd", "/w",
+            "--session", "tty1");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    CHECK_INT(wait_count("SELECT COUNT(*) FROM captures WHERE agent = 'user' AND exit_code = 141"
+                         " AND cwd = '/w' AND session_id = 'tty1' AND"
+                         " command = 'git log --oneline -3'",
+                         1),
+              1);
+    r = CLI("uname -m\n", "hook", "shell");
+    result_free(&r);
+    CHECK_INT(wait_count("SELECT COUNT(*) FROM captures WHERE command = 'uname -m' AND"
+                         " exit_code IS NULL AND cwd IS NOT NULL",
+                         1),
+              1);
+    CHECK_INT(count("SELECT COUNT(*) FROM captures WHERE command LIKE '%disabled%'"), 0);
+
+    /* Bad payloads and session ends report to the logs, never to the agent. */
+    r = CLI("{\"hook_event_name\": \"SessionEnd\"}", "hook", "claude-code");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    log = wait_file("errors.log", "SessionEnd carries no usable session_id");
+    CHECK(log && strstr(log, "vade hook claude-code: claude-code: SessionEnd"));
+    free(log);
+
+    r = CLI("{\"hook_event_name\": \"SessionEnd\", \"session_id\": \"s1\"}", "hook", "claude-code",
+            "--no-agent");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    log = wait_file("authoring.log", "no knowledge base yet");
+    CHECK(log && strstr(log, " session s1\n"));
+    free(log);
+
+    char *big = xmalloc(HOOK_MAX_INPUT + 2);
+    memset(big, ' ', HOOK_MAX_INPUT + 1);
+    big[HOOK_MAX_INPUT + 1] = '\0';
+    r = CLI(big, "hook", "claude-code");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    free(big);
+    log = test_slurp("errors.log");
+    CHECK(log && strstr(log, "vade hook: input unreadable or over 16 MiB"));
+    free(log);
+    test_home_end();
+}
+
+static void test_shell_init_setup(void)
+{
+    struct result r = CLI(NULL, "shell-init", "zsh");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "add-zsh-hook preexec _vade_preexec") != NULL);
+    CHECK(strstr(r.out, " hook shell --exit-code $rc") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "shell-init", "bash");
+    CHECK(strstr(r.out, "PROMPT_COMMAND=") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "shell-init", "fish");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "vade shell-init: no snippet for 'fish'; use zsh or bash\n");
+    result_free(&r);
+    r = CLI(NULL, "shell-init");
+    CHECK_INT(r.rc, 2);
+    result_free(&r);
+
+    r = CLI(NULL, "setup", "claude-code");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, " hook claude-code\"}]}") != NULL);
+    CHECK(strstr(r.out, "claude mcp add --scope user vade -- ") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "setup", "cursor");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade setup claude-code\n");
+    result_free(&r);
+}
+
+static void test_mcp(void)
+{
+    const char *home = test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+
+    static const char session[] =
+        "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\","
+        " \"params\": {\"protocolVersion\": \"2025-11-25\"}}\n"
+        "{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}\n"
+        "{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/call\", \"params\": {\"name\":"
+        " \"vade_lookup\", \"arguments\": {\"query\": \"git merge --no-ff x\"}}}\n";
+    r = CLI(session, "mcp");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":"
+                        "\"2025-11-25\"") != NULL);
+    CHECK(strstr(r.out, "\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"---\\nid:"
+                        " git/merge-branch") != NULL);
+    result_free(&r);
+
+    /* The project comes from --project, then $CLAUDE_PROJECT_DIR, then the working directory. */
+    test_file("app/.vade/kb/git/merge-branch.md",
+              "---\nid: git/merge-branch\ntools: [git]\nsignatures: [git:merge]\n---\n"
+              "## Goal\nProject way.\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nG\n");
+    static const char lookup[] =
+        "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\":"
+        " \"vade_lookup\", \"arguments\": {\"query\": \"git:merge\"}}}\n";
+    struct buf app = BUF_INIT;
+    buf_printf(&app, "%s/app", home);
+    r = CLI(lookup, "mcp", "--project", app.ptr);
+    CHECK(strstr(r.out, "Project way.") != NULL);
+    result_free(&r);
+    setenv("CLAUDE_PROJECT_DIR", app.ptr, 1);
+    r = CLI(lookup, "mcp");
+    CHECK(strstr(r.out, "Project way.") != NULL);
+    result_free(&r);
+    unsetenv("CLAUDE_PROJECT_DIR");
+    r = CLI(lookup, "mcp");
+    CHECK(strstr(r.out, "Project way.") == NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "mcp", "--frob");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade mcp [--project DIR]\n");
+    result_free(&r);
+    buf_free(&app);
+    test_home_end();
+}
+
+static void test_add_stream(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    static const char stream[] = "Two entries follow.\n"
+                                 "---\nid: jq/select-field\ntools: [jq]\nsignatures: [jq]\n---\n"
+                                 "## Goal\nPick a field.\n## Commands\njq .a\n"
+                                 "## Why these flags\nNone.\n## Gotchas\nQuote the filter.\n"
+                                 "---\nid: Bad Id\ntools: [jq]\nsignatures: [jq]\n---\n## Goal\nx\n"
+                                 "---\nid: jq/raw-output\ntools: [jq]\nsignatures: [jq::-r]\n---\n"
+                                 "## Goal\nPrint strings bare.\n## Commands\njq -r .a\n"
+                                 "## Why these flags\n`-r` drops quotes.\n## Gotchas\nNone.\n";
+    r = CLI(stream, "add");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "added      jq/select-field") != NULL);
+    CHECK(strstr(r.out, "added      jq/raw-output") != NULL);
+    CHECK(strstr(r.err, "vade add: entry 2: id 'Bad Id'") != NULL);
+    result_free(&r);
+    test_home_end();
+}
+
 void suite_cli(void)
 {
     RUN(test_init_and_index);
@@ -538,4 +772,8 @@ void suite_cli(void)
     RUN(test_capture_and_new);
     RUN(test_examples);
     RUN(test_error_paths);
+    RUN(test_hook);
+    RUN(test_shell_init_setup);
+    RUN(test_mcp);
+    RUN(test_add_stream);
 }

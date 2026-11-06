@@ -25,6 +25,9 @@ const char config_template[] =
     "# model_timeout = 120\n"
     "# curl = \"curl\"\n"
     "\n"
+    "# The Claude Code binary that writes entries when a Claude Code session ends.\n"
+    "# claude = \"claude\"\n"
+    "\n"
     "# Write entries without committing them, so you can review the diff first.\n"
     "# review = false\n"
     "# project_review = true\n";
@@ -33,6 +36,7 @@ void config_defaults(struct config *c)
 {
     memset(c, 0, sizeof *c);
     c->curl = xstrdup("curl");
+    c->claude = xstrdup("claude");
     c->model_max_tokens = 8192;
     c->model_timeout = 120;
     c->project_review = 1;
@@ -44,6 +48,7 @@ void config_free(struct config *c)
     free(c->model_url);
     free(c->model_key_env);
     free(c->curl);
+    free(c->claude);
     memset(c, 0, sizeof *c);
 }
 
@@ -60,6 +65,7 @@ static const struct key keys[] = {
     KEY("model_url", TOML_STRING, model_url),
     KEY("model_key_env", TOML_STRING, model_key_env),
     KEY("curl", TOML_STRING, curl),
+    KEY("claude", TOML_STRING, claude),
     KEY("model_max_tokens", TOML_INT, model_max_tokens),
     KEY("model_timeout", TOML_INT, model_timeout),
     KEY("review", TOML_BOOL, review),

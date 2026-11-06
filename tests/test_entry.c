@@ -402,6 +402,44 @@ static void test_highlight(void)
     buf_free(&out);
 }
 
+static void test_split(void)
+{
+    static const char one[] = "---\nid: a/b\n---\n## Goal\nx\n";
+    static const struct {
+        const char *in;
+        size_t n;
+        const char *first, *last;
+    } cases[] = {
+        {"", 0, NULL, NULL},
+        {"NONE\n", 0, NULL, NULL},
+        {one, 1, one, one},
+        {"Here they are.\n```markdown\n---\nid: a/b\n---\n## Goal\nx\n---\ntools: [c]\n"
+         "id: c/d\n---\n## Goal\ny\n```\n",
+         2, "---\nid: a/b\n---\n## Goal\nx\n", "---\ntools: [c]\nid: c/d\n---\n## Goal\ny\n"},
+        {"---\nid: a/b\n---\n## Goal\nx\n\n---\n\nmore prose\n", 1, NULL, NULL},
+        {"---\nid: a/b\n---\n## Commands\n```\n---\nid: c/d\n```\n", 1, NULL, NULL},
+        {"---\r\nid: a/b\r\n---\r\n## Goal\r\n---\r\nid: c/d\r\n", 2,
+         "---\r\nid: a/b\r\n---\r\n## Goal\r\n", "---\r\nid: c/d\r\n"},
+        {"---\nid: a/b\n", 1, "---\nid: a/b\n", NULL},
+        {"---\nid: a/b\n---\nbody\n--- \nscope: x\n", 2, NULL, "--- \nscope: x\n"},
+        {"---\nid: a/b\n---\nbody\n---\nId: x\n", 1, NULL, NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct strlist parts = STRLIST_INIT;
+        entry_split(cases[k].in, &parts);
+        CHECK_INT(parts.n, cases[k].n);
+        if (cases[k].first && parts.n)
+            CHECK_STR(parts.v[0], cases[k].first);
+        if (cases[k].last && parts.n)
+            CHECK_STR(parts.v[parts.n - 1], cases[k].last);
+        strlist_free(&parts);
+    }
+
+    char text[] = "## Goal\n```\ncode\n```\n```\n";
+    entry_drop_stray_fence(text);
+    CHECK_STR(text, "## Goal\n```\ncode\n```\n");
+}
+
 void suite_entry(void)
 {
     RUN(test_parse);
@@ -413,4 +451,5 @@ void suite_entry(void)
     RUN(test_sections);
     RUN(test_scrub);
     RUN(test_highlight);
+    RUN(test_split);
 }

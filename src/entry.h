@@ -57,6 +57,17 @@ char *entry_section(const char *body, const char *name);
 /* Append text as the last item of the Variations section, creating it when missing. */
 void entry_add_variation(struct entry *e, const char *text);
 
+/*
+ * Split a stream of entries written back to back, as an agent replies. Each
+ * starts at a --- line; inside a body, a --- line followed by a "key:" line
+ * starts the next. Text before the first entry is dropped, and so is a
+ * closing ``` left by a fence wrapped around the stream.
+ */
+void entry_split(const char *text, struct strlist *out);
+
+/* Cut a trailing ``` line that closes no fence opened in text. */
+void entry_drop_stray_fence(char *text);
+
 /* Redact secret-looking words in text. Returns how many were replaced. */
 int entry_scrub(const char *text, struct buf *out);
 

@@ -197,26 +197,6 @@ static char *unwrap(const char *reply)
     return buf_detach(&b);
 }
 
-/* Cut a closing ``` left over from a fence that wrapped the entry after some chatter. */
-static void drop_stray_fence(char *text)
-{
-    int fences = 0;
-    char *last = NULL;
-    for (char *p = text; *p;) {
-        char *nl = strchr(p, '\n');
-        size_t n = nl ? (size_t)(nl - p) : strlen(p);
-        if (n >= 3 && strncmp(p, "```", 3) == 0) {
-            fences++;
-            last = p;
-        } else if (n > 0) {
-            last = NULL;
-        }
-        p += nl ? n + 1 : n;
-    }
-    if (last && fences % 2 == 1)
-        *last = '\0';
-}
-
 /* The first line of text that starts with prefix, or NULL. */
 static const char *line_starting(const char *text, const char *prefix)
 {
@@ -471,7 +451,7 @@ static int create(struct author *a, const struct view *v, const struct sig_conte
         const char *found = line_starting(text, "---");
         char *start = found ? text + (found - text) : NULL;
         if (start)
-            drop_stray_fence(start);
+            entry_drop_stray_fence(start);
         if (!start) {
             buf_printf(err, "the model's reply is not an entry: %.80s", text);
             rc = -1;
@@ -513,6 +493,20 @@ done:
 }
 
 /* Entry points ------------------------------------------------------------- */
+
+int author_documented(sqlite3 *db, const struct kbset *kbs, struct buf *err)
+{
+    struct view v;
+    struct strlist sigs = STRLIST_INIT;
+    kbset_view(kbs, &v);
+    for (size_t k = 0; k < v.n; k++)
+        for (size_t m = 0; m < v.v[k].e->signatures.n; m++)
+            strlist_add(&sigs, v.v[k].e->signatures.v[m]);
+    view_free(&v);
+    int rc = logdb_documented(db, &sigs, err);
+    strlist_free(&sigs);
+    return rc;
+}
 
 int author_signature(struct author *a, const struct sig_context *c, struct author_result *r,
                      struct buf *err)
