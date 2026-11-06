@@ -1,0 +1,4 @@
+cat > .env <<'EOF'
+SECRET=hunter2
+EOF
+make test 2>&1 | tee log

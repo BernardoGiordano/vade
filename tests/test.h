@@ -1,0 +1,55 @@
+#ifndef VADE_TEST_H
+#define VADE_TEST_H
+
+#include "util.h"
+
+#include <string.h>
+
+/*
+ * Minimal test harness. A suite calls RUN for each test; a failed CHECK
+ * reports and lets the test continue.
+ */
+
+extern int test_failures;
+
+void test_fail(const char *file, int line, const char *fmt, ...) VADE_PRINTF(3, 4);
+void test_run(const char *name, void (*fn)(void));
+
+#define RUN(fn) test_run(#fn, fn)
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond))                                                                               \
+            test_fail(__FILE__, __LINE__, "%s", #cond);                                            \
+    } while (0)
+
+#define CHECK_STR(got, want)                                                                       \
+    do {                                                                                           \
+        const char *g_ = (got), *w_ = (want);                                                      \
+        if (g_ && w_ ? strcmp(g_, w_) != 0 : g_ != w_)                                             \
+            test_fail(__FILE__, __LINE__, "%s\n  got:  \"%s\"\n  want: \"%s\"", #got,              \
+                      g_ ? g_ : "(null)", w_ ? w_ : "(null)");                                     \
+    } while (0)
+
+#define CHECK_INT(got, want)                                                                       \
+    do {                                                                                           \
+        long long g_ = (long long)(got), w_ = (long long)(want);                                   \
+        if (g_ != w_)                                                                              \
+            test_fail(__FILE__, __LINE__, "%s = %lld, want %lld", #got, g_, w_);                   \
+    } while (0)
+
+/* A fresh VADE_HOME for the current test, removed by test_home_end. */
+const char *test_home_begin(void);
+void test_home_end(void);
+
+void suite_util(void);
+void suite_lex(void);
+void suite_sig(void);
+void suite_redact(void);
+void suite_analyze(void);
+void suite_logdb(void);
+void suite_capture(void);
+void suite_shim(void);
+void suite_cli(void);
+
+#endif

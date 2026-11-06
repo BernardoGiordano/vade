@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.cc }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, cc: gcc }
+          - { os: ubuntu-24.04, cc: clang }
+          - { os: macos-latest, cc: clang }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+          # ASan fails under the kernel's default mmap randomization on these images.
+          sudo sysctl vm.mmap_rnd_bits=28
+      - name: Build
+        run: make CC=${{ matrix.cc }} WERROR=1
+      - name: Test under ASan and UBSan
+        run: make CC=${{ matrix.cc }} WERROR=1 test
+
+  static-sqlite:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - run: make STATIC_SQLITE=1 WERROR=1
+      - name: No dynamic libsqlite3
+        run: "! ldd build/release/vade | grep -q libsqlite3"
+
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev clang-18 llvm-18
+      - run: make coverage CLANG=clang-18 LLVM_PROFDATA=llvm-profdata-18 LLVM_COV=llvm-cov-18
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage
+          path: |
+            build/cov/html
+            build/cov/lcov.info
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev clang-18 clang-tidy-18
+      - run: pipx install clang-format==23.1.4
+      - run: make format-check
+      - run: make analyze CLANG=clang-18
+      - name: clang-tidy (advisory)
+        continue-on-error: true
+        run: make tidy CLANG_TIDY=clang-tidy-18
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev clang-18 libclang-rt-18-dev
+          sudo sysctl vm.mmap_rnd_bits=28
+      - run: make fuzz CLANG=clang-18 FUZZ_TIME=120
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: build/fuzz/crash-*

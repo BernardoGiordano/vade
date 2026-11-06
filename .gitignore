@@ -1,1 +1,5 @@
-design.md
+*.md
+build/
+*.profraw
+*.profdata
+.DS_Store

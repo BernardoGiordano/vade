@@ -1,0 +1,142 @@
+#include "test.h"
+
+#include "analyze.h"
+#include "redact.h"
+
+#include <stdlib.h>
+
+#define GHP "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+static char *fines(const struct analysis *a)
+{
+    struct buf b = BUF_INIT;
+    for (size_t k = 0; k < a->ninv; k++)
+        buf_printf(&b, "%s%s", k ? " " : "", a->inv[k].fine);
+    return buf_detach(&b);
+}
+
+static void test_commands(void)
+{
+    static const struct {
+        const char *cmd, *redacted, *fines;
+    } cases[] = {
+        {"git merge --no-ff main", "git merge --no-ff main", "git:merge:--no-ff"},
+        {"cd x && make -j4 test", "cd x && make -j4 test", "cd make::-j"},
+        {"FOO=1 BAR=2", "FOO=1 BAR=2", ""},
+        {"GITHUB_TOKEN=" GHP " gh pr list", "GITHUB_TOKEN=<redacted> gh pr list", "gh:pr-list"},
+        {"sudo -u bob git pull", "sudo -u bob git pull", "git:pull"},
+        {"find . -name x | xargs -n1 rm -f", "find . -name x | xargs -n1 rm -f",
+         "find::-name xargs::-n rm::-f"},
+        {"bash -lc 'git status && npm test'", "bash -lc 'git status && npm test'",
+         "git:status npm:test"},
+        {"ssh -i k.pem box 'tcpdump -i eth0 -w - | gzip' > cap.gz",
+         "ssh -i k.pem box 'tcpdump -i eth0 -w - | gzip' > cap.gz", "ssh::-i tcpdump::-i,-w gzip"},
+        {"ssh box ls -la", "ssh box ls -la", "ssh ls::-la"},
+        {"if git diff --quiet; then echo same; fi", "if git diff --quiet; then echo same; fi",
+         "git:diff:--quiet echo"},
+        {"for f in a b; do gzip $f; done", "for f in a b; do gzip $f; done", "gzip"},
+        {"while read l; do echo $l; done < f", "while read l; do echo $l; done < f", "read echo"},
+        {"$EDITOR file", "$EDITOR file", ""},
+        {"'ls' -a", "'ls' -a", "ls::-a"},
+        {"ls # list files", "ls", "ls"},
+        {"cat <<EOF\nsecret\nEOF", "cat <<EOF\n<redacted>\nEOF", "cat"},
+        {"curl -H 'Authorization: Bearer abc' https://x",
+         "curl -H 'Authorization: <redacted>' https://x", "curl::-H"},
+        {"bash -c 'curl -u me:pw x'", "bash -c 'curl -u me:<redacted> x'", "curl::-u"},
+        {"bash -c 'curl -H \"Cookie: a\" x'", "bash -c \"curl -H 'Cookie: <redacted>' x\"",
+         "curl::-H"},
+        {"bash -c 'echo hi'", "bash -c 'echo hi'", "echo"},
+        {"echo " GHP " > out", "echo <redacted> > out", "echo"},
+        {"cat > " GHP, "cat > <redacted>", "cat"},
+        {"python3 -m pip install -U requests", "python3 -m pip install -U requests",
+         "pip:install:-U"},
+        {"( cd x; make )", "( cd x; make )", "cd make"},
+        {"git log > out.txt 2>&1", "git log > out.txt 2>&1", "git:log"},
+        {"mysql -uroot -psecret db", "mysql -uroot -p<redacted> db", "mysql::-p,-u"},
+        {"", "", ""},
+        {"   \n", "", ""},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct analysis a;
+        analyze(cases[k].cmd, &a);
+        char *f = fines(&a);
+        CHECK_INT(a.dropped, 0);
+        CHECK_STR(a.redacted, cases[k].redacted);
+        CHECK_STR(f, cases[k].fines);
+        free(f);
+        analysis_free(&a);
+    }
+}
+
+static void test_dropped(void)
+{
+    static const char *const cases[] = {
+        "pass show github",
+        "echo hi && bash -c 'op read x'",
+        "sudo security find-generic-password -s x",
+        "git credential fill",
+        "printf 'host=x' | git-credential-osxkeychain get",
+        "ssh box 'vault kv get secret/x'",
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct analysis a;
+        analyze(cases[k], &a);
+        CHECK_INT(a.dropped, 1);
+        CHECK(a.redacted == NULL);
+        CHECK_INT(a.ninv, 0);
+        analysis_free(&a);
+    }
+}
+
+static void test_invocation_text(void)
+{
+    struct analysis a;
+    analyze("A=1 TOKEN=x make -C dir build && sudo git pull", &a);
+    CHECK_INT(a.ninv, 2);
+    CHECK_STR(a.inv[0].text, "A=1 TOKEN=<redacted> make -C dir build");
+    CHECK_STR(a.inv[0].tool, "make");
+    CHECK_STR(a.inv[0].coarse, "make");
+    CHECK_STR(a.inv[1].text, "git pull");
+    CHECK_STR(a.inv[1].coarse, "git:pull");
+    analysis_free(&a);
+}
+
+/* sh -c nested n deep around ls -a. */
+static char *nest(int n)
+{
+    char *cmd = xstrdup("ls -a");
+    for (int i = 0; i < n; i++) {
+        char *q = redact_quote(cmd);
+        struct buf b = BUF_INIT;
+        buf_printf(&b, "sh -c %s", q);
+        free(q);
+        free(cmd);
+        cmd = buf_detach(&b);
+    }
+    return cmd;
+}
+
+static void test_depth(void)
+{
+    struct analysis a;
+    char *cmd = nest(3);
+    analyze(cmd, &a);
+    CHECK_INT(a.ninv, 1);
+    analysis_free(&a);
+    free(cmd);
+
+    cmd = nest(6);
+    analyze(cmd, &a);
+    CHECK_INT(a.ninv, 0);
+    CHECK_STR(a.redacted, cmd);
+    analysis_free(&a);
+    free(cmd);
+}
+
+void suite_analyze(void)
+{
+    RUN(test_commands);
+    RUN(test_dropped);
+    RUN(test_invocation_text);
+    RUN(test_depth);
+}

@@ -1,0 +1,1 @@
+find . -name '*.c' -print0 | xargs -0 -n1 timeout 30 python3 -m mypy

@@ -1,0 +1,1 @@
+ssh -i k.pem box 'tcpdump -i eth0 -w - | gzip' > cap.gz
