@@ -2,8 +2,12 @@
 
 #include "capture.h"
 #include "cli.h"
+#include "config.h"
+#include "entry.h"
+#include "sig.h"
 
 #include <stdlib.h>
+#include <unistd.h>
 
 struct result {
     int rc;
@@ -64,7 +68,7 @@ static void test_help_version(void)
     for (size_t k = 0; k < ARRAY_LEN(help); k++) {
         r = CLI(NULL, help[k]);
         CHECK_INT(r.rc, 0);
-        CHECK(strstr(r.out, "commands:") != NULL);
+        CHECK(strstr(r.out, "look things up:") != NULL);
         result_free(&r);
     }
 
@@ -72,9 +76,9 @@ static void test_help_version(void)
     CHECK_STR(r.out, "vade " VADE_VERSION "\n");
     result_free(&r);
 
-    r = CLI(NULL, "frob");
+    r = CLI(NULL, "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK(strstr(r.err, "unknown command 'frob'") != NULL);
+    CHECK(strstr(r.err, "unknown option '--frob'") != NULL);
     result_free(&r);
 }
 
@@ -99,7 +103,7 @@ static void test_capture_and_new(void)
     test_home_begin();
     struct result r = CLI(NULL, "new");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "Nothing queued yet") != NULL);
+    CHECK(strstr(r.out, "Nothing queued") != NULL);
     result_free(&r);
 
     r = CLI("{\"command\": \"git merge --no-ff main\", \"timestamp\": 1762437120}", "capture");
@@ -202,13 +206,332 @@ static void test_error_paths(void)
 
 static void test_ignored(void)
 {
-    CHECK(cli_ignored("cd"));
-    CHECK(cli_ignored("echo"));
-    CHECK(!cli_ignored("git"));
+    CHECK(sig_trivial("cd"));
+    CHECK(sig_trivial("echo"));
+    CHECK(!sig_trivial("git"));
+}
+
+static const char merge_entry[] = "---\n"
+                                  "id: git/merge-branch\n"
+                                  "tools: [git]\n"
+                                  "aliases: [merge two branches]\n"
+                                  "signatures: [git:merge, git:merge:--no-ff]\n"
+                                  "---\n"
+                                  "## Goal\nBring main into a feature branch.\n\n"
+                                  "## Commands\ngit merge --no-ff main\n\n"
+                                  "## Why these flags\n`--no-ff` keeps a merge commit.\n\n"
+                                  "## Gotchas\nConflicts.\n";
+
+static const char drafted[] = "---\n"
+                              "id: git/push-branch\n"
+                              "tools: [git]\n"
+                              "aliases: [publish a branch]\n"
+                              "---\n"
+                              "## Goal\nPublish.\n\n"
+                              "## Commands\ngit push -u origin <branch>\n\n"
+                              "## Why these flags\n`-u` sets the upstream.\n\n"
+                              "## Gotchas\nRejected pushes.\n";
+
+static void use_model(const char *home)
+{
+    struct buf cfg = BUF_INIT;
+    buf_printf(&cfg, "model = \"exec:cat '%s/reply'\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    buf_free(&cfg);
+}
+
+static void test_init_and_index(void)
+{
+    const char *home = test_home_begin();
+    struct result r = CLI(NULL, "index");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "run 'vade init'") != NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "Knowledge base ready in") != NULL);
+    result_free(&r);
+    struct buf p = BUF_INIT;
+    buf_printf(&p, "%s/config.toml", home);
+    char *cfg = test_slurp(p.ptr);
+    CHECK_STR(cfg, config_template);
+    free(cfg);
+
+    r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "already exists") != NULL);
+    result_free(&r);
+
+    static const char *const bad[][3] = {
+        {"init", "--project", "url"}, {"init", "a", "b"}, {"init", "--bogus", NULL}};
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        r = cli(NULL, (const char *const[]){"vade", bad[k][0], bad[k][1], bad[k][2], NULL});
+        CHECK_INT(r.rc, 2);
+        result_free(&r);
+    }
+
+    test_file("kb/git/merge-branch.md", merge_entry);
+    test_file("kb/git/broken.md", "nope\n");
+    r = CLI(NULL, "index");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "indexed 1 entry in") != NULL);
+    CHECK(strstr(r.err, "skipped") != NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "init", "--project");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "Project knowledge base ready") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "init", "--project");
+    CHECK_INT(r.rc, 1);
+    result_free(&r);
+    r = CLI(NULL, "index");
+    CHECK(strstr(r.out, "indexed 0 entries in") != NULL);
+    result_free(&r);
+
+    /* Cloning: the base just built is a repository with one commit. */
+    struct buf src = BUF_INIT;
+    buf_printf(&src, "%s/kb", home);
+    setenv("VADE_HOME", "", 1);
+    char *h = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    unsetenv("HOME");
+    r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 1);
+    result_free(&r);
+    if (h)
+        setenv("HOME", h, 1);
+    free(h);
+    buf_reset(&p);
+    buf_printf(&p, "%s/second", home);
+    setenv("VADE_HOME", p.ptr, 1);
+    r = CLI(NULL, "init", src.ptr);
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    buf_puts(&p, "/kb/README.md");
+    CHECK(access(p.ptr, F_OK) == 0);
+    buf_reset(&p);
+    buf_printf(&p, "%s/third", home);
+    setenv("VADE_HOME", p.ptr, 1);
+    r = CLI(NULL, "init", "/dev/null/no-repo");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "git clone") != NULL);
+    result_free(&r);
+    setenv("VADE_HOME", "/dev/null/vade", 1);
+    r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 1);
+    result_free(&r);
+    setenv("VADE_HOME", home, 1);
+
+    buf_free(&src);
+    buf_free(&p);
+    test_home_end();
+}
+
+static void test_query(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "merge", "branches");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "no knowledge base yet") != NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "added      git/merge-branch") != NULL);
+    result_free(&r);
+    r = CLI("---\nid: git/rebase-onto\ntools: [git]\naliases: [move a branch]\n"
+            "signatures: [git:rebase]\n---\n## Goal\nReplay a feature branch.\n"
+            "## Commands\ngit rebase --onto <base>\n## Why these flags\nW\n## Gotchas\nG\n",
+            "add", "-");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+
+    const struct {
+        const char *const *args;
+        int rc;
+        const char *out; /* substring of stdout */
+    } cases[] = {
+        {(const char *const[]){"vade", "git", "merge", "--no-ff", "x", NULL}, 0,
+         "id: git/merge-branch"},
+        {(const char *const[]){"vade", "git merge x && git rebase y", NULL}, 0,
+         "id: git/rebase-onto"},
+        {(const char *const[]){"vade", "merge two branches", NULL}, 0, "## Goal"},
+        {(const char *const[]){"vade", "feature", "branch", NULL}, 0,
+         "Several entries match 'feature branch':\n  git/merge-branch                 merge two "
+         "branches\n"},
+        {(const char *const[]){"vade", "--", "new", NULL}, 1, ""},
+        {(const char *const[]){"vade", "--", NULL}, 2, ""},
+        {(const char *const[]){"vade", "frobnicate", NULL}, 1, ""},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        r = cli(NULL, cases[k].args);
+        if (r.rc != cases[k].rc || !strstr(r.out, cases[k].out))
+            test_fail(__FILE__, __LINE__, "case %zu: rc %d out '%s' err '%s'", k, r.rc, r.out,
+                      r.err);
+        result_free(&r);
+    }
+
+    /* A tier-3 hit that holds every word teaches the entry that phrasing. */
+    r = CLI(NULL, "replay", "feature");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.err, "'replay feature' is now an alias of git/rebase-onto") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "index");
+    result_free(&r);
+    r = CLI(NULL, "replay", "feature");
+    CHECK_STR(r.err, "");
+    result_free(&r);
+
+    /* A project entry shadows the global one with the same id. */
+    r = CLI(NULL, "init", "--project");
+    result_free(&r);
+    r = CLI("---\nid: git/merge-branch\ntools: [git]\nsignatures: [git:merge]\n---\n"
+            "## Goal\nProject way.\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nG\n",
+            "add", "--project");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    r = CLI(NULL, "git", "merge");
+    CHECK(strstr(r.out, "Project way.") != NULL);
+    CHECK(strstr(r.out, "scope: vade-test-") != NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "add", "/dev/null/missing.md");
+    CHECK_INT(r.rc, 1);
+    result_free(&r);
+    r = CLI("garbage", "add");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade add: an entry starts with") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "add", "a", "b");
+    CHECK_INT(r.rc, 2);
+    result_free(&r);
+    char *big = xmalloc(ENTRY_MAX_SIZE + 2);
+    memset(big, 'x', ENTRY_MAX_SIZE + 1);
+    big[ENTRY_MAX_SIZE + 1] = '\0';
+    r = CLI(big, "add");
+    CHECK(strstr(r.err, "too large") != NULL);
+    result_free(&r);
+    free(big);
+    test_home_end();
+}
+
+static void test_write_and_why(void)
+{
+    const char *home = test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    r = CLI("{\"command\": \"git push -u origin topic\", \"session_id\": \"s1\"}", "capture");
+    result_free(&r);
+    r = CLI("{\"command\": \"git merge --no-ff topic && git status\", \"session_id\": \"s2\"}",
+            "capture");
+    result_free(&r);
+
+    /* The documented signature has left the queue. */
+    r = CLI(NULL, "new");
+    CHECK(strstr(r.out, "git:push:-u") != NULL);
+    CHECK(strstr(r.out, "git:merge:--no-ff") == NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "write");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "no model is configured") != NULL);
+    result_free(&r);
+
+    /* why without a model: what is documented prints, the rest is named. */
+    r = CLI(NULL, "why", "git merge --no-ff x; git merge --squash y; git log --oneline; cd /");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "id: git/merge-branch") != NULL);
+    CHECK(strstr(r.err, "git:merge:--squash has no entry (git/merge-branch covers its other "
+                        "flags)") != NULL);
+    CHECK(strstr(r.err, "git:log:--oneline has no entry; set model") != NULL);
+    result_free(&r);
+
+    use_model(home);
+    test_file("reply", drafted);
+    r = CLI(NULL, "write", "--session", "s1");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "created    git/push-branch  git:push:-u\n");
+    result_free(&r);
+    r = CLI(NULL, "write");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "git:status") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "write", "--all");
+    CHECK_STR(r.out, "Nothing to write: every queued signature has an entry.\n");
+    result_free(&r);
+    r = CLI(NULL, "write", "git:merge:--no-ff");
+    CHECK_STR(r.out, "known      git/merge-branch  git:merge:--no-ff\n");
+    result_free(&r);
+    r = CLI(NULL, "write", "never:seen");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "never:seen is not in the log") != NULL);
+    result_free(&r);
+
+    /* why drafts what is missing, then prints it. */
+    test_file("reply", "NO VARIATION\n");
+    r = CLI(NULL, "why", "git merge --squash y");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.err, "drafting git:merge:--squash with the model command") != NULL);
+    CHECK(strstr(r.err, "noted      git/merge-branch  git:merge:--squash") != NULL);
+    CHECK(strstr(r.out, "git:merge:--squash]") != NULL);
+    result_free(&r);
+
+    test_file("reply", "not an entry");
+    r = CLI(NULL, "why", "tar xzf a.tgz");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "the model's reply is not an entry") != NULL);
+    result_free(&r);
+    r = CLI("{\"command\": \"tar xzf a.tgz\"}", "capture");
+    result_free(&r);
+    r = CLI(NULL, "write", "-n", "5");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade: tar: the model's reply is not an entry") != NULL);
+    result_free(&r);
+
+    const struct {
+        const char *const *args;
+        int rc;
+        const char *err;
+    } cases[] = {
+        {(const char *const[]){"vade", "why", NULL}, 2, "usage: vade why"},
+        {(const char *const[]){"vade", "why", "pass show github", NULL}, 1, "denylist"},
+        {(const char *const[]){"vade", "why", "cd /tmp", NULL}, 0, "nothing in that command"},
+        {(const char *const[]){"vade", "why", "--project", "ls", NULL}, 1,
+         "no project knowledge base here"},
+        {(const char *const[]){"vade", "write", "-n", "0", NULL}, 2, "-n needs a positive"},
+        {(const char *const[]){"vade", "write", "--bogus", NULL}, 2, "unknown argument"},
+        {(const char *const[]){"vade", "write", "--project", NULL}, 1,
+         "no project knowledge base here"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        r = cli(NULL, cases[k].args);
+        if (r.rc != cases[k].rc || !strstr(r.err, cases[k].err))
+            test_fail(__FILE__, __LINE__, "case %zu: rc %d err '%s'", k, r.rc, r.err);
+        result_free(&r);
+    }
+
+    test_file("config.toml", "model = \"nonsense\"\n");
+    r = CLI(NULL, "write");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "config.toml: model 'nonsense' must start with") != NULL);
+    result_free(&r);
+    test_file("config.toml", "model = 3\n");
+    r = CLI(NULL, "git", "merge");
+    CHECK_INT(r.rc, 1);
+    result_free(&r);
+    test_home_end();
 }
 
 void suite_cli(void)
 {
+    RUN(test_init_and_index);
+    RUN(test_query);
+    RUN(test_write_and_why);
     RUN(test_ignored);
     RUN(test_help_version);
     RUN(test_sig);

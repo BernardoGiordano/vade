@@ -13,21 +13,27 @@ struct seen {
 static int record(const struct queue_item *it, void *ud)
 {
     struct seen *s = ud;
-    buf_printf(&s->rows, "%s %s %lld %lld [%s]\n", it->fine, it->tool, it->count, it->last_ms,
-               it->example);
+    buf_printf(&s->rows, "%s %s %s %lld %lld [%s]\n", it->fine, it->coarse, it->tool, it->count,
+               it->last_ms, it->example);
     return ++s->calls == s->stop_after;
 }
 
-static void insert(sqlite3 *db, long long ts, const char *cmd)
+static void insert_as(sqlite3 *db, long long ts, const char *cmd, const char *session,
+                      const char *cwd, int exit_code)
 {
     struct analysis a;
     struct buf err = BUF_INIT;
     analyze(cmd, &a);
-    struct log_row row = {ts, "test", NULL, "/tmp", a.redacted, 1, 0};
+    struct log_row row = {ts, "test", session, cwd, a.redacted, 1, exit_code};
     CHECK_INT(logdb_insert(db, &row, &a, &err), 0);
     CHECK_STR(buf_str(&err), "");
     analysis_free(&a);
     buf_free(&err);
+}
+
+static void insert(sqlite3 *db, long long ts, const char *cmd)
+{
+    insert_as(db, ts, cmd, NULL, "/tmp", 0);
 }
 
 static long long count(sqlite3 *db, const char *sql)
@@ -53,17 +59,17 @@ static void test_queue_order(void)
     insert(db, 5000, "ls -la /x");
 
     struct seen s = {BUF_INIT, 0, 0};
-    CHECK_INT(logdb_queue(db, record, &s, &err), 0);
-    CHECK_STR(buf_str(&s.rows), "ls::-la ls 2 5000 [ls -la /x]\n"
-                                "git:merge:--no-ff git 2 3000 [git merge --no-ff b]\n"
-                                "git:status git 2 3000 [git status]\n");
+    CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
+    CHECK_STR(buf_str(&s.rows), "ls::-la ls ls 2 5000 [ls -la /x]\n"
+                                "git:merge:--no-ff git:merge git 2 3000 [git merge --no-ff b]\n"
+                                "git:status git:status git 2 3000 [git status]\n");
     CHECK_INT(count(db, "SELECT COUNT(*) FROM captures"), 5);
     CHECK_INT(count(db, "SELECT COUNT(*) FROM invocations"), 6);
     CHECK_INT(count(db, "SELECT exit_code FROM captures WHERE id = 1"), 0);
 
     buf_free(&s.rows);
     struct seen one = {BUF_INIT, 1, 0};
-    CHECK_INT(logdb_queue(db, record, &one, &err), 0);
+    CHECK_INT(logdb_queue(db, NULL, record, &one, &err), 0);
     CHECK_INT(one.calls, 1);
     buf_free(&one.rows);
     sqlite3_close(db);
@@ -107,7 +113,12 @@ static void test_error_paths(void)
 
     buf_reset(&err);
     struct seen s = {BUF_INIT, 0, 0};
-    CHECK_INT(logdb_queue(db, record, &s, &err), -1);
+    CHECK_INT(logdb_queue(db, NULL, record, &s, &err), -1);
+    struct sig_context c;
+    CHECK_INT(logdb_context(db, "git:status", &c, &err), -1);
+    struct strlist none = STRLIST_INIT;
+    sqlite3_exec(db, "DROP TABLE temp.documented", NULL, NULL, NULL);
+    CHECK_INT(logdb_documented(db, &none, &err), -1);
     buf_free(&s.rows);
 
     buf_reset(&err);
@@ -145,8 +156,87 @@ static void test_schema_version(void)
     test_home_end();
 }
 
+static void test_documented_and_session(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    insert_as(db, 1000, "git status", "s1", "/tmp", 0);
+    insert_as(db, 2000, "git merge --no-ff a", "s1", "/tmp", 0);
+    insert_as(db, 3000, "git push", "s2", "/tmp", 0);
+
+    struct strlist sigs = STRLIST_INIT;
+    strlist_push(&sigs, "git:status");
+    strlist_push(&sigs, "git:status");
+    CHECK_INT(logdb_documented(db, &sigs, &err), 0);
+    struct seen s = {BUF_INIT, 0, 0};
+    CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
+    CHECK_STR(buf_str(&s.rows), "git:push git:push git 1 3000 [git push]\n"
+                                "git:merge:--no-ff git:merge git 1 2000 [git merge --no-ff a]\n");
+    buf_reset(&s.rows);
+    CHECK_INT(logdb_queue(db, "s1", record, &s, &err), 0);
+    CHECK_STR(buf_str(&s.rows), "git:merge:--no-ff git:merge git 1 2000 [git merge --no-ff a]\n");
+
+    /* A new set replaces the old one. */
+    strlist_free(&sigs);
+    CHECK_INT(logdb_documented(db, &sigs, &err), 0);
+    buf_reset(&s.rows);
+    CHECK_INT(logdb_queue(db, "s1", record, &s, &err), 0);
+    CHECK(strstr(buf_str(&s.rows), "git:status") != NULL);
+    buf_free(&s.rows);
+    sqlite3_close(db);
+    buf_free(&err);
+}
+
+static void test_context(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT;
+    struct sig_context c;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    insert_as(db, 1000, "git switch feature", "s1", "/src/app", 0);
+    insert_as(db, 2000, "git merge --no-ff main", "s1", "/src/app", 1);
+    insert_as(db, 3000, "git push", "s1", "/src/app", 0);
+    insert_as(db, 4000, "git merge --no-ff main", "s2", "/src/api/", 0);
+    insert_as(db, 5000, "git merge --squash topic", "s2", NULL, 0);
+    insert_as(db, 999000, "git merge --no-ff other", "s2", "/", 0);
+    insert_as(db, 999500, "make", "other-session", "/x", 0);
+
+    CHECK_INT(logdb_context(db, "git:merge:--no-ff", &c, &err), 0);
+    CHECK_STR(c.fine, "git:merge:--no-ff");
+    CHECK_STR(c.coarse, "git:merge");
+    CHECK_STR(c.tool, "git");
+    CHECK_INT(c.count, 3);
+    CHECK_INT(c.failed, 1);
+    CHECK_INT(c.nexamples, 2);
+    CHECK_STR(c.examples[0].text, "git merge --no-ff main");
+    CHECK_INT(c.examples[0].count, 2);
+    CHECK_INT(c.nsiblings, 2);
+    CHECK_STR(c.siblings[0].text, "git:merge:--no-ff");
+    CHECK_STR(c.siblings[1].text, "git:merge:--squash");
+
+    /* Neighbours come from the same session, within ten minutes. */
+    CHECK_INT(c.before.n, 1);
+    CHECK_STR(c.before.v[0], "git switch feature");
+    CHECK_INT(c.after.n, 2);
+    CHECK_STR(c.after.v[0], "git merge --squash topic");
+    CHECK_STR(c.after.v[1], "git push");
+    CHECK_INT(c.dirs.n, 3);
+    CHECK_STR(c.dirs.v[0], "/");
+    CHECK_STR(c.dirs.v[1], "api");
+    CHECK_STR(c.dirs.v[2], "app");
+    sig_context_free(&c);
+
+    CHECK_INT(logdb_context(db, "never:seen", &c, &err), 1);
+    CHECK(c.fine == NULL);
+    sqlite3_close(db);
+    buf_free(&err);
+}
+
 void suite_logdb(void)
 {
+    RUN(test_documented_and_session);
+    RUN(test_context);
     RUN(test_queue_order);
     RUN(test_null_fields);
     RUN(test_error_paths);

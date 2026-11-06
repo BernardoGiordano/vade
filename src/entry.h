@@ -1,0 +1,77 @@
+#ifndef VADE_ENTRY_H
+#define VADE_ENTRY_H
+
+#include "util.h"
+
+/*
+ * One knowledge-base entry: YAML-style frontmatter, then four Markdown
+ * sections.
+ *
+ *   ---
+ *   id: git/merge-branch
+ *   tools: [git]
+ *   aliases: [merge two branches, combine branches]
+ *   signatures: [git:merge, git:merge:--no-ff]
+ *   verified: 2026-11-06
+ *   scope: global
+ *   ---
+ *   ## Goal / ## Commands / ## Why these flags / ## Gotchas
+ *
+ * See also and Variations are optional extra sections. Frontmatter lines
+ * vade does not know are kept as they are.
+ */
+
+#define ENTRY_MAX_SIZE (1u << 18)
+
+struct entry {
+    char *id;
+    struct strlist tools; /* the first is primary and names the directory */
+    struct strlist aliases;
+    struct strlist signatures;
+    char *verified; /* YYYY-MM-DD */
+    char *scope;    /* "global" or a project name */
+    char *front;    /* frontmatter lines between the --- delimiters */
+    char *body;
+};
+
+/* Split text into frontmatter and body and read the known keys. */
+int entry_parse(const char *text, struct entry *e, struct buf *err);
+void entry_free(struct entry *e);
+
+/* The frontmatter rules every indexed entry meets. */
+int entry_check(const struct entry *e, struct buf *err);
+
+/* The body rules for entries vade writes or accepts: the four sections, each non-empty. */
+int entry_check_body(const char *body, struct buf *err);
+
+/* Set a frontmatter key, replacing its line or adding one. */
+void entry_set(struct entry *e, const char *key, const char *value);
+void entry_set_list(struct entry *e, const char *key, const struct strlist *items);
+
+/* The whole entry as file text. */
+void entry_text(const struct entry *e, struct buf *out);
+
+/* Text of the section with this heading, trimmed, or NULL. */
+char *entry_section(const char *body, const char *name);
+
+/* Append text as the last item of the Variations section, creating it when missing. */
+void entry_add_variation(struct entry *e, const char *text);
+
+/* Redact secret-looking words in text. Returns how many were replaced. */
+int entry_scrub(const char *text, struct buf *out);
+
+/* tool/slug, with a lowercase hyphenated slug. */
+int entry_valid_id(const char *id);
+int entry_valid_tool(const char *tool);
+int entry_valid_sig(const char *sig);
+
+/* Coarse signature of a fine one: "git:merge:--no-ff" -> "git:merge". */
+char *entry_sig_coarse(const char *sig);
+
+/* Lowercase hyphenated slug of text, at most 48 bytes; "entry" when text has no letters. */
+char *entry_slug(const char *text);
+
+/* ANSI-highlighted copy of an entry for a terminal. */
+void entry_highlight(const char *text, struct buf *out);
+
+#endif

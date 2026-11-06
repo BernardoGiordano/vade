@@ -42,6 +42,9 @@ struct unwrap {
 
 void sig_unwrap(const char *const *argv, size_t argc, struct unwrap *u);
 
+/* Whether tool is too basic to queue for an entry: cd, echo, export and the like. */
+int sig_trivial(const char *tool);
+
 /* Basename of a command word: "/usr/bin/git" -> "git". */
 const char *sig_basename(const char *word);
 

@@ -1,0 +1,93 @@
+#ifndef VADE_KB_H
+#define VADE_KB_H
+
+#include "entry.h"
+#include "util.h"
+
+/*
+ * A knowledge base: entry files under <root>/<tool>/<slug>.md and the
+ * generated index, <root>/index.tsv, one line per entry:
+ *
+ *   id <TAB> tools <TAB> aliases <TAB> signatures
+ *
+ * with list items joined by '|'. The global base lives in $VADE_HOME/kb; a
+ * project may hold its own in .vade/kb, whose entries shadow global ones
+ * with the same id.
+ */
+
+#define KB_INDEX_HEADER "id\ttools\taliases\tsignatures"
+
+struct kb {
+    char *root;
+    char *scope; /* "global", or the project name */
+    int project;
+    struct entry *ents; /* frontmatter fields only */
+    size_t n;
+    size_t cap;
+};
+
+/* $VADE_HOME/kb. */
+int kb_global_root(struct buf *root, struct buf *err);
+
+/* The nearest .vade/kb at or above dir that is not the global base. Returns 1 when found. */
+int kb_find_project(const char *dir, struct buf *root, struct buf *name);
+
+/* Load root/index.tsv, or scan the entry files when there is no index yet. */
+int kb_load(struct kb *kb, const char *root, const char *scope, int project, struct buf *err);
+void kb_free(struct kb *kb);
+
+/* Parse every entry file under root, sorted by id. Bad files are described in warn and skipped. */
+int kb_scan(const char *root, struct kb *kb, struct buf *warn, struct buf *err);
+
+/* Rebuild root/index.tsv from the files and reload kb from it. */
+int kb_reindex(struct kb *kb, struct buf *warn, struct buf *err);
+
+void kb_index_text(const struct kb *kb, struct buf *out);
+int kb_index_parse(const char *text, struct kb *kb, struct buf *err);
+
+/* The entry with this id in kb, or NULL. */
+const struct entry *kb_get(const struct kb *kb, const char *id);
+
+int kb_read_entry(const struct kb *kb, const char *id, struct entry *e, struct buf *err);
+int kb_write_entry(const struct kb *kb, const struct entry *e, struct buf *err);
+void kb_entry_path(const struct kb *kb, const char *id, struct buf *path);
+
+/* Commit paths, relative to root, when root is inside a git work tree. */
+int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const char *msg,
+              int *committed, struct buf *err);
+
+int kb_git_init(const char *root, struct buf *err);
+int kb_git_clone(const char *url, const char *root, struct buf *err);
+
+/* Serialize knowledge-base writers across processes. */
+int kb_lock(int *fd, struct buf *err);
+void kb_unlock(int fd);
+
+/* The global base and the current project's, merged at lookup time. */
+struct kbset {
+    struct kb global;
+    struct kb project;
+    int has_global;
+    int has_project;
+};
+
+struct view_item {
+    const struct entry *e;
+    const struct kb *kb;
+};
+
+struct view {
+    struct view_item *v;
+    size_t n;
+    size_t cap;
+};
+
+/* Load the global base and, when cwd is inside one, the project base. */
+int kbset_open(struct kbset *s, const char *cwd, struct buf *err);
+void kbset_free(struct kbset *s);
+
+/* Visible entries: the project's, then global ones no project entry shadows. */
+void kbset_view(const struct kbset *s, struct view *out);
+void view_free(struct view *v);
+
+#endif

@@ -9,6 +9,12 @@
 #define VADE_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
 #else
 #define VADE_PRINTF(fmt, args)
+/* Read the file at path. Returns -1 with errno set, or with errno EFBIG past limit bytes. */
+int read_file(const char *path, size_t limit, struct buf *out);
+
+/* Replace path with data through a temporary file and rename. Returns -1 with errno set. */
+int write_file(const char *path, const char *data, size_t len);
+
 #endif
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -49,6 +55,21 @@ char *xstrndup(const char *s, size_t n);
         (arr)[(len)++] = (v);                                                                      \
     } while (0)
 
+/* A growable list of owned strings. */
+struct strlist {
+    char **v;
+    size_t n;
+    size_t cap;
+};
+
+#define STRLIST_INIT {NULL, 0, 0}
+
+void strlist_push(struct strlist *l, const char *s);
+/* Push s unless the list already holds it. Returns 1 when it was added. */
+int strlist_add(struct strlist *l, const char *s);
+int strlist_has(const struct strlist *l, const char *s);
+void strlist_free(struct strlist *l);
+
 /* $VADE_HOME, or $HOME/.vade. Returns -1 when neither is set. */
 int vade_home(struct buf *out);
 
@@ -59,5 +80,11 @@ long long now_ms(void);
 
 /* Read f to EOF. Returns -1 on a read error or when the input exceeds limit bytes. */
 int read_all(FILE *f, size_t limit, struct buf *out);
+
+/* Read the file at path. Returns -1 with errno set, or with errno EFBIG past limit bytes. */
+int read_file(const char *path, size_t limit, struct buf *out);
+
+/* Replace path with data through a temporary file and rename. Returns -1 with errno set. */
+int write_file(const char *path, const char *data, size_t len);
 
 #endif

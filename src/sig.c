@@ -140,6 +140,20 @@ static const char ssh_valopts[] =
 static const char watch_valopts[] = " -n --interval ";
 static const char python_valopts[] = " -W -X ";
 
+static const char *const trivial[] = {
+    ".",     ":",      "[",      "[[",      "alias", "cd",     "clear",   "declare", "echo",
+    "exit",  "export", "false",  "history", "local", "printf", "pwd",     "read",    "return",
+    "shift", "sleep",  "source", "test",    "true",  "type",   "unalias", "unset",   "wait",
+};
+
+int sig_trivial(const char *tool)
+{
+    for (size_t k = 0; k < ARRAY_LEN(trivial); k++)
+        if (strcmp(tool, trivial[k]) == 0)
+            return 1;
+    return 0;
+}
+
 const char *sig_basename(const char *word)
 {
     const char *slash = strrchr(word, '/');

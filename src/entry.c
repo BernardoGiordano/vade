@@ -1,0 +1,836 @@
+#include "entry.h"
+
+#include "redact.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define SLUG_MAX 48
+
+static const char *const required[] = {"Goal", "Commands", "Why these flags", "Gotchas"};
+static const char *const optional[] = {"See also", "Variations"};
+
+enum {
+    KEY_ID = 1,
+    KEY_TOOLS = 2,
+    KEY_ALIASES = 4,
+    KEY_SIGS = 8,
+    KEY_VERIFIED = 16,
+    KEY_SCOPE = 32
+};
+
+struct line {
+    const char *s;
+    size_t n; /* without the newline or a trailing \r */
+};
+
+static int next_line(const char **p, struct line *l)
+{
+    if (!**p)
+        return 0;
+    const char *nl = strchr(*p, '\n');
+    size_t n = nl ? (size_t)(nl - *p) : strlen(*p);
+    l->s = *p;
+    l->n = n && (*p)[n - 1] == '\r' ? n - 1 : n;
+    *p += nl ? n + 1 : n;
+    return 1;
+}
+
+static void trim(const char **s, size_t *n)
+{
+    while (*n && isspace((unsigned char)**s)) {
+        (*s)++;
+        (*n)--;
+    }
+    while (*n && isspace((unsigned char)(*s)[*n - 1]))
+        (*n)--;
+}
+
+static int starts(const struct line *l, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    return l->n >= n && memcmp(l->s, prefix, n) == 0;
+}
+
+static int is_delim(const struct line *l)
+{
+    if (!starts(l, "---"))
+        return 0;
+    for (size_t k = 3; k < l->n; k++)
+        if (!isspace((unsigned char)l->s[k]))
+            return 0;
+    return 1;
+}
+
+static int is_fence(const struct line *l)
+{
+    const char *s = l->s;
+    size_t n = l->n;
+    trim(&s, &n);
+    return n >= 3 && memcmp(s, "```", 3) == 0;
+}
+
+/* "## Name" with the name trimmed, or 0 when l is not a level-2 heading. */
+static int heading(const struct line *l, const char **name, size_t *n)
+{
+    if (!starts(l, "## "))
+        return 0;
+    *name = l->s + 3;
+    *n = l->n - 3;
+    trim(name, n);
+    return 1;
+}
+
+static int name_is(const char *name, size_t n, const char *want)
+{
+    return strlen(want) == n && strncasecmp(name, want, n) == 0;
+}
+
+/* Frontmatter parsing ------------------------------------------------------ */
+
+static int rest_is_comment(const char *s, size_t n)
+{
+    size_t j = 0;
+    while (j < n && (s[j] == ' ' || s[j] == '\t'))
+        j++;
+    return j == n || s[j] == '#';
+}
+
+static int scalar(const char *s, size_t n, char **out)
+{
+    struct buf b = BUF_INIT;
+    if (n && (s[0] == '"' || s[0] == '\'')) {
+        char q = s[0];
+        size_t i = 1;
+        for (; i < n; i++) {
+            if (s[i] == q && q == '\'' && i + 1 < n && s[i + 1] == '\'') {
+                i++;
+            } else if (s[i] == q) {
+                break;
+            } else if (s[i] == '\\' && q == '"' && i + 1 < n) {
+                i++;
+            }
+            buf_putc(&b, s[i]);
+        }
+        if (i >= n || !rest_is_comment(s + i + 1, n - i - 1)) {
+            buf_free(&b);
+            return -1;
+        }
+    } else {
+        size_t end = n;
+        for (size_t i = 0; i + 1 < n; i++) {
+            if ((s[i] == ' ' || s[i] == '\t') && s[i + 1] == '#') {
+                end = i;
+                break;
+            }
+        }
+        while (end && isspace((unsigned char)s[end - 1]))
+            end--;
+        buf_put(&b, s, end);
+    }
+    if (!b.ptr)
+        buf_put(&b, "", 0);
+    *out = buf_detach(&b);
+    return 0;
+}
+
+static int push_item(const char *s, size_t n, struct strlist *out)
+{
+    char *v;
+    trim(&s, &n);
+    if (n == 0)
+        return 0;
+    if (scalar(s, n, &v) != 0)
+        return -1;
+    if (*v)
+        strlist_push(out, v);
+    free(v);
+    return 0;
+}
+
+static int flow_list(const char *s, size_t n, struct strlist *out)
+{
+    size_t start = 1;
+    char q = 0;
+    for (size_t i = 1; i < n; i++) {
+        char c = s[i];
+        if (q) {
+            if (c == q)
+                q = 0;
+            else if (c == '\\' && q == '"')
+                i++;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            q = c;
+        } else if (c == ',' || c == ']') {
+            if (push_item(s + start, i - start, out) != 0)
+                return -1;
+            start = i + 1;
+            if (c == ']')
+                return rest_is_comment(s + i + 1, n - i - 1) ? 0 : -1;
+        }
+    }
+    return -1;
+}
+
+static int set_scalar(char **field, const char *s, size_t n)
+{
+    char *v;
+    if (scalar(s, n, &v) != 0)
+        return -1;
+    free(*field);
+    *field = v;
+    return 0;
+}
+
+static int front_value(struct entry *e, const char *key, size_t klen, const char *v, size_t vn,
+                       struct strlist **block, unsigned *seen)
+{
+    static const struct {
+        const char *name;
+        unsigned bit;
+    } known[] = {{"id", KEY_ID},           {"tools", KEY_TOOLS},       {"aliases", KEY_ALIASES},
+                 {"signatures", KEY_SIGS}, {"verified", KEY_VERIFIED}, {"scope", KEY_SCOPE}};
+    unsigned bit = 0;
+    for (size_t k = 0; k < ARRAY_LEN(known); k++)
+        if (strlen(known[k].name) == klen && memcmp(known[k].name, key, klen) == 0)
+            bit = known[k].bit;
+    if (!bit)
+        return 0;
+    if (*seen & bit)
+        return -2;
+    *seen |= bit;
+
+    struct strlist *list = bit == KEY_TOOLS     ? &e->tools
+                           : bit == KEY_ALIASES ? &e->aliases
+                           : bit == KEY_SIGS    ? &e->signatures
+                                                : NULL;
+    if (!list)
+        return set_scalar(bit == KEY_ID         ? &e->id
+                          : bit == KEY_VERIFIED ? &e->verified
+                                                : &e->scope,
+                          v, vn);
+    if (vn == 0 || v[0] == '#') {
+        *block = list;
+        return 0;
+    }
+    if (v[0] == '[')
+        return flow_list(v, vn, list);
+    return push_item(v, vn, list);
+}
+
+static int parse_front(struct entry *e, struct buf *err)
+{
+    const char *p = e->front;
+    struct line l;
+    struct strlist *block = NULL;
+    unsigned seen = 0;
+    for (int lineno = 2; next_line(&p, &l); lineno++) {
+        const char *s = l.s;
+        size_t n = l.n;
+        trim(&s, &n);
+        if (n == 0 || s[0] == '#')
+            continue;
+        if (l.s[0] == ' ' || l.s[0] == '\t' || l.s[0] == '-') {
+            if (s[0] == '-' && (n == 1 || s[1] == ' ') && block) {
+                if (push_item(s + 1, n - 1, block) != 0) {
+                    buf_printf(err, "line %d: unterminated quote", lineno);
+                    return -1;
+                }
+                continue;
+            }
+            buf_printf(err, "line %d: unsupported frontmatter syntax", lineno);
+            return -1;
+        }
+        block = NULL;
+        size_t klen = 0;
+        while (klen < n && (isalnum((unsigned char)s[klen]) || s[klen] == '_' || s[klen] == '-'))
+            klen++;
+        if (klen == 0 || klen >= n || s[klen] != ':') {
+            buf_printf(err, "line %d: expected 'key: value'", lineno);
+            return -1;
+        }
+        const char *v = s + klen + 1;
+        size_t vn = n - klen - 1;
+        trim(&v, &vn);
+        int rc = front_value(e, s, klen, v, vn, &block, &seen);
+        if (rc != 0) {
+            buf_printf(err, "line %d: %s '%.*s'", lineno,
+                       rc == -2 ? "duplicate key" : "malformed value for", (int)klen, s);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int entry_parse(const char *text, struct entry *e, struct buf *err)
+{
+    const char *p = text;
+    struct line l;
+    memset(e, 0, sizeof *e);
+    if (!next_line(&p, &l) || !is_delim(&l)) {
+        buf_puts(err, "an entry starts with a --- line opening its frontmatter");
+        return -1;
+    }
+    const char *front = p;
+    for (;;) {
+        const char *at = p;
+        if (!next_line(&p, &l)) {
+            buf_puts(err, "the frontmatter is not closed by a --- line");
+            return -1;
+        }
+        if (is_delim(&l)) {
+            e->front = xstrndup(front, (size_t)(at - front));
+            e->body = xstrdup(p);
+            break;
+        }
+    }
+    if (parse_front(e, err) != 0) {
+        entry_free(e);
+        return -1;
+    }
+    return 0;
+}
+
+void entry_free(struct entry *e)
+{
+    free(e->id);
+    strlist_free(&e->tools);
+    strlist_free(&e->aliases);
+    strlist_free(&e->signatures);
+    free(e->verified);
+    free(e->scope);
+    free(e->front);
+    free(e->body);
+    memset(e, 0, sizeof *e);
+}
+
+/* Validation --------------------------------------------------------------- */
+
+static int slug_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+int entry_valid_tool(const char *tool)
+{
+    size_t n = 0;
+    if (tool[0] == '.' || tool[0] == '-')
+        return 0;
+    for (; tool[n]; n++)
+        if (!isalnum((unsigned char)tool[n]) && !strchr("._+-", tool[n]))
+            return 0;
+    return n > 0 && n <= 64;
+}
+
+int entry_valid_id(const char *id)
+{
+    const char *slash = strchr(id, '/');
+    if (!slash || slash - id > 64)
+        return 0;
+    char dir[65];
+    memcpy(dir, id, (size_t)(slash - id));
+    dir[slash - id] = '\0';
+    if (!entry_valid_tool(dir))
+        return 0;
+    const char *s = slash + 1;
+    size_t n = strlen(s);
+    if (n == 0 || n > 64 || !slug_char(s[0]) || !slug_char(s[n - 1]))
+        return 0;
+    for (size_t k = 0; k < n; k++)
+        if (!slug_char(s[k]) && !(s[k] == '-' && s[k + 1] != '-'))
+            return 0;
+    return 1;
+}
+
+int entry_valid_sig(const char *sig)
+{
+    const char *colon = strchr(sig, ':');
+    size_t n = colon ? (size_t)(colon - sig) : strlen(sig);
+    char tool[65];
+    if (n == 0 || n > 64)
+        return 0;
+    memcpy(tool, sig, n);
+    tool[n] = '\0';
+    if (!entry_valid_tool(tool))
+        return 0;
+    if (!colon)
+        return 1;
+
+    const char *sub = colon + 1;
+    size_t m = 0;
+    for (; sub[m] && sub[m] != ':'; m++)
+        if (!slug_char(sub[m]) && sub[m] != '-' && sub[m] != '.')
+            return 0;
+    if (!sub[m])
+        return m > 0;
+
+    const char *f = sub + m + 1;
+    if (!*f)
+        return 0;
+    while (*f) {
+        if (f[0] != '-' || f[1] == '\0' || f[1] == ',')
+            return 0;
+        for (f++; *f && *f != ','; f++)
+            if (!isgraph((unsigned char)*f) || *f == '|')
+                return 0;
+        if (*f == ',' && *++f == '\0')
+            return 0;
+    }
+    return 1;
+}
+
+char *entry_sig_coarse(const char *sig)
+{
+    const char *a = strchr(sig, ':');
+    const char *b = a ? strchr(a + 1, ':') : NULL;
+    if (!b)
+        return xstrdup(sig);
+    return xstrndup(sig, (size_t)((b == a + 1 ? a : b) - sig));
+}
+
+static int valid_date(const char *d)
+{
+    if (strlen(d) != 10 || d[4] != '-' || d[7] != '-')
+        return 0;
+    for (int k = 0; k < 10; k++)
+        if (k != 4 && k != 7 && !isdigit((unsigned char)d[k]))
+            return 0;
+    return 1;
+}
+
+static int valid_scope(const char *s)
+{
+    size_t n = 0;
+    for (; s[n]; n++)
+        if (!isalnum((unsigned char)s[n]) && !strchr("._-", s[n]))
+            return 0;
+    return n > 0 && n <= 64;
+}
+
+int entry_check(const struct entry *e, struct buf *err)
+{
+    if (!e->id || !entry_valid_id(e->id)) {
+        buf_printf(err, "id '%s' must look like tool/lowercase-words", e->id ? e->id : "");
+        return -1;
+    }
+    if (e->tools.n == 0) {
+        buf_puts(err, "tools must list at least the primary tool");
+        return -1;
+    }
+    for (size_t k = 0; k < e->tools.n; k++) {
+        if (!entry_valid_tool(e->tools.v[k])) {
+            buf_printf(err, "tool '%s' is not a command name", e->tools.v[k]);
+            return -1;
+        }
+    }
+    size_t dir = (size_t)(strchr(e->id, '/') - e->id);
+    if (strlen(e->tools.v[0]) != dir || strncmp(e->tools.v[0], e->id, dir) != 0) {
+        buf_printf(err, "the first tool, '%s', must match the id's directory", e->tools.v[0]);
+        return -1;
+    }
+    if (e->signatures.n == 0) {
+        buf_puts(err, "signatures must list at least one signature");
+        return -1;
+    }
+    for (size_t k = 0; k < e->signatures.n; k++) {
+        if (!entry_valid_sig(e->signatures.v[k])) {
+            buf_printf(err,
+                       "signature '%s' is malformed; quote signatures that contain commas, as in "
+                       "\"tshark::-Y,-r\"",
+                       e->signatures.v[k]);
+            return -1;
+        }
+    }
+    for (size_t k = 0; k < e->aliases.n; k++) {
+        if (strpbrk(e->aliases.v[k], "|\t\n")) {
+            buf_printf(err, "alias '%s' may not contain '|', tabs or newlines", e->aliases.v[k]);
+            return -1;
+        }
+    }
+    if (e->verified && !valid_date(e->verified)) {
+        buf_printf(err, "verified '%s' must be a date, YYYY-MM-DD", e->verified);
+        return -1;
+    }
+    if (e->scope && !valid_scope(e->scope)) {
+        buf_printf(err, "scope '%s' must be global or a project name", e->scope);
+        return -1;
+    }
+    return 0;
+}
+
+static int section_index(const char *name, size_t n)
+{
+    for (size_t k = 0; k < ARRAY_LEN(required); k++)
+        if (name_is(name, n, required[k]))
+            return (int)k;
+    for (size_t k = 0; k < ARRAY_LEN(optional); k++)
+        if (name_is(name, n, optional[k]))
+            return (int)(ARRAY_LEN(required) + k);
+    return -1;
+}
+
+int entry_check_body(const char *body, struct buf *err)
+{
+    enum { NSECT = ARRAY_LEN(required) + ARRAY_LEN(optional) };
+    int seen[NSECT] = {0}, filled[NSECT] = {0}, cur = -1, fence = 0;
+    const char *p = body, *name;
+    size_t n;
+    struct line l;
+    while (next_line(&p, &l)) {
+        if (!fence && heading(&l, &name, &n)) {
+            cur = section_index(name, n);
+            if (cur < 0) {
+                buf_printf(err, "unknown section '## %.*s'", (int)n, name);
+                return -1;
+            }
+            if (seen[cur]++) {
+                buf_printf(err, "section '## %.*s' appears twice", (int)n, name);
+                return -1;
+            }
+            continue;
+        }
+        if (is_fence(&l))
+            fence = !fence;
+        const char *s = l.s;
+        size_t len = l.n;
+        trim(&s, &len);
+        if (len == 0)
+            continue;
+        if (cur < 0) {
+            buf_puts(err, "text before the first section; the body starts with ## Goal");
+            return -1;
+        }
+        filled[cur] = 1;
+    }
+    for (size_t k = 0; k < ARRAY_LEN(required); k++) {
+        if (!seen[k] || !filled[k]) {
+            buf_printf(err, "section '## %s' is %s", required[k], seen[k] ? "empty" : "missing");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Editing ------------------------------------------------------------------ */
+
+static int needs_quote(const char *s)
+{
+    size_t n = strlen(s);
+    if (n == 0 || isspace((unsigned char)s[0]) || isspace((unsigned char)s[n - 1]))
+        return 1;
+    if (strchr("-?:,[]{}#&*!|>'\"%@`", s[0]))
+        return 1;
+    return strpbrk(s, ",[]{}\"\t\n") || strstr(s, ": ") || strstr(s, " #");
+}
+
+static void put_scalar(struct buf *b, const char *s)
+{
+    if (!needs_quote(s)) {
+        buf_puts(b, s);
+        return;
+    }
+    buf_putc(b, '"');
+    for (; *s; s++) {
+        if (*s == '"' || *s == '\\')
+            buf_putc(b, '\\');
+        buf_putc(b, *s);
+    }
+    buf_putc(b, '"');
+}
+
+static void front_put(struct entry *e, const char *key, const char *value)
+{
+    struct buf out = BUF_INIT;
+    const char *p = e->front;
+    struct line l;
+    size_t klen = strlen(key);
+    int done = 0, skipping = 0;
+    while (next_line(&p, &l)) {
+        if (skipping && l.n && (l.s[0] == ' ' || l.s[0] == '\t' || l.s[0] == '-'))
+            continue;
+        skipping = 0;
+        if (!done && l.n > klen && memcmp(l.s, key, klen) == 0 && l.s[klen] == ':') {
+            buf_printf(&out, "%s: %s\n", key, value);
+            done = skipping = 1;
+            continue;
+        }
+        buf_put(&out, l.s, l.n);
+        buf_putc(&out, '\n');
+    }
+    if (!done)
+        buf_printf(&out, "%s: %s\n", key, value);
+    free(e->front);
+    e->front = buf_detach(&out);
+}
+
+void entry_set(struct entry *e, const char *key, const char *value)
+{
+    struct buf v = BUF_INIT;
+    put_scalar(&v, value);
+    front_put(e, key, v.ptr);
+    buf_free(&v);
+    char **field = strcmp(key, "id") == 0         ? &e->id
+                   : strcmp(key, "verified") == 0 ? &e->verified
+                   : strcmp(key, "scope") == 0    ? &e->scope
+                                                  : NULL;
+    if (field) {
+        free(*field);
+        *field = xstrdup(value);
+    }
+}
+
+void entry_set_list(struct entry *e, const char *key, const struct strlist *items)
+{
+    struct buf v = BUF_INIT;
+    buf_putc(&v, '[');
+    for (size_t k = 0; k < items->n; k++) {
+        if (k)
+            buf_puts(&v, ", ");
+        put_scalar(&v, items->v[k]);
+    }
+    buf_putc(&v, ']');
+    front_put(e, key, v.ptr);
+    buf_free(&v);
+
+    struct strlist *list = strcmp(key, "tools") == 0        ? &e->tools
+                           : strcmp(key, "aliases") == 0    ? &e->aliases
+                           : strcmp(key, "signatures") == 0 ? &e->signatures
+                                                            : NULL;
+    if (list && list != items) {
+        strlist_free(list);
+        for (size_t k = 0; k < items->n; k++)
+            strlist_push(list, items->v[k]);
+    }
+}
+
+void entry_text(const struct entry *e, struct buf *out)
+{
+    buf_puts(out, "---\n");
+    buf_puts(out, e->front);
+    if (e->front[0] && e->front[strlen(e->front) - 1] != '\n')
+        buf_putc(out, '\n');
+    buf_puts(out, "---\n");
+    buf_puts(out, e->body);
+}
+
+/* Locate section name: [*start, *end) spans its content, *next the following heading. */
+static int find_section(const char *body, const char *name, const char **start, const char **end)
+{
+    const char *p = body, *hname;
+    size_t hn;
+    struct line l;
+    int fence = 0, in = 0;
+    while (next_line(&p, &l)) {
+        if (!fence && heading(&l, &hname, &hn)) {
+            if (in) {
+                *end = l.s;
+                return 1;
+            }
+            if (name_is(hname, hn, name)) {
+                in = 1;
+                *start = p;
+            }
+            continue;
+        }
+        if (is_fence(&l))
+            fence = !fence;
+    }
+    if (in)
+        *end = p;
+    return in;
+}
+
+char *entry_section(const char *body, const char *name)
+{
+    const char *start, *end;
+    if (!find_section(body, name, &start, &end))
+        return NULL;
+    size_t n = (size_t)(end - start);
+    trim(&start, &n);
+    return xstrndup(start, n);
+}
+
+void entry_add_variation(struct entry *e, const char *text)
+{
+    const char *start, *end, *t = text;
+    size_t tn = strlen(text);
+    struct buf b = BUF_INIT;
+    trim(&t, &tn);
+    if (find_section(e->body, "Variations", &start, &end)) {
+        size_t keep = (size_t)(end - e->body);
+        while (keep && isspace((unsigned char)e->body[keep - 1]))
+            keep--;
+        buf_put(&b, e->body, keep);
+        buf_puts(&b, "\n\n");
+        buf_put(&b, t, tn);
+        buf_puts(&b, "\n");
+        if (*end) {
+            buf_puts(&b, "\n");
+            buf_puts(&b, end);
+        }
+    } else {
+        size_t keep = strlen(e->body);
+        while (keep && isspace((unsigned char)e->body[keep - 1]))
+            keep--;
+        buf_put(&b, e->body, keep);
+        buf_puts(&b, "\n\n## Variations\n\n");
+        buf_put(&b, t, tn);
+        buf_puts(&b, "\n");
+    }
+    free(e->body);
+    e->body = buf_detach(&b);
+}
+
+/* Secrets ------------------------------------------------------------------ */
+
+/* <branch>, <file-name>: a placeholder the reader fills in, never a value. */
+static int placeholder(const char *w, size_t n)
+{
+    if (n < 3 || w[0] != '<' || w[n - 1] != '>')
+        return 0;
+    for (size_t k = 1; k + 1 < n; k++)
+        if (!islower((unsigned char)w[k]) && w[k] != '-' && w[k] != '_')
+            return 0;
+    return 1;
+}
+
+int entry_scrub(const char *text, struct buf *out)
+{
+    const char *p = text;
+    struct line l;
+    int changed = 0, fence = 0, commands = 0;
+    while (next_line(&p, &l)) {
+        const char *name;
+        size_t hn;
+        if (!fence && heading(&l, &name, &hn))
+            commands = name_is(name, hn, "Commands");
+        if (is_fence(&l))
+            fence = !fence;
+
+        /* Flag context such as --password <value> applies only inside code. */
+        int tick = 0;
+        char *prev = NULL;
+        for (size_t i = 0; i < l.n;) {
+            char c = l.s[i];
+            if (isspace((unsigned char)c) || c == '`') {
+                if (c == '`') {
+                    tick = !tick;
+                    free(prev);
+                    prev = NULL;
+                }
+                buf_putc(out, c);
+                i++;
+                continue;
+            }
+            size_t j = i;
+            while (j < l.n && !isspace((unsigned char)l.s[j]) && l.s[j] != '`')
+                j++;
+            char *w = xstrndup(l.s + i, j - i);
+            int code = fence || commands || tick;
+            struct redact_ctx ctx = {code ? prev : NULL, NULL};
+            char *r = placeholder(w, j - i) ? NULL : redact_word(w, &ctx);
+            buf_puts(out, r ? r : w);
+            changed += r != NULL;
+            free(r);
+            free(prev);
+            prev = w;
+            i = j;
+        }
+        free(prev);
+        if (l.s + l.n < p)
+            buf_putc(out, '\n');
+    }
+    if (!out->ptr)
+        buf_put(out, "", 0);
+    return changed;
+}
+
+/* Helpers ------------------------------------------------------------------ */
+
+char *entry_slug(const char *text)
+{
+    struct buf b = BUF_INIT;
+    int gap = 0;
+    for (const char *s = text; *s; s++) {
+        char c = (char)tolower((unsigned char)*s);
+        if (slug_char(c)) {
+            int dash = gap && b.len;
+            if (b.len + (size_t)dash + 1 > SLUG_MAX)
+                break;
+            if (dash)
+                buf_putc(&b, '-');
+            buf_putc(&b, c);
+            gap = 0;
+        } else {
+            gap = 1;
+        }
+    }
+    if (b.len == 0) {
+        buf_free(&b);
+        return xstrdup("entry");
+    }
+    return buf_detach(&b);
+}
+
+#define C_DIM   "\033[2m"
+#define C_HEAD  "\033[1;34m"
+#define C_BOLD  "\033[1m"
+#define C_CODE  "\033[36m"
+#define C_RESET "\033[0m"
+
+static void put_colored(struct buf *out, const char *color, const struct line *l)
+{
+    buf_puts(out, color);
+    buf_put(out, l->s, l->n);
+    buf_puts(out, C_RESET);
+}
+
+static void put_inline(struct buf *out, const struct line *l)
+{
+    int tick = 0;
+    for (size_t k = 0; k < l->n; k++) {
+        if (l->s[k] == '`' && !tick)
+            buf_puts(out, C_CODE);
+        buf_putc(out, l->s[k]);
+        if (l->s[k] == '`' && tick)
+            buf_puts(out, C_RESET);
+        if (l->s[k] == '`')
+            tick = !tick;
+    }
+    if (tick)
+        buf_puts(out, C_RESET);
+}
+
+void entry_highlight(const char *text, struct buf *out)
+{
+    const char *p = text, *name;
+    size_t hn;
+    struct line l;
+    int first = 1, front = 0, fence = 0, commands = 0;
+    while (next_line(&p, &l)) {
+        if ((first && is_delim(&l)) || front) {
+            front = first || !is_delim(&l);
+            put_colored(out, C_DIM, &l);
+        } else if (is_fence(&l) || fence) {
+            fence ^= is_fence(&l);
+            put_colored(out, C_CODE, &l);
+        } else if (heading(&l, &name, &hn)) {
+            commands = name_is(name, hn, "Commands");
+            put_colored(out, C_HEAD, &l);
+        } else if (starts(&l, "### ")) {
+            put_colored(out, C_BOLD, &l);
+        } else if (commands && l.n) {
+            put_colored(out, C_CODE, &l);
+        } else {
+            put_inline(out, &l);
+        }
+        buf_putc(out, '\n');
+        first = 0;
+    }
+    if (!out->ptr)
+        buf_put(out, "", 0);
+}

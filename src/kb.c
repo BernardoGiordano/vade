@@ -1,0 +1,501 @@
+#include "kb.h"
+
+#include "proc.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define INDEX_MAX_SIZE (1u << 24)
+
+int kb_global_root(struct buf *root, struct buf *err)
+{
+    if (vade_home(root) != 0) {
+        buf_puts(err, "neither VADE_HOME nor HOME is set");
+        return -1;
+    }
+    buf_puts(root, "/kb");
+    return 0;
+}
+
+static int is_dir(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+int kb_find_project(const char *dir, struct buf *root, struct buf *name)
+{
+    struct buf global = BUF_INIT, gerr = BUF_INIT, cand = BUF_INIT;
+    char gpath[PATH_MAX], cpath[PATH_MAX];
+    int have_global = kb_global_root(&global, &gerr) == 0 && realpath(global.ptr, gpath);
+    char *cur = xstrdup(dir);
+    int found = 0;
+    for (;;) {
+        buf_reset(&cand);
+        buf_printf(&cand, "%s/.vade/kb", strcmp(cur, "/") == 0 ? "" : cur);
+        if (is_dir(cand.ptr) && realpath(cand.ptr, cpath) &&
+            !(have_global && strcmp(cpath, gpath) == 0)) {
+            const char *base = strrchr(cur, '/');
+            buf_puts(root, cand.ptr);
+            buf_puts(name, base && base[1] ? base + 1 : "root");
+            found = 1;
+            break;
+        }
+        char *slash = strrchr(cur, '/');
+        if (!slash || strcmp(cur, "/") == 0)
+            break;
+        if (slash == cur)
+            slash[1] = '\0';
+        else
+            *slash = '\0';
+    }
+    free(cur);
+    buf_free(&global);
+    buf_free(&gerr);
+    buf_free(&cand);
+    return found;
+}
+
+void kb_free(struct kb *kb)
+{
+    free(kb->root);
+    free(kb->scope);
+    for (size_t k = 0; k < kb->n; k++)
+        entry_free(&kb->ents[k]);
+    free(kb->ents);
+    memset(kb, 0, sizeof *kb);
+}
+
+static void clear_entries(struct kb *kb)
+{
+    for (size_t k = 0; k < kb->n; k++)
+        entry_free(&kb->ents[k]);
+    free(kb->ents);
+    kb->ents = NULL;
+    kb->n = kb->cap = 0;
+}
+
+static int cmp_entry(const void *a, const void *b)
+{
+    return strcmp(((const struct entry *)a)->id, ((const struct entry *)b)->id);
+}
+
+static int cmp_name(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Visible names in dir, sorted. Returns -1 when dir cannot be opened. */
+static int list_dir(const char *dir, struct strlist *out)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL)
+        if (de->d_name[0] != '.')
+            strlist_push(out, de->d_name);
+    closedir(d);
+    if (out->n > 1)
+        qsort(out->v, out->n, sizeof *out->v, cmp_name);
+    return 0;
+}
+
+static void scan_file(const char *root, const char *dir, const char *file, struct kb *kb,
+                      struct buf *warn)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT, e2 = BUF_INIT, want = BUF_INIT;
+    struct entry e;
+    size_t n = strlen(file);
+    buf_printf(&path, "%s/%s/%s", root, dir, file);
+    buf_printf(&want, "%s/%.*s", dir, (int)(n - 3), file);
+    if (read_file(path.ptr, ENTRY_MAX_SIZE, &text) != 0) {
+        buf_printf(warn, "%s: %s\n", path.ptr, strerror(errno));
+    } else if (entry_parse(text.ptr, &e, &e2) != 0) {
+        buf_printf(warn, "%s: %s\n", path.ptr, e2.ptr);
+    } else {
+        if (entry_check(&e, &e2) != 0) {
+            buf_printf(warn, "%s: %s\n", path.ptr, e2.ptr);
+            entry_free(&e);
+        } else if (strcmp(e.id, want.ptr) != 0) {
+            buf_printf(warn, "%s: id '%s' does not match the file's path\n", path.ptr, e.id);
+            entry_free(&e);
+        } else {
+            VEC_PUSH(kb->ents, kb->n, kb->cap, e);
+        }
+    }
+    buf_free(&path);
+    buf_free(&text);
+    buf_free(&e2);
+    buf_free(&want);
+}
+
+int kb_scan(const char *root, struct kb *kb, struct buf *warn, struct buf *err)
+{
+    struct strlist dirs = STRLIST_INIT;
+    if (list_dir(root, &dirs) != 0) {
+        buf_printf(err, "%s: %s", root, strerror(errno));
+        return -1;
+    }
+    clear_entries(kb);
+    for (size_t k = 0; k < dirs.n; k++) {
+        struct buf sub = BUF_INIT;
+        struct strlist files = STRLIST_INIT;
+        buf_printf(&sub, "%s/%s", root, dirs.v[k]);
+        if (is_dir(sub.ptr) && list_dir(sub.ptr, &files) == 0) {
+            for (size_t m = 0; m < files.n; m++) {
+                size_t n = strlen(files.v[m]);
+                if (n > 3 && strcmp(files.v[m] + n - 3, ".md") == 0)
+                    scan_file(root, dirs.v[k], files.v[m], kb, warn);
+            }
+        }
+        strlist_free(&files);
+        buf_free(&sub);
+    }
+    strlist_free(&dirs);
+    if (kb->n > 1)
+        qsort(kb->ents, kb->n, sizeof *kb->ents, cmp_entry);
+    return 0;
+}
+
+static void put_list(struct buf *b, const struct strlist *l)
+{
+    for (size_t k = 0; k < l->n; k++) {
+        if (k)
+            buf_putc(b, '|');
+        buf_puts(b, l->v[k]);
+    }
+}
+
+void kb_index_text(const struct kb *kb, struct buf *out)
+{
+    buf_puts(out, KB_INDEX_HEADER "\n");
+    for (size_t k = 0; k < kb->n; k++) {
+        const struct entry *e = &kb->ents[k];
+        buf_puts(out, e->id);
+        buf_putc(out, '\t');
+        put_list(out, &e->tools);
+        buf_putc(out, '\t');
+        put_list(out, &e->aliases);
+        buf_putc(out, '\t');
+        put_list(out, &e->signatures);
+        buf_putc(out, '\n');
+    }
+}
+
+static void split_list(const char *s, size_t n, struct strlist *out)
+{
+    size_t start = 0;
+    for (size_t k = 0; k <= n; k++) {
+        if (k == n || s[k] == '|') {
+            if (k > start) {
+                char *item = xstrndup(s + start, k - start);
+                strlist_push(out, item);
+                free(item);
+            }
+            start = k + 1;
+        }
+    }
+}
+
+int kb_index_parse(const char *text, struct kb *kb, struct buf *err)
+{
+    clear_entries(kb);
+    const char *p = text;
+    for (int lineno = 1; *p; lineno++) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        const char *cols[5];
+        size_t lens[4], ncol = 0;
+        cols[0] = p;
+        for (size_t k = 0; k <= n && ncol < 4; k++) {
+            if (k == n || p[k] == '\t') {
+                lens[ncol] = (size_t)(p + k - cols[ncol]);
+                cols[++ncol] = p + k + 1;
+            }
+        }
+        int header = n == strlen(KB_INDEX_HEADER) && memcmp(p, KB_INDEX_HEADER, n) == 0;
+        if (n > 0 && !header) {
+            if (ncol != 4 || cols[4] <= p + n || lens[0] == 0) {
+                buf_printf(err, "index.tsv line %d: expected four tab-separated columns", lineno);
+                clear_entries(kb);
+                return -1;
+            }
+            struct entry e;
+            memset(&e, 0, sizeof e);
+            e.id = xstrndup(cols[0], lens[0]);
+            split_list(cols[1], lens[1], &e.tools);
+            split_list(cols[2], lens[2], &e.aliases);
+            split_list(cols[3], lens[3], &e.signatures);
+            VEC_PUSH(kb->ents, kb->n, kb->cap, e);
+        }
+        p += nl ? n + 1 : n;
+    }
+    return 0;
+}
+
+int kb_load(struct kb *kb, const char *root, const char *scope, int project, struct buf *err)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT, warn = BUF_INIT;
+    memset(kb, 0, sizeof *kb);
+    kb->root = xstrdup(root);
+    kb->scope = xstrdup(scope);
+    kb->project = project;
+    buf_printf(&path, "%s/index.tsv", root);
+    int rc;
+    if (read_file(path.ptr, INDEX_MAX_SIZE, &text) == 0) {
+        rc = kb_index_parse(text.ptr, kb, err);
+    } else if (errno == ENOENT) {
+        rc = kb_scan(root, kb, &warn, err);
+    } else {
+        buf_printf(err, "%s: %s", path.ptr, strerror(errno));
+        rc = -1;
+    }
+    buf_free(&path);
+    buf_free(&text);
+    buf_free(&warn);
+    if (rc != 0)
+        kb_free(kb);
+    return rc;
+}
+
+int kb_reindex(struct kb *kb, struct buf *warn, struct buf *err)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT;
+    if (kb_scan(kb->root, kb, warn, err) != 0)
+        return -1;
+    kb_index_text(kb, &text);
+    buf_printf(&path, "%s/index.tsv", kb->root);
+    int rc = write_file(path.ptr, text.ptr, text.len);
+    if (rc != 0)
+        buf_printf(err, "write %s: %s", path.ptr, strerror(errno));
+    buf_free(&path);
+    buf_free(&text);
+    return rc;
+}
+
+const struct entry *kb_get(const struct kb *kb, const char *id)
+{
+    for (size_t k = 0; k < kb->n; k++)
+        if (strcmp(kb->ents[k].id, id) == 0)
+            return &kb->ents[k];
+    return NULL;
+}
+
+void kb_entry_path(const struct kb *kb, const char *id, struct buf *path)
+{
+    buf_printf(path, "%s/%s.md", kb->root, id);
+}
+
+int kb_read_entry(const struct kb *kb, const char *id, struct entry *e, struct buf *err)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT, perr = BUF_INIT;
+    kb_entry_path(kb, id, &path);
+    int rc = read_file(path.ptr, ENTRY_MAX_SIZE, &text);
+    if (rc != 0)
+        buf_printf(err, "%s: %s", path.ptr, strerror(errno));
+    if (rc == 0 && (rc = entry_parse(text.ptr, e, &perr)) != 0)
+        buf_printf(err, "%s: %s", path.ptr, perr.ptr);
+    buf_free(&path);
+    buf_free(&text);
+    buf_free(&perr);
+    return rc;
+}
+
+int kb_write_entry(const struct kb *kb, const struct entry *e, struct buf *err)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT;
+    kb_entry_path(kb, e->id, &path);
+    char *slash = strrchr(path.ptr, '/');
+    *slash = '\0';
+    int rc = mkdir_p(path.ptr, 0755);
+    *slash = '/';
+    entry_text(e, &text);
+    if (rc == 0)
+        rc = write_file(path.ptr, text.ptr, text.len);
+    if (rc != 0)
+        buf_printf(err, "write %s: %s", path.ptr, strerror(errno));
+    buf_free(&path);
+    buf_free(&text);
+    return rc;
+}
+
+/* Run git; *status is its exit code. A nonzero status adds git's message to err under what. */
+static int git(const char *const *args, const char *what, int *status, struct buf *err)
+{
+    struct buf gout = BUF_INIT, gerr = BUF_INIT;
+    struct proc p = {args, NULL, 0, 0};
+    int rc = proc_run(&p, &gout, &gerr, status, err);
+    if (rc == 0 && *status == 127) {
+        buf_puts(err, "git is not installed");
+        rc = -1;
+    } else if (rc == 0 && *status != 0) {
+        size_t n = gerr.len;
+        while (n && (gerr.ptr[n - 1] == '\n' || gerr.ptr[n - 1] == ' '))
+            n--;
+        buf_printf(err, "git %s: %.*s", what, (int)n, gerr.ptr);
+    }
+    buf_free(&gout);
+    buf_free(&gerr);
+    return rc;
+}
+
+/* git -C root <args> <paths> */
+static int git_paths(const char *root, const char *const *args, size_t nargs,
+                     const char *const *paths, size_t npaths, int *status, struct buf *err)
+{
+    const char **argv = xreallocarray(NULL, nargs + npaths + 4, sizeof *argv);
+    size_t k = 0;
+    argv[k++] = "git";
+    argv[k++] = "-C";
+    argv[k++] = root;
+    for (size_t m = 0; m < nargs; m++)
+        argv[k++] = args[m];
+    for (size_t m = 0; m < npaths; m++)
+        argv[k++] = paths[m];
+    argv[k] = NULL;
+    int rc = git(argv, args[0], status, err);
+    free(argv);
+    return rc;
+}
+
+int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const char *msg,
+              int *committed, struct buf *err)
+{
+    static const char *const in_tree[] = {"rev-parse", "--is-inside-work-tree"};
+    static const char *const add[] = {"add", "--"};
+    static const char *const staged[] = {"diff", "--cached", "--quiet", "--"};
+    const char *const commit[] = {"commit", "-q", "-m", msg, "--"};
+    struct buf ignored = BUF_INIT;
+    int status;
+    *committed = 0;
+    if (git_paths(kb->root, in_tree, 2, NULL, 0, &status, &ignored) != 0 || status != 0) {
+        buf_free(&ignored);
+        return 0;
+    }
+    buf_reset(&ignored);
+    if (git_paths(kb->root, add, 2, paths, n, &status, err) != 0 || status != 0)
+        return -1;
+    if (git_paths(kb->root, staged, 4, paths, n, &status, &ignored) != 0) {
+        buf_puts(err, ignored.ptr);
+        buf_free(&ignored);
+        return -1;
+    }
+    buf_free(&ignored);
+    if (status == 0)
+        return 0;
+    if (git_paths(kb->root, commit, 5, paths, n, &status, err) != 0 || status != 0)
+        return -1;
+    *committed = 1;
+    return 0;
+}
+
+int kb_git_init(const char *root, struct buf *err)
+{
+    const char *const argv[] = {"git", "init", "-q", root, NULL};
+    int status;
+    return git(argv, "init", &status, err) == 0 && status == 0 ? 0 : -1;
+}
+
+int kb_git_clone(const char *url, const char *root, struct buf *err)
+{
+    const char *const argv[] = {"git", "clone", "-q", "--", url, root, NULL};
+    int status;
+    return git(argv, "clone", &status, err) == 0 && status == 0 ? 0 : -1;
+}
+
+int kb_lock(int *fd, struct buf *err)
+{
+    struct buf path = BUF_INIT;
+    if (vade_home(&path) != 0 || mkdir_p(path.ptr, 0700) != 0) {
+        buf_puts(err, "cannot create the vade home directory");
+        buf_free(&path);
+        return -1;
+    }
+    buf_puts(&path, "/write.lock");
+    *fd = open(path.ptr, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    struct flock fl;
+    memset(&fl, 0, sizeof fl);
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    int rc = *fd < 0 ? -1 : 0;
+    while (rc == 0 && fcntl(*fd, F_SETLKW, &fl) != 0)
+        if (errno != EINTR)
+            rc = -1;
+    if (rc != 0) {
+        buf_printf(err, "lock %s: %s", path.ptr, strerror(errno));
+        if (*fd >= 0)
+            close(*fd);
+        *fd = -1;
+    }
+    buf_free(&path);
+    return rc;
+}
+
+void kb_unlock(int fd)
+{
+    if (fd >= 0)
+        close(fd);
+}
+
+int kbset_open(struct kbset *s, const char *cwd, struct buf *err)
+{
+    struct buf root = BUF_INIT, name = BUF_INIT;
+    memset(s, 0, sizeof *s);
+    int rc = kb_global_root(&root, err);
+    if (rc == 0 && is_dir(root.ptr)) {
+        rc = kb_load(&s->global, root.ptr, "global", 0, err);
+        s->has_global = rc == 0;
+    }
+    buf_reset(&root);
+    if (rc == 0 && cwd && kb_find_project(cwd, &root, &name)) {
+        rc = kb_load(&s->project, root.ptr, name.ptr, 1, err);
+        s->has_project = rc == 0;
+    }
+    buf_free(&root);
+    buf_free(&name);
+    if (rc != 0)
+        kbset_free(s);
+    return rc;
+}
+
+void kbset_free(struct kbset *s)
+{
+    if (s->has_global)
+        kb_free(&s->global);
+    if (s->has_project)
+        kb_free(&s->project);
+    memset(s, 0, sizeof *s);
+}
+
+void kbset_view(const struct kbset *s, struct view *out)
+{
+    memset(out, 0, sizeof *out);
+    if (s->has_project) {
+        for (size_t k = 0; k < s->project.n; k++) {
+            struct view_item it = {&s->project.ents[k], &s->project};
+            VEC_PUSH(out->v, out->n, out->cap, it);
+        }
+    }
+    if (s->has_global) {
+        for (size_t k = 0; k < s->global.n; k++) {
+            const struct entry *e = &s->global.ents[k];
+            if (s->has_project && kb_get(&s->project, e->id))
+                continue;
+            struct view_item it = {e, &s->global};
+            VEC_PUSH(out->v, out->n, out->cap, it);
+        }
+    }
+}
+
+void view_free(struct view *v)
+{
+    free(v->v);
+    memset(v, 0, sizeof *v);
+}

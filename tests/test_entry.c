@@ -1,0 +1,416 @@
+#include "test.h"
+
+#include "entry.h"
+
+#include <stdlib.h>
+
+static const char good[] = "---\n"
+                           "id: git/merge-branch\n"
+                           "tools: [git]\n"
+                           "aliases: [merge two branches, \"a, b\", 'it''s']\n"
+                           "signatures: [git:merge, \"tshark::-Y,-r\"]\n"
+                           "verified: 2026-11-06\n"
+                           "scope: global\n"
+                           "owner: me  # kept as is\n"
+                           "---\n"
+                           "## Goal\n"
+                           "Merge.\n"
+                           "\n"
+                           "## Commands\n"
+                           "git merge --no-ff main\n"
+                           "\n"
+                           "## Why these flags\n"
+                           "`--no-ff` keeps the branch.\n"
+                           "\n"
+                           "## Gotchas\n"
+                           "Conflicts.\n";
+
+static void join(const struct strlist *l, struct buf *out)
+{
+    for (size_t k = 0; k < l->n; k++)
+        buf_printf(out, "%s%s", k ? "|" : "", l->v[k]);
+}
+
+static void test_parse(void)
+{
+    struct entry e;
+    struct buf err = BUF_INIT, got = BUF_INIT;
+    CHECK_INT(entry_parse(good, &e, &err), 0);
+    CHECK_STR(e.id, "git/merge-branch");
+    join(&e.tools, &got);
+    buf_putc(&got, ';');
+    join(&e.aliases, &got);
+    buf_putc(&got, ';');
+    join(&e.signatures, &got);
+    CHECK_STR(got.ptr, "git;merge two branches|a, b|it's;git:merge|tshark::-Y,-r");
+    CHECK_STR(e.verified, "2026-11-06");
+    CHECK_STR(e.scope, "global");
+    CHECK(strncmp(e.body, "## Goal\n", 8) == 0);
+    CHECK_INT(entry_check(&e, &err), 0);
+    CHECK_INT(entry_check_body(e.body, &err), 0);
+
+    buf_reset(&got);
+    entry_text(&e, &got);
+    CHECK_STR(got.ptr, good);
+    entry_free(&e);
+    buf_free(&err);
+    buf_free(&got);
+}
+
+static void test_parse_forms(void)
+{
+    static const struct {
+        const char *front;
+        const char *want; /* id;tools;aliases;signatures, or "!" and the error */
+    } cases[] = {
+        {"id: \"a/b\"\ntools:\n  - git\n  - 'ssh'\nsignatures: git\n", "a/b;git|ssh;;git"},
+        {"aliases: []\ntools: [ x , ]\n", ";x;;"},
+        {"tools: # comment\n- git\n", ";git;;"},
+        {"id: x # trailing\n", "x;;;"},
+        {"\n# comment line\nid: x\r\n", "x;;;"},
+        {"id: \"a\\\"b\"\n", "a\"b;;;"},
+        {"tools: [a, b] # note\n", ";a|b;;"},
+        {"tools: [a, b\n", "!line 2: malformed value for 'tools'"},
+        {"tools: [a] x\n", "!line 2: malformed value for 'tools'"},
+        {"id: \"open\n", "!line 2: malformed value for 'id'"},
+        {"id: 'x' y\n", "!line 2: malformed value for 'id'"},
+        {"tools: ['a]\n", "!line 2: malformed value for 'tools'"},
+        {"id: a\nid: b\n", "!line 3: duplicate key 'id'"},
+        {"just text\n", "!line 2: expected 'key: value'"},
+        {"  indented: x\n", "!line 2: unsupported frontmatter syntax"},
+        {"- orphan\n", "!line 2: unsupported frontmatter syntax"},
+        {"tools:\n  - \"open\n", "!line 3: unterminated quote"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf text = BUF_INIT, got = BUF_INIT, err = BUF_INIT;
+        struct entry e;
+        buf_printf(&text, "---\n%s---\nbody\n", cases[k].front);
+        if (entry_parse(text.ptr, &e, &err) == 0) {
+            buf_printf(&got, "%s;", e.id ? e.id : "");
+            join(&e.tools, &got);
+            buf_putc(&got, ';');
+            join(&e.aliases, &got);
+            buf_putc(&got, ';');
+            join(&e.signatures, &got);
+            entry_free(&e);
+        } else {
+            buf_printf(&got, "!%s", err.ptr);
+        }
+        CHECK_STR(got.ptr, cases[k].want);
+        buf_free(&text);
+        buf_free(&got);
+        buf_free(&err);
+    }
+
+    static const char *const bad[] = {"", "no frontmatter\n", "---\nid: x\n", "--- x\n"};
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        struct entry e;
+        struct buf err = BUF_INIT;
+        CHECK_INT(entry_parse(bad[k], &e, &err), -1);
+        CHECK(err.len > 0);
+        buf_free(&err);
+    }
+}
+
+static void test_check(void)
+{
+    static const struct {
+        const char *front;
+        const char *err; /* NULL when valid */
+    } cases[] = {
+        {"id: git/x\ntools: [git]\nsignatures: [git]\n", NULL},
+        {"tools: [git]\nsignatures: [git]\n", "id '' must look like tool/lowercase-words"},
+        {"id: git/X\ntools: [git]\nsignatures: [git]\n",
+         "id 'git/X' must look like tool/lowercase-words"},
+        {"id: git/x\nsignatures: [git]\n", "tools must list at least the primary tool"},
+        {"id: git/x\ntools: [git, 'a b']\nsignatures: [git]\n", "tool 'a b' is not a command name"},
+        {"id: git/x\ntools: [ssh, git]\nsignatures: [git]\n",
+         "the first tool, 'ssh', must match the id's directory"},
+        {"id: git/x\ntools: [gi]\nsignatures: [git]\n",
+         "the first tool, 'gi', must match the id's directory"},
+        {"id: git/x\ntools: [git]\n", "signatures must list at least one signature"},
+        {"id: tshark/x\ntools: [tshark]\nsignatures: [tshark::-Y, -r]\n",
+         "signature '-r' is malformed; quote signatures that contain commas, as in "
+         "\"tshark::-Y,-r\""},
+        {"id: git/x\ntools: [git]\naliases: ['a|b']\nsignatures: [git]\n",
+         "alias 'a|b' may not contain '|', tabs or newlines"},
+        {"id: git/x\ntools: [git]\nsignatures: [git]\nverified: yesterday\n",
+         "verified 'yesterday' must be a date, YYYY-MM-DD"},
+        {"id: git/x\ntools: [git]\nsignatures: [git]\nscope: 'my project'\n",
+         "scope 'my project' must be global or a project name"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf text = BUF_INIT, err = BUF_INIT;
+        struct entry e;
+        buf_printf(&text, "---\n%s---\n", cases[k].front);
+        CHECK_INT(entry_parse(text.ptr, &e, &err), 0);
+        CHECK_INT(entry_check(&e, &err), cases[k].err ? -1 : 0);
+        if (cases[k].err)
+            CHECK_STR(err.ptr, cases[k].err);
+        entry_free(&e);
+        buf_free(&text);
+        buf_free(&err);
+    }
+}
+
+static void test_check_body(void)
+{
+    static const char sections[] =
+        "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n";
+    static const struct {
+        const char *body;
+        const char *err;
+    } cases[] = {
+        {sections, NULL},
+        {"\n## goal\nG\n## COMMANDS\n```\n## not a heading\n```\n## Why these flags\nW\n"
+         "## Gotchas\nX\n## See also\ngit/x\n## Variations\n### v\nt\n",
+         NULL},
+        {"Intro\n## Goal\nG\n", "text before the first section; the body starts with ## Goal"},
+        {"## Goal\nG\n## Notes\nN\n", "unknown section '## Notes'"},
+        {"## Goal\nG\n## Goal\nG\n", "section '## Goal' appears twice"},
+        {"## Goal\nG\n## Commands\nC\n## Why these flags\nW\n", "section '## Gotchas' is missing"},
+        {"## Goal\n\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n",
+         "section '## Goal' is empty"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf err = BUF_INIT;
+        CHECK_INT(entry_check_body(cases[k].body, &err), cases[k].err ? -1 : 0);
+        if (cases[k].err)
+            CHECK_STR(err.ptr, cases[k].err);
+        buf_free(&err);
+    }
+}
+
+static void test_validators(void)
+{
+    static const struct {
+        const char *s;
+        int id, sig;
+    } cases[] = {
+        {"git/merge-branch", 1, 0},
+        {"docker-compose/up-2", 1, 0},
+        {"git/Merge", 0, 0},
+        {"git/merge--branch", 0, 0},
+        {"git/-x", 0, 0},
+        {"git/x-", 0, 0},
+        {"git/", 0, 0},
+        {"/x", 0, 0},
+        {".git/x", 0, 0},
+        {"git", 0, 1},
+        {"git:merge", 0, 1},
+        {"git:merge:--no-ff", 0, 1},
+        {"tshark::-Y,-r", 0, 1},
+        {"docker:compose-up:--build,-d", 0, 1},
+        {"git:", 0, 0},
+        {"git:Merge", 0, 0},
+        {"git:merge:", 0, 0},
+        {"git:merge:x", 0, 0},
+        {"git:merge:-", 0, 0},
+        {"git:merge:--a,", 0, 0},
+        {"git:merge:--a,,-b", 0, 0},
+        {"git:merge:--a|b", 0, 0},
+        {":merge", 0, 0},
+        {"a b", 0, 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        if (entry_valid_id(cases[k].s) != cases[k].id)
+            test_fail(__FILE__, __LINE__, "entry_valid_id(\"%s\") != %d", cases[k].s, cases[k].id);
+        if (entry_valid_sig(cases[k].s) != cases[k].sig)
+            test_fail(__FILE__, __LINE__, "entry_valid_sig(\"%s\") != %d", cases[k].s,
+                      cases[k].sig);
+    }
+    char longid[80];
+    memset(longid, 'a', sizeof longid - 1);
+    longid[sizeof longid - 1] = '\0';
+    longid[2] = '/';
+    CHECK(!entry_valid_id(longid));
+    longid[2] = 'a';
+    longid[70] = '/';
+    CHECK(!entry_valid_id(longid));
+    CHECK(!entry_valid_sig(longid));
+    CHECK(!entry_valid_tool(""));
+    CHECK(!entry_valid_tool("-x"));
+    CHECK(entry_valid_tool("g++"));
+
+    static const char *const coarse[][2] = {
+        {"git:merge:--no-ff", "git:merge"},
+        {"tshark::-Y,-r", "tshark"},
+        {"git:status", "git:status"},
+        {"make", "make"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(coarse); k++) {
+        char *c = entry_sig_coarse(coarse[k][0]);
+        CHECK_STR(c, coarse[k][1]);
+        free(c);
+    }
+
+    static const char *const slugs[][2] = {
+        {"Merge Two Branches!", "merge-two-branches"},
+        {"--no-ff", "no-ff"},
+        {"!!!", "entry"},
+        {"a very long operation name that keeps going and going past the limit", NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(slugs); k++) {
+        char *s = entry_slug(slugs[k][0]);
+        if (slugs[k][1])
+            CHECK_STR(s, slugs[k][1]);
+        CHECK(strlen(s) <= 48 && s[strlen(s) - 1] != '-');
+        free(s);
+    }
+}
+
+static void test_set(void)
+{
+    struct entry e;
+    struct buf err = BUF_INIT, got = BUF_INIT;
+    CHECK_INT(entry_parse("---\nid: x/y\ntools:\n  - x\n# note\naliases: [a]\n---\nB\n", &e, &err),
+              0);
+    struct strlist l = STRLIST_INIT;
+    strlist_push(&l, "x");
+    strlist_push(&l, "ssh");
+    entry_set_list(&e, "tools", &l);
+    strlist_free(&l);
+    strlist_push(&l, "a: b");
+    strlist_push(&l, "-flag");
+    strlist_push(&l, "x,y");
+    strlist_push(&l, "q\"\\");
+    entry_set_list(&e, "aliases", &l);
+    strlist_free(&l);
+    strlist_push(&l, "x:y:--z");
+    entry_set_list(&e, "signatures", &l);
+    entry_set_list(&e, "other", &l);
+    strlist_free(&l);
+    entry_set(&e, "verified", "2026-01-02");
+    entry_set(&e, "id", "x/z");
+    entry_set(&e, "scope", "my proj");
+    entry_set(&e, "owner", "me");
+    entry_text(&e, &got);
+    CHECK_STR(got.ptr, "---\n"
+                       "id: x/z\n"
+                       "tools: [x, ssh]\n"
+                       "# note\n"
+                       "aliases: [\"a: b\", \"-flag\", \"x,y\", \"q\\\"\\\\\"]\n"
+                       "signatures: [x:y:--z]\n"
+                       "other: [x:y:--z]\n"
+                       "verified: 2026-01-02\n"
+                       "scope: my proj\n"
+                       "owner: me\n"
+                       "---\n"
+                       "B\n");
+    CHECK_STR(e.id, "x/z");
+    CHECK_STR(e.scope, "my proj");
+    CHECK_INT(e.tools.n, 2);
+    CHECK_STR(e.aliases.v[3], "q\"\\");
+
+    /* What entry_text writes parses back to the same fields. */
+    struct entry back;
+    CHECK_INT(entry_parse(got.ptr, &back, &err), 0);
+    CHECK_STR(back.aliases.v[0], "a: b");
+    CHECK_STR(back.aliases.v[3], "q\"\\");
+    entry_free(&back);
+    entry_free(&e);
+
+    /* A frontmatter without a trailing newline still renders on its own lines. */
+    memset(&e, 0, sizeof e);
+    e.front = xstrdup("id: a/b");
+    e.body = xstrdup("");
+    buf_reset(&got);
+    entry_text(&e, &got);
+    CHECK_STR(got.ptr, "---\nid: a/b\n---\n");
+    entry_free(&e);
+    buf_free(&err);
+    buf_free(&got);
+}
+
+static void test_sections(void)
+{
+    static const char body[] =
+        "## Goal\n  Merge.  \n\n## Commands\n```\n## x\n```\n## Gotchas\nG\n";
+    char *s = entry_section(body, "goal");
+    CHECK_STR(s, "Merge.");
+    free(s);
+    s = entry_section(body, "Commands");
+    CHECK_STR(s, "```\n## x\n```");
+    free(s);
+    s = entry_section(body, "Gotchas");
+    CHECK_STR(s, "G");
+    free(s);
+    CHECK(entry_section(body, "Variations") == NULL);
+
+    struct entry e;
+    memset(&e, 0, sizeof e);
+    e.body = xstrdup("## Goal\nG\n\n");
+    entry_add_variation(&e, "\n### git merge --squash\nOne commit.\n\n");
+    CHECK_STR(e.body, "## Goal\nG\n\n## Variations\n\n### git merge --squash\nOne commit.\n");
+    entry_add_variation(&e, "### b\nB.");
+    CHECK_STR(e.body, "## Goal\nG\n\n## Variations\n\n### git merge --squash\nOne commit.\n\n"
+                      "### b\nB.\n");
+    free(e.body);
+    e.body = xstrdup("## Variations\n### a\nA.\n\n## See also\ngit/x\n");
+    entry_add_variation(&e, "### b\nB.");
+    CHECK_STR(e.body, "## Variations\n### a\nA.\n\n### b\nB.\n\n## See also\ngit/x\n");
+    free(e.body);
+}
+
+static void test_scrub(void)
+{
+    static const struct {
+        const char *in;
+        const char *out;
+        int changed;
+    } cases[] = {
+        {"plain prose about --password flags\n", "plain prose about --password flags\n", 0},
+        {"## Commands\nmysql --password hunter2 db\n",
+         "## Commands\nmysql --password <redacted> db\n", 1},
+        {"Run `curl --token=abc123` first", "Run `curl --token=<redacted>` first", 1},
+        {"Use `--password <password>` here", "Use `--password <password>` here", 0},
+        {"```\nexport GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n```\n",
+         "```\nexport GITHUB_TOKEN=<redacted>\n```\n", 1},
+        {"no newline", "no newline", 0},
+        {"", "", 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf out = BUF_INIT;
+        CHECK_INT(entry_scrub(cases[k].in, &out), cases[k].changed);
+        CHECK_STR(out.ptr, cases[k].out);
+        buf_free(&out);
+    }
+}
+
+static void test_highlight(void)
+{
+    struct buf out = BUF_INIT;
+    entry_highlight(
+        "---\nid: a/b\n---\n## Commands\ngit x\n\n### V\n```\ncode\n```\nsee `x` and `y\n", &out);
+    CHECK_STR(out.ptr, "\033[2m---\033[0m\n"
+                       "\033[2mid: a/b\033[0m\n"
+                       "\033[2m---\033[0m\n"
+                       "\033[1;34m## Commands\033[0m\n"
+                       "\033[36mgit x\033[0m\n"
+                       "\n"
+                       "\033[1m### V\033[0m\n"
+                       "\033[36m```\033[0m\n"
+                       "\033[36mcode\033[0m\n"
+                       "\033[36m```\033[0m\n"
+                       "\033[36msee `x` and `y\033[0m\n");
+    buf_reset(&out);
+    entry_highlight("## Goal\nsee `x` and `y\n", &out);
+    CHECK_STR(out.ptr, "\033[1;34m## Goal\033[0m\nsee \033[36m`x`\033[0m and \033[36m`y\033[0m\n");
+    buf_reset(&out);
+    entry_highlight("", &out);
+    CHECK_STR(out.ptr, "");
+    buf_free(&out);
+}
+
+void suite_entry(void)
+{
+    RUN(test_parse);
+    RUN(test_parse_forms);
+    RUN(test_check);
+    RUN(test_check_body);
+    RUN(test_validators);
+    RUN(test_set);
+    RUN(test_sections);
+    RUN(test_scrub);
+    RUN(test_highlight);
+}

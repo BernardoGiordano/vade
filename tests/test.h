@@ -38,9 +38,15 @@ void test_run(const char *name, void (*fn)(void));
             test_fail(__FILE__, __LINE__, "%s = %lld, want %lld", #got, g_, w_);                   \
     } while (0)
 
-/* A fresh VADE_HOME for the current test, removed by test_home_end. */
+/* A fresh VADE_HOME for the current test, also the working directory, removed by test_home_end. */
 const char *test_home_begin(void);
 void test_home_end(void);
+
+/* Write text to home/rel, creating directories; returns the full path in a static buffer. */
+const char *test_file(const char *rel, const char *text);
+
+/* Contents of path, or NULL. The caller frees it. */
+char *test_slurp(const char *path);
 
 void suite_util(void);
 void suite_lex(void);
@@ -51,5 +57,13 @@ void suite_logdb(void);
 void suite_capture(void);
 void suite_shim(void);
 void suite_cli(void);
+void suite_toml(void);
+void suite_config(void);
+void suite_proc(void);
+void suite_entry(void);
+void suite_kb(void);
+void suite_lookup(void);
+void suite_draft(void);
+void suite_author(void);
 
 #endif

@@ -1,0 +1,336 @@
+#include "test.h"
+
+#include "kb.h"
+
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const char merge[] = "---\n"
+                            "id: git/merge-branch\n"
+                            "tools: [git]\n"
+                            "aliases: [merge two branches]\n"
+                            "signatures: [git:merge, git:merge:--no-ff]\n"
+                            "---\n"
+                            "## Goal\nMerge.\n";
+
+static const char capture[] = "---\n"
+                              "id: tshark/remote-capture\n"
+                              "tools: [tshark, ssh]\n"
+                              "aliases: []\n"
+                              "signatures: [\"tshark::-Y,-r\"]\n"
+                              "---\n";
+
+static void test_index_text(void)
+{
+    struct kb kb;
+    struct buf text = BUF_INIT, err = BUF_INIT, again = BUF_INIT;
+    memset(&kb, 0, sizeof kb);
+    static const char index[] =
+        KB_INDEX_HEADER "\n"
+                        "git/merge-branch\tgit\tmerge two branches|combine\tgit:merge\n"
+                        "tshark/remote-capture\ttshark|ssh\t\ttshark::-Y,-r\n";
+    CHECK_INT(kb_index_parse(index, &kb, &err), 0);
+    CHECK_INT(kb.n, 2);
+    CHECK_STR(kb.ents[0].aliases.v[1], "combine");
+    CHECK_INT(kb.ents[1].aliases.n, 0);
+    CHECK_STR(kb.ents[1].tools.v[1], "ssh");
+    kb_index_text(&kb, &text);
+    CHECK_STR(text.ptr, index);
+    CHECK(kb_get(&kb, "tshark/remote-capture") == &kb.ents[1]);
+    CHECK(kb_get(&kb, "nope/x") == NULL);
+
+    static const char *const bad[] = {"a\tb\tc\n", "a\tb\tc\td\te\n", "\tb\tc\td\n",
+                                      KB_INDEX_HEADER "\nx\n"};
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        buf_reset(&err);
+        CHECK_INT(kb_index_parse(bad[k], &kb, &err), -1);
+        CHECK(strstr(err.ptr, "expected four tab-separated columns") != NULL);
+        CHECK_INT(kb.n, 0);
+    }
+    CHECK_INT(kb_index_parse("\n\na\tb\tc\td", &kb, &err), 0);
+    CHECK_INT(kb.n, 1);
+    kb_free(&kb);
+    buf_free(&text);
+    buf_free(&err);
+    buf_free(&again);
+}
+
+static void test_scan_and_reindex(void)
+{
+    const char *home = test_home_begin();
+    struct buf root = BUF_INIT, warn = BUF_INIT, err = BUF_INIT;
+    struct kb kb;
+    buf_printf(&root, "%s/kb", home);
+    test_file("kb/git/merge-branch.md", merge);
+    test_file("kb/tshark/remote-capture.md", capture);
+    test_file("kb/README.md", "not an entry\n");
+    test_file("kb/git/notes.txt", "ignored\n");
+    test_file("kb/git/broken.md", "no frontmatter\n");
+    test_file("kb/git/elsewhere.md", "---\nid: git/other\ntools: [git]\nsignatures: [git]\n---\n");
+    test_file("kb/git/invalid.md", "---\nid: git/invalid\ntools: [ssh]\nsignatures: [git]\n---\n");
+    test_file("kb/.git/x/y.md", merge);
+    test_file("kb/stray.md", merge);
+
+    /* No index yet: kb_load scans. */
+    CHECK_INT(kb_load(&kb, root.ptr, "global", 0, &err), 0);
+    CHECK_INT(kb.n, 2);
+    CHECK_STR(kb.ents[0].id, "git/merge-branch");
+    CHECK_STR(kb.scope, "global");
+
+    CHECK_INT(kb_reindex(&kb, &warn, &err), 0);
+    CHECK(strstr(warn.ptr, "broken.md: an entry starts with a --- line") != NULL);
+    CHECK(strstr(warn.ptr, "elsewhere.md: id 'git/other' does not match the file's path") != NULL);
+    CHECK(strstr(warn.ptr, "invalid.md: the first tool, 'ssh', must match") != NULL);
+    struct buf ipath = BUF_INIT;
+    buf_printf(&ipath, "%s/index.tsv", root.ptr);
+    char *index = test_slurp(ipath.ptr);
+    CHECK_STR(index, KB_INDEX_HEADER
+              "\n"
+              "git/merge-branch\tgit\tmerge two branches\tgit:merge|git:merge:--no-ff\n"
+              "tshark/remote-capture\ttshark|ssh\t\ttshark::-Y,-r\n");
+    free(index);
+    kb_free(&kb);
+
+    /* With an index, kb_load reads it instead of the files. */
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\nonly/this\tonly\t\tonly\n");
+    CHECK_INT(kb_load(&kb, root.ptr, "global", 0, &err), 0);
+    CHECK_INT(kb.n, 1);
+    CHECK_STR(kb.ents[0].id, "only/this");
+    kb_free(&kb);
+
+    test_file("kb/index.tsv", "broken line\n");
+    buf_reset(&err);
+    CHECK_INT(kb_load(&kb, root.ptr, "global", 0, &err), -1);
+    CHECK(kb.root == NULL);
+
+    buf_reset(&err);
+    CHECK_INT(kb_load(&kb, "/dev/null/kb", "global", 0, &err), -1);
+    CHECK(err.len > 0);
+    buf_reset(&err);
+    memset(&kb, 0, sizeof kb);
+    CHECK_INT(kb_scan("/dev/null/kb", &kb, &warn, &err), -1);
+
+    /* An index that cannot be read, as opposed to a missing one. */
+    chmod(ipath.ptr, 0);
+    if (getuid() != 0) {
+        buf_reset(&err);
+        CHECK_INT(kb_load(&kb, root.ptr, "global", 0, &err), -1);
+        CHECK(strstr(err.ptr, "index.tsv") != NULL);
+    }
+    chmod(ipath.ptr, 0644);
+
+    buf_free(&ipath);
+    buf_free(&root);
+    buf_free(&warn);
+    buf_free(&err);
+    test_home_end();
+}
+
+static void test_read_write(void)
+{
+    const char *home = test_home_begin();
+    struct kb kb;
+    struct entry e, back;
+    struct buf err = BUF_INIT, path = BUF_INIT;
+    memset(&kb, 0, sizeof kb);
+    buf_printf(&path, "%s/kb", home);
+    kb.root = buf_detach(&path);
+    kb.scope = xstrdup("global");
+
+    CHECK_INT(entry_parse(merge, &e, &err), 0);
+    CHECK_INT(kb_write_entry(&kb, &e, &err), 0);
+    CHECK_INT(kb_read_entry(&kb, "git/merge-branch", &back, &err), 0);
+    CHECK_STR(back.id, "git/merge-branch");
+    entry_free(&back);
+
+    CHECK_INT(kb_read_entry(&kb, "git/missing", &back, &err), -1);
+    CHECK(strstr(err.ptr, "git/missing.md") != NULL);
+    buf_reset(&err);
+    test_file("kb/git/bad.md", "nope\n");
+    CHECK_INT(kb_read_entry(&kb, "git/bad", &back, &err), -1);
+    CHECK(strstr(err.ptr, "an entry starts with") != NULL);
+
+    /* A file where the tool directory should be. */
+    buf_reset(&err);
+    test_file("kb/blocker", "x");
+    free(e.id);
+    e.id = xstrdup("blocker/x");
+    CHECK_INT(kb_write_entry(&kb, &e, &err), -1);
+    CHECK(strstr(err.ptr, "write") != NULL);
+    entry_free(&e);
+
+    /* An index that cannot be written. */
+    buf_reset(&err);
+    struct buf warn = BUF_INIT;
+    test_file("kb/index.tsv/x", "");
+    CHECK_INT(kb_reindex(&kb, &warn, &err), -1);
+    CHECK(strstr(err.ptr, "index.tsv") != NULL);
+    buf_free(&warn);
+    kb_free(&kb);
+    buf_free(&err);
+    test_home_end();
+}
+
+static void test_find_project(void)
+{
+    const char *home = test_home_begin();
+    struct buf root = BUF_INIT, name = BUF_INIT, dir = BUF_INIT;
+    test_file("work/app/.vade/kb/index.tsv", KB_INDEX_HEADER "\n");
+    test_file("work/app/src/deep/x", "");
+    buf_printf(&dir, "%s/work/app/src/deep", home);
+    CHECK_INT(kb_find_project(dir.ptr, &root, &name), 1);
+    CHECK(strstr(root.ptr, "/work/app/.vade/kb") != NULL);
+    CHECK_STR(name.ptr, "app");
+
+    buf_reset(&root);
+    buf_reset(&name);
+    buf_reset(&dir);
+    buf_printf(&dir, "%s/work", home);
+    CHECK_INT(kb_find_project(dir.ptr, &root, &name), 0);
+
+    /* The global base, $VADE_HOME/kb, is never a project. */
+    test_file("proj/.vade/kb/index.tsv", "");
+    buf_reset(&dir);
+    buf_printf(&dir, "%s/proj/.vade", home);
+    setenv("VADE_HOME", dir.ptr, 1);
+    buf_reset(&dir);
+    buf_printf(&dir, "%s/proj", home);
+    CHECK_INT(kb_find_project(dir.ptr, &root, &name), 0);
+    setenv("VADE_HOME", home, 1);
+
+    CHECK_INT(kb_find_project("/", &root, &name), 0);
+    CHECK_INT(kb_find_project("relative", &root, &name), 0);
+    buf_free(&root);
+    buf_free(&name);
+    buf_free(&dir);
+    test_home_end();
+}
+
+static void test_kbset(void)
+{
+    const char *home = test_home_begin();
+    struct kbset s;
+    struct view v;
+    struct buf err = BUF_INIT, cwd = BUF_INIT;
+
+    CHECK_INT(kbset_open(&s, home, &err), 0);
+    CHECK(!s.has_global && !s.has_project);
+    kbset_free(&s);
+
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n"
+                                              "git/merge-branch\tgit\tglobal alias\tgit:merge\n"
+                                              "git/rebase\tgit\t\tgit:rebase\n");
+    test_file("app/.vade/kb/index.tsv",
+              KB_INDEX_HEADER "\n"
+                              "git/merge-branch\tgit\tproject alias\tgit:merge\n"
+                              "make/deploy\tmake\t\tmake:deploy\n");
+    buf_printf(&cwd, "%s/app", home);
+    CHECK_INT(kbset_open(&s, cwd.ptr, &err), 0);
+    CHECK(s.has_global && s.has_project);
+    CHECK_STR(s.project.scope, "app");
+    kbset_view(&s, &v);
+    CHECK_INT(v.n, 3);
+    CHECK_STR(v.v[0].e->aliases.v[0], "project alias");
+    CHECK(v.v[0].kb == &s.project);
+    CHECK_STR(v.v[2].e->id, "git/rebase");
+    CHECK(v.v[2].kb == &s.global);
+    view_free(&v);
+    kbset_free(&s);
+
+    test_file("app/.vade/kb/index.tsv", "broken\n");
+    CHECK_INT(kbset_open(&s, cwd.ptr, &err), -1);
+    CHECK(!s.has_global);
+
+    setenv("VADE_HOME", "", 1);
+    char *h = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    unsetenv("HOME");
+    buf_reset(&err);
+    CHECK_INT(kbset_open(&s, NULL, &err), -1);
+    if (h)
+        setenv("HOME", h, 1);
+    free(h);
+    setenv("VADE_HOME", home, 1);
+    buf_free(&err);
+    buf_free(&cwd);
+    test_home_end();
+}
+
+static void test_git(void)
+{
+    const char *home = test_home_begin();
+    struct kb kb;
+    struct buf err = BUF_INIT, root = BUF_INIT, warn = BUF_INIT;
+    int committed;
+    memset(&kb, 0, sizeof kb);
+    buf_printf(&root, "%s/kb", home);
+
+    /* Not a repository: nothing to commit, and no error. */
+    test_file("kb/git/merge-branch.md", merge);
+    kb.root = xstrdup(root.ptr);
+    kb.scope = xstrdup("global");
+    const char *paths[] = {"git/merge-branch.md", "index.tsv"};
+    CHECK_INT(kb_reindex(&kb, &warn, &err), 0);
+    CHECK_INT(kb_commit(&kb, paths, 2, "msg", &committed, &err), 0);
+    CHECK_INT(committed, 0);
+
+    CHECK_INT(kb_git_init(root.ptr, &err), 0);
+    CHECK_INT(kb_commit(&kb, paths, 2, "vade: add git/merge-branch", &committed, &err), 0);
+    CHECK_INT(committed, 1);
+    CHECK_INT(kb_commit(&kb, paths, 2, "again", &committed, &err), 0);
+    CHECK_INT(committed, 0);
+
+    const char *missing[] = {"nope.md"};
+    CHECK_INT(kb_commit(&kb, missing, 1, "m", &committed, &err), -1);
+    CHECK(strstr(err.ptr, "git add") != NULL);
+
+    /* A clone of that repository has the entry and its history. */
+    buf_reset(&err);
+    struct buf clone = BUF_INIT;
+    buf_printf(&clone, "%s/clone", home);
+    CHECK_INT(kb_git_clone(root.ptr, clone.ptr, &err), 0);
+    buf_puts(&clone, "/git/merge-branch.md");
+    CHECK(access(clone.ptr, F_OK) == 0);
+    CHECK_INT(kb_git_clone("/dev/null/nothing", clone.ptr, &err), -1);
+    CHECK(strstr(err.ptr, "git clone") != NULL);
+    buf_reset(&err);
+    CHECK_INT(kb_git_init("/dev/null/x", &err), -1);
+
+    /* git that cannot be found. */
+    char *path = xstrdup(getenv("PATH"));
+    setenv("PATH", "/dev/null", 1);
+    buf_reset(&err);
+    CHECK_INT(kb_git_init(root.ptr, &err), -1);
+    CHECK_STR(err.ptr, "git is not installed");
+    setenv("PATH", path, 1);
+    free(path);
+
+    int fd, fd2;
+    CHECK_INT(kb_lock(&fd, &err), 0);
+    CHECK(fd >= 0);
+    kb_unlock(fd);
+    CHECK_INT(kb_lock(&fd2, &err), 0);
+    kb_unlock(fd2);
+    kb_unlock(-1);
+    setenv("VADE_HOME", "/dev/null/vade", 1);
+    buf_reset(&err);
+    CHECK_INT(kb_lock(&fd, &err), -1);
+    setenv("VADE_HOME", home, 1);
+
+    kb_free(&kb);
+    buf_free(&clone);
+    buf_free(&err);
+    buf_free(&root);
+    buf_free(&warn);
+    test_home_end();
+}
+
+void suite_kb(void)
+{
+    RUN(test_index_text);
+    RUN(test_scan_and_reindex);
+    RUN(test_read_write);
+    RUN(test_find_project);
+    RUN(test_kbset);
+    RUN(test_git);
+}

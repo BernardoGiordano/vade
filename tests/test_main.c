@@ -11,7 +11,7 @@ int test_failures;
 
 static int tests_run, tests_failed;
 static const char *current, *filter;
-static char home[1024];
+static char home[1024], saved_cwd[1024];
 
 void test_fail(const char *file, int line, const char *fmt, ...)
 {
@@ -53,13 +53,47 @@ const char *test_home_begin(void)
         exit(2);
     }
     setenv("VADE_HOME", home, 1);
+    if (!getcwd(saved_cwd, sizeof saved_cwd) || chdir(home) != 0) {
+        perror("chdir");
+        exit(2);
+    }
     return home;
 }
 
 void test_home_end(void)
 {
+    if (chdir(saved_cwd) != 0)
+        perror("chdir");
     nftw(home, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
     unsetenv("VADE_HOME");
+}
+
+const char *test_file(const char *rel, const char *text)
+{
+    static char path[2048];
+    snprintf(path, sizeof path, "%s/%s", home, rel);
+    char *slash = strrchr(path, '/');
+    *slash = '\0';
+    mkdir_p(path, 0755);
+    *slash = '/';
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        perror(path);
+        exit(2);
+    }
+    fputs(text, f);
+    fclose(f);
+    return path;
+}
+
+char *test_slurp(const char *path)
+{
+    struct buf b = BUF_INIT;
+    if (read_file(path, 1u << 24, &b) != 0) {
+        buf_free(&b);
+        return NULL;
+    }
+    return buf_detach(&b);
 }
 
 int main(int argc, char *argv[])
@@ -70,6 +104,15 @@ int main(int argc, char *argv[])
     unsetenv("VADE_SHELL");
     unsetenv("VADE_AGENT");
     unsetenv("VADE_SESSION");
+    unsetenv("NO_COLOR");
+
+    /* git must not read the developer's configuration, and needs an identity to commit. */
+    setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+    setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    setenv("GIT_AUTHOR_NAME", "vade test", 1);
+    setenv("GIT_AUTHOR_EMAIL", "test@vade.invalid", 1);
+    setenv("GIT_COMMITTER_NAME", "vade test", 1);
+    setenv("GIT_COMMITTER_EMAIL", "test@vade.invalid", 1);
 
     suite_util();
     suite_lex();
@@ -79,6 +122,14 @@ int main(int argc, char *argv[])
     suite_logdb();
     suite_capture();
     suite_shim();
+    suite_toml();
+    suite_config();
+    suite_proc();
+    suite_entry();
+    suite_kb();
+    suite_lookup();
+    suite_draft();
+    suite_author();
     suite_cli();
 
     printf("%d tests, %d failed\n", tests_run, tests_failed);
