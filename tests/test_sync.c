@@ -451,6 +451,12 @@ static void test_outgoing_scan(void)
          "now\n",
          "git/b.md"},
         {"+ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", "?"},
+        {"+++ b/notes.txt\n+token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", "notes.txt"},
+        {"+++ b/git/a.md\n+curl -d '{\"password\": \"hunter2\"}' x\n", "git/a.md"},
+
+        /* What the sweep already scrubbed, and references, are not secrets. */
+        {"+++ b/git/a.md\n+curl --token=<redacted> -u me:<redacted> x\n", NULL},
+        {"+++ b/git/a.md\n+export PGPASSWORD=$PGPASSWORD\n", NULL},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct strlist files = STRLIST_INIT;
@@ -458,6 +464,28 @@ static void test_outgoing_scan(void)
         if (cases[k].file)
             CHECK_STR(files.v[0], cases[k].file);
         strlist_free(&files);
+    }
+}
+
+static void test_message_scan(void)
+{
+    static const struct {
+        const char *log;
+        const char *where; /* NULL when every message is clean */
+    } cases[] = {
+        {"", NULL},
+        {"\036abc1234\nvade: add git/x\n\n", NULL},
+        {"\036abc1234\nfine\n\036def5678\nuse ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+         "the message of def5678"},
+        {"\036abc1234\nsubject\n\nbody GITHUB_TOKEN=abc\nmore\n", "the message of abc1234"},
+        {"\036abc1234", NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct strlist where = STRLIST_INIT;
+        CHECK_INT(sync_scan_messages(cases[k].log, &where), cases[k].where ? 1 : 0);
+        if (cases[k].where)
+            CHECK_STR(where.v[0], cases[k].where);
+        strlist_free(&where);
     }
 }
 
@@ -487,6 +515,43 @@ static void test_secret_gate(void)
     sync_result_free(&r);
 
     buf_printf(&cmd, "git --git-dir='%s' log -p --all | grep -c ghp_ || true", w.remote.ptr);
+    char *hits = shell_out(cmd.ptr);
+    CHECK_STR(hits, "0\n");
+    free(hits);
+    buf_free(&cmd);
+    buf_free(&err);
+    world_close(&w);
+}
+
+/* The gate reads every pushed file and every commit message, not only entries. */
+static void test_secret_gate_wide(void)
+{
+    struct world w;
+    struct sync_result r;
+    struct buf err = BUF_INIT, cmd = BUF_INIT;
+    world_open(&w);
+    CHECK_INT(sync_at(&w.a, &r, &err), 0);
+    sync_result_free(&r);
+
+    write_at(kb_of(&w.a), "notes.txt", "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n");
+    shell("git -C '%s' add -A && git -C '%s' commit -qm 'notes'", kb_of(&w.a), kb_of(&w.a));
+    CHECK_INT(sync_at(&w.a, &r, &err), -1);
+    CHECK(strstr(buf_str(&err), "secret-looking text to notes.txt") != NULL);
+    CHECK_INT(r.pushed, 0);
+    sync_result_free(&r);
+
+    shell("git -C '%s' reset -q --hard HEAD~1", kb_of(&w.a));
+    write_at(kb_of(&w.a), "notes.txt", "nothing secret\n");
+    shell("git -C '%s' add -A && git -C '%s' commit -qm 'key "
+          "ghp_abcdefghijklmnopqrstuvwxyz0123456789'",
+          kb_of(&w.a), kb_of(&w.a));
+    buf_reset(&err);
+    CHECK_INT(sync_at(&w.a, &r, &err), -1);
+    CHECK(strstr(buf_str(&err), "secret-looking text to the message of ") != NULL);
+    sync_result_free(&r);
+
+    buf_printf(&cmd, "git --git-dir='%s' log --all --format=%%B | grep -c ghp_ || true",
+               w.remote.ptr);
     char *hits = shell_out(cmd.ptr);
     CHECK_STR(hits, "0\n");
     free(hits);
@@ -594,5 +659,7 @@ void suite_sync(void)
     RUN(test_review_clash_keeps_stash);
     RUN(test_outgoing_scan);
     RUN(test_secret_gate);
+    RUN(test_secret_gate_wide);
+    RUN(test_message_scan);
     RUN(test_refusals);
 }

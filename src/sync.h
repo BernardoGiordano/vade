@@ -35,4 +35,12 @@ int sync_run(struct author *a, struct sync_result *r, struct buf *warn, struct b
  */
 int sync_scan_diff(const char *diff, struct strlist *files);
 
+/*
+ * Commits whose messages look secret, read from git log output in the format
+ * SYNC_MESSAGE_FORMAT. Each adds "the message of <hash>" to where. Returns how
+ * many it added.
+ */
+#define SYNC_MESSAGE_FORMAT "--format=%x1e%h%n%B"
+int sync_scan_messages(const char *log, struct strlist *where);
+
 #endif

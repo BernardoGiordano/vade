@@ -15,6 +15,7 @@
 #include "mcp.h"
 #include "proc.h"
 #include "quiz.h"
+#include "redact.h"
 #include "sig.h"
 #include "sync.h"
 #include "util.h"
@@ -28,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -53,6 +55,8 @@ static const char usage[] =
     "  add [--project] [<file>]  store an entry written elsewhere, read from stdin by default\n"
     "  index                     rebuild index.tsv after editing entries by hand\n"
     "  sync                      commit what changed, pull, and push to your remote\n"
+    "  redact [--value]          rescrub log.db, logs and entries; --value also removes values\n"
+    "                            read on stdin\n"
     "\n"
     "capture:\n"
     "  capture                   log one capture, read as a JSON object on stdin\n"
@@ -1080,6 +1084,210 @@ static int cmd_sync(int argc, FILE *out, FILE *err)
     return rc;
 }
 
+/* vade redact -------------------------------------------------------------- */
+
+#define REDACT_MIN 4
+
+/* vade's own logs, beside log.db in $VADE_HOME. */
+static const char *const text_logs[] = {"errors.log", "authoring.log"};
+
+/* Values to remove, one a line. A terminal gets a prompt and no echo. */
+static int read_values(FILE *in, FILE *err, struct strlist *values)
+{
+    struct buf all = BUF_INIT;
+    struct termios old;
+    int fd = fileno(in), rc = 0;
+    if (isatty(fd) && tcgetattr(fd, &old) == 0) {
+        struct termios quiet = old;
+        char line[4096];
+        quiet.c_lflag &= ~(tcflag_t)ECHO;
+        fputs("value to remove (not echoed): ", err);
+        fflush(err);
+        tcsetattr(fd, TCSAFLUSH, &quiet);
+        if (fgets(line, sizeof line, in))
+            buf_puts(&all, line);
+        tcsetattr(fd, TCSAFLUSH, &old);
+        fputc('\n', err);
+    } else if (read_all(in, 1u << 20, &all) != 0) {
+        fputs("vade redact: input unreadable or over 1 MiB\n", err);
+        rc = -1;
+    }
+    char *nl = NULL;
+    for (char *p = all.ptr; rc == 0 && p && *p; p = nl ? nl + 1 : p + strlen(p)) {
+        size_t n = (nl = strchr(p, '\n')) != NULL ? (size_t)(nl - p) : strlen(p);
+        p[n] = '\0';
+        if (n && p[n - 1] == '\r')
+            p[--n] = '\0';
+        if (n > 0 && n < REDACT_MIN) {
+            fprintf(err,
+                    "vade redact: a value shorter than %d characters would redact ordinary text\n",
+                    REDACT_MIN);
+            rc = -1;
+        } else if (n > 0) {
+            strlist_add(values, p);
+        }
+    }
+    if (rc == 0 && values->n == 0) {
+        fputs("vade redact: no value on stdin\n", err);
+        rc = -1;
+    }
+    buf_free(&all);
+    return rc;
+}
+
+/* A stored command with the values taken out and today's rules applied, or NULL when it stays. */
+static char *redact_stored(const char *text, void *ud)
+{
+    const struct strlist *values = ud;
+    struct buf cur = BUF_INIT;
+    struct analysis a;
+    buf_replace_all(text, values, REDACTED, &cur);
+    analyze(cur.ptr, &a);
+    char *r = xstrdup(a.redacted ? a.redacted : REDACTED);
+    analysis_free(&a);
+    buf_free(&cur);
+    if (strcmp(r, text) == 0) {
+        free(r);
+        return NULL;
+    }
+    return r;
+}
+
+/*
+ * Take values out of vade's text logs. Model output in them was scrubbed when
+ * it was written, and today's rules stay away, because session ids look random
+ * to them. Returns how many changed, or -1.
+ */
+static int redact_logs(const struct strlist *values, FILE *err)
+{
+    struct buf home = BUF_INIT;
+    int changed = 0;
+    if (values->n == 0 || vade_home(&home) != 0)
+        return 0;
+    for (size_t k = 0; k < ARRAY_LEN(text_logs) && changed >= 0; k++) {
+        struct buf path = BUF_INIT, text = BUF_INIT, clean = BUF_INIT;
+        buf_printf(&path, "%s/%s", home.ptr, text_logs[k]);
+        if (read_file(path.ptr, 1u << 26, &text) != 0) {
+            if (errno != ENOENT) {
+                fprintf(err, "vade redact: %s: %s\n", path.ptr, strerror(errno));
+                changed = -1;
+            }
+        } else {
+            buf_replace_all(buf_str(&text), values, REDACTED, &clean);
+            int hit = strcmp(clean.ptr, buf_str(&text)) != 0;
+            if (hit && write_file(path.ptr, clean.ptr, clean.len) != 0) {
+                fprintf(err, "vade redact: %s: %s\n", path.ptr, strerror(errno));
+                changed = -1;
+            } else {
+                changed += hit;
+            }
+        }
+        buf_free(&path);
+        buf_free(&text);
+        buf_free(&clean);
+    }
+    buf_free(&home);
+    return changed;
+}
+
+static void redact_report(const char *label, long long n, const char *one, const char *many,
+                          const char *after, FILE *out)
+{
+    if (n)
+        fprintf(out, "%-10s %lld %s rewritten%s\n", label, n, n == 1 ? one : many, after);
+    else
+        fprintf(out, "%-10s nothing to rewrite\n", label);
+}
+
+/* Rescrub one knowledge base, and say what history keeps. */
+static int redact_kb(struct ctx *c, struct kb *kb, const struct strlist *values, FILE *out,
+                     FILE *err)
+{
+    struct author a;
+    struct author_redact r;
+    struct buf warn = BUF_INIT, e = BUF_INIT;
+    ctx_author(c, kb, &a);
+    int rc = author_redact(&a, kb, values, &r, &warn, &e);
+    for (const char *p = buf_str(&warn); *p;) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        fprintf(err, "vade: skipped %.*s\n", (int)n, p);
+        p += nl ? n + 1 : n;
+    }
+    if (rc != 0) {
+        fprintf(err, "vade redact: %s: %s\n", kb->root, buf_str(&e));
+    } else {
+        const char *after = r.committed ? " and committed"
+                            : r.review  ? " and left uncommitted; review is on"
+                                        : "";
+        redact_report(kb->scope, r.entries, "entry", "entries", after, out);
+    }
+    if (rc == 0 && r.in_history)
+        fprintf(err,
+                "vade redact: the git history of %s still holds the value, and vade does not "
+                "rewrite history. To rewrite it, put the value on a line of its own in a file "
+                "outside the repository and run\n"
+                "  git -C %s filter-repo --replace-text <file>\n"
+                "then force-push. Rotate the secret too, since anyone who fetched it has it.\n",
+                kb->root, kb->root);
+    buf_free(&warn);
+    buf_free(&e);
+    return rc;
+}
+
+static int cmd_redact(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+{
+    int with_value = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--value") == 0 && !with_value) {
+            with_value = 1;
+        } else if (argv[i][0] != '-') {
+            fputs("vade redact: give values on stdin with --value, never as arguments, which your "
+                  "shell's history keeps. Remove this line from that history, then run vade "
+                  "redact --value and type the value there; that takes it out of log.db too.\n",
+                  err);
+            return 2;
+        } else {
+            fputs("usage: vade redact [--value]\n", err);
+            return 2;
+        }
+    }
+    struct strlist values = STRLIST_INIT;
+    if (with_value && read_values(in, err, &values) != 0) {
+        strlist_free(&values);
+        return 2;
+    }
+
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    long long rows = 0;
+    int rc = 0;
+    if (capture_open(&db, &e) != 0 || logdb_rewrite(db, redact_stored, &values, &rows, &e) != 0) {
+        fprintf(err, "vade redact: log.db: %s\n", buf_str(&e));
+        rc = 1;
+    } else {
+        redact_report("log.db", rows, "stored command", "stored commands", "", out);
+    }
+    sqlite3_close(db);
+    int logs = redact_logs(&values, err);
+    if (logs < 0)
+        rc = 1;
+    else
+        redact_report("logs", logs, "file", "files", "", out);
+
+    struct ctx c;
+    if (ctx_open(&c, err) != 0)
+        rc = 1;
+    if (rc == 0 && c.kbs.has_global && redact_kb(&c, &c.kbs.global, &values, out, err) != 0)
+        rc = 1;
+    if (rc == 0 && c.kbs.has_project && redact_kb(&c, &c.kbs.project, &values, out, err) != 0)
+        rc = 1;
+    ctx_close(&c);
+    strlist_free(&values);
+    buf_free(&e);
+    return rc;
+}
+
 /* vade completion, vade __complete ----------------------------------------- */
 
 static int cmd_completion(int argc, char *const argv[], FILE *out, FILE *err)
@@ -1378,6 +1586,15 @@ static int word_file(const char *w, int nth, int bare)
     return bare == 1 && (strcmp(w, "-") == 0 || strpbrk(w, "/.") || access(w, F_OK) == 0);
 }
 
+/* Any bare word, so a value typed as an argument reaches the command that refuses it. */
+static int word_any(const char *w, int nth, int bare)
+{
+    (void)w;
+    (void)nth;
+    (void)bare;
+    return 1;
+}
+
 static int word_signature(const char *w, int nth, int bare)
 {
     (void)nth;
@@ -1409,6 +1626,7 @@ static const struct {
     {"digest", {NULL}, word_none},
     {"quiz", {NULL}, word_none},
     {"sync", {NULL}, word_none},
+    {"redact", {NULL}, word_any},
     {"completion", {NULL}, word_one},
     {"shell-init", {NULL}, word_one},
     {"setup", {NULL}, word_one},
@@ -1489,6 +1707,8 @@ int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         return cmd_quiz(argc, argv, in, out, err);
     if (strcmp(cmd, "sync") == 0)
         return cmd_sync(argc, out, err);
+    if (strcmp(cmd, "redact") == 0)
+        return cmd_redact(argc, argv, in, out, err);
     if (strcmp(cmd, "completion") == 0)
         return cmd_completion(argc, argv, out, err);
     if (strcmp(cmd, "__complete") == 0)

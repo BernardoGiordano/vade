@@ -408,8 +408,71 @@ static void test_queue_marks(void)
     buf_free(&err);
 }
 
+static char *swap_secret(const char *text, void *ud)
+{
+    struct buf b = BUF_INIT;
+    (void)ud;
+    if (!strstr(text, "hunter2"))
+        return NULL;
+    buf_replace(text, "hunter2", "<redacted>", &b);
+    return buf_detach(&b);
+}
+
+/* Whether the file at path holds s anywhere, as raw bytes. */
+static int file_holds(const char *path, const char *s)
+{
+    struct buf b = BUF_INIT;
+    size_t n = strlen(s);
+    int found = 0;
+    if (read_file(path, 1u << 24, &b) == 0)
+        for (size_t k = 0; !found && k + n <= b.len; k++)
+            found = memcmp(b.ptr + k, s, n) == 0;
+    buf_free(&b);
+    return found;
+}
+
+/* A value rewritten out of the log is gone from its files on disk too. */
+static void test_rewrite(void)
+{
+    const char *home = test_home_begin();
+    struct buf path = BUF_INIT, wal = BUF_INIT, err = BUF_INIT;
+    struct digest_picks in = {NULL, 0, 0};
+    sqlite3 *db = NULL;
+    long long changed = -1;
+    buf_printf(&path, "%s/log.db", home);
+    buf_printf(&wal, "%s/log.db-wal", home);
+    CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
+    insert(db, 1, "echo hunter2");
+    insert(db, 2, "ls -la");
+    digest_picks_add(&in, "echo/x", "echo", "echo hunter2", 1);
+    CHECK_INT(logdb_digest_store(db, "2026-W45", &in, &err), 0);
+    CHECK(file_holds(path.ptr, "hunter2") || file_holds(wal.ptr, "hunter2"));
+
+    CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), 0);
+    CHECK_INT(changed, 3);
+    CHECK_INT(count(db, "SELECT count(*) FROM captures WHERE command = 'echo <redacted>'"), 1);
+    CHECK_INT(count(db, "SELECT count(*) FROM invocations WHERE argv = 'echo <redacted>'"), 1);
+    CHECK_INT(count(db, "SELECT count(*) FROM digest_picks WHERE example = 'echo <redacted>'"), 1);
+    CHECK_INT(count(db, "SELECT count(*) FROM captures WHERE command = 'ls -la'"), 1);
+    CHECK(!file_holds(path.ptr, "hunter2"));
+    CHECK(!file_holds(wal.ptr, "hunter2"));
+    CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), 0);
+    CHECK_INT(changed, 0);
+
+    sqlite3_exec(db, "DROP TABLE digest_picks", NULL, NULL, NULL);
+    CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), -1);
+    CHECK(strstr(buf_str(&err), "prepare rewrite") != NULL);
+    sqlite3_close(db);
+    digest_picks_free(&in);
+    buf_free(&path);
+    buf_free(&wal);
+    buf_free(&err);
+    test_home_end();
+}
+
 void suite_logdb(void)
 {
+    RUN(test_rewrite);
     RUN(test_documented_and_session);
     RUN(test_queue_marks);
     RUN(test_context);

@@ -202,6 +202,21 @@ static void test_replace_and_one_line(void)
         buf_free(&out);
     }
 
+    struct strlist names = STRLIST_INIT;
+    struct buf all = BUF_INIT;
+    buf_replace_all("a b", &names, "v", &all);
+    CHECK_STR(all.ptr, "a b");
+    buf_reset(&all);
+    strlist_push(&names, "aa");
+    strlist_push(&names, "b");
+    buf_replace_all("aab aa b", &names, "<x>", &all);
+    CHECK_STR(all.ptr, "<x><x> <x> <x>");
+    buf_reset(&all);
+    buf_replace_all("", &names, "v", &all);
+    CHECK_STR(all.ptr, "");
+    strlist_free(&names);
+    buf_free(&all);
+
     static const struct {
         const char *in;
         size_t max;

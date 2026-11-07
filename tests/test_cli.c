@@ -1253,6 +1253,119 @@ static void test_sync_command(void)
     test_home_end();
 }
 
+/* Whether the file at path holds s anywhere, as raw bytes. */
+static int file_holds(const char *path, const char *s)
+{
+    struct buf b = BUF_INIT;
+    size_t n = strlen(s);
+    int found = 0;
+    if (read_file(path, 1u << 24, &b) == 0)
+        for (size_t k = 0; !found && k + n <= b.len; k++)
+            found = memcmp(b.ptr + k, s, n) == 0;
+    buf_free(&b);
+    return found;
+}
+
+static void test_redact_command(void)
+{
+    const char *home = test_home_begin();
+    struct buf cmd = BUF_INIT, path = BUF_INIT;
+    sqlite3 *db = NULL;
+
+    /* A value belongs on stdin, never in argv. */
+    struct result r = CLI(NULL, "redact", "hunter2xyz");
+    CHECK_INT(r.rc, 2);
+    CHECK(strstr(r.err, "give values on stdin with --value") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "redact", "--frob");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade redact [--value]\n");
+    result_free(&r);
+    r = CLI("abc\nlonger-value\n", "redact", "--value");
+    CHECK_INT(r.rc, 2);
+    CHECK(strstr(r.err, "shorter than 4 characters") != NULL);
+    result_free(&r);
+    r = CLI("\n\r\n", "redact", "--value");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "vade redact: no value on stdin\n");
+    result_free(&r);
+
+    r = CLI(NULL, "redact");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "log.db     nothing to rewrite\nlogs       nothing to rewrite\n");
+    result_free(&r);
+
+    /* Commands logged before today's rules, a value in a log, an entry and history. */
+    r = CLI(NULL, "init");
+    result_free(&r);
+    struct buf e = BUF_INIT;
+    CHECK_INT(capture_open(&db, &e), 0);
+    CHECK_INT(sqlite3_exec(
+                  db,
+                  "INSERT INTO captures (ts, agent, command) VALUES (1, 't', "
+                  "'docker login -u a -p s3cretvalue');"
+                  "INSERT INTO invocations VALUES (last_insert_rowid(), 0, 'docker', "
+                  "'docker:login', 'docker:login:-p,-u', 'docker login -u a -p s3cretvalue');"
+                  "INSERT INTO captures (ts, agent, command) VALUES (2, 't', 'echo hunter2xyz');"
+                  "INSERT INTO invocations VALUES (last_insert_rowid(), 0, 'echo', 'echo', 'echo', "
+                  "'echo hunter2xyz');",
+                  NULL, NULL, NULL),
+              SQLITE_OK);
+    sqlite3_close(db);
+    buf_free(&e);
+    test_file("authoring.log", "a draft said hunter2xyz\n== session 550e8400-e29b-41d4-a716-"
+                               "446655440000\n");
+    test_file("kb/docker/login.md",
+              "---\nid: docker/login\ntools: [docker]\nsignatures: [docker:login]\n"
+              "verified: 2026-11-06\nscope: global\n---\n## Goal\nLog in with hunter2xyz.\n\n"
+              "## Commands\ndocker login -u a -p s3cretvalue\n\n## Why these flags\nNone.\n\n"
+              "## Gotchas\nNone.\n");
+    buf_printf(&cmd, "git -C '%s/kb' add -A && git -C '%s/kb' commit -qm hand", home, home);
+    CHECK_INT(system(cmd.ptr), 0);
+
+    r = CLI("hunter2xyz\n", "redact", "--value");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "log.db     4 stored commands rewritten\n"
+                     "logs       1 file rewritten\n"
+                     "global     1 entry rewritten and committed\n");
+    CHECK(strstr(r.err, "still holds the value, and vade does not rewrite history") != NULL);
+    CHECK(strstr(r.err, "filter-repo --replace-text <file>") != NULL);
+    result_free(&r);
+
+    buf_printf(&path, "%s/authoring.log", home);
+    char *log = test_slurp(path.ptr);
+    CHECK_STR(log, "a draft said <redacted>\n== session 550e8400-e29b-41d4-a716-446655440000\n");
+    free(log);
+    buf_reset(&path);
+    buf_printf(&path, "%s/kb/docker/login.md", home);
+    char *text = test_slurp(path.ptr);
+    CHECK(strstr(text, "Log in with <redacted>.") && strstr(text, "-p <redacted>\n"));
+    free(text);
+    static const char *const files[] = {"log.db", "log.db-wal"};
+    for (size_t k = 0; k < ARRAY_LEN(files); k++) {
+        buf_reset(&path);
+        buf_printf(&path, "%s/%s", home, files[k]);
+        CHECK(!file_holds(path.ptr, "hunter2xyz") && !file_holds(path.ptr, "s3cretvalue"));
+    }
+
+    r = CLI(NULL, "redact");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "log.db     nothing to rewrite\nlogs       nothing to rewrite\n"
+                     "global     nothing to rewrite\n");
+    CHECK_STR(r.err, "");
+    result_free(&r);
+
+    /* A broken config.toml stops the bases, after the log is clean. */
+    test_file("config.toml", "frob = 1\n");
+    r = CLI(NULL, "redact");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "log.db     nothing to rewrite\n") != NULL);
+    result_free(&r);
+    buf_free(&cmd);
+    buf_free(&path);
+    test_home_end();
+}
+
 static void test_completion_command(void)
 {
     test_home_begin();
@@ -1314,6 +1427,7 @@ static void test_shell_init_digest(void)
 
 void suite_cli(void)
 {
+    RUN(test_redact_command);
     RUN(test_init_and_index);
     RUN(test_query);
     RUN(test_words_that_name_commands);

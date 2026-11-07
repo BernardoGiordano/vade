@@ -18,6 +18,7 @@
  *   author_reply      take an agent's whole answer to a request for entries (session end)
  *   author_alias      teach an entry a phrasing that missed (vade <query>)
  *   author_sweep      bring hand edits under the same rules (vade sync)
+ *   author_redact     take a leaked value out, and rescrub by today's rules (vade redact)
  *
  * A model and an agent both produce drafts, and one intake decides what
  * becomes of a draft, whichever wrote it, against what the base holds:
@@ -114,6 +115,22 @@ void author_sweep_free(struct author_sweep *s);
  */
 int author_sweep(struct author *a, struct kb *kb, struct author_sweep *s, struct buf *warn,
                  struct buf *err);
+
+struct author_redact {
+    int entries;    /* entry files rewritten */
+    int committed;  /* 0 when nothing needed committing or review holds it back */
+    int review;     /* review is on, so the rewritten files stay uncommitted */
+    int in_history; /* git history still holds one of the values */
+};
+
+/*
+ * Take each of values out of kb's entry files, valid or not, and scrub them by
+ * today's rules. Rebuild the index and commit, unless review is on. Then say
+ * whether git history still holds a value; vade never rewrites history.
+ * Files it cannot read are described in warn and left alone.
+ */
+int author_redact(struct author *a, struct kb *kb, const struct strlist *values,
+                  struct author_redact *r, struct buf *warn, struct buf *err);
 
 /* Context for a command that is not in the log, as pasted into vade why. */
 void author_context_from(const char *fine, const char *coarse, const char *tool, const char *text,

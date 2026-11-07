@@ -71,6 +71,10 @@ void entry_drop_stray_fence(char *text);
 /* Redact secret-looking words in text. Returns how many were replaced. */
 int entry_scrub(const char *text, struct buf *out);
 
+/* Copy text to out with each of values replaced by REDACTED, then scrubbed. Returns 1 when out
+ * differs from text. */
+int entry_redact(const char *text, const struct strlist *values, struct buf *out);
+
 /* The first count sentences of text. Dots inside backticks and in e.g. end no sentence. */
 char *entry_sentences(const char *text, int count);
 

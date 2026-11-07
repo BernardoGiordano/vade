@@ -368,6 +368,36 @@ static void test_scrub(void)
          "```\nexport GITHUB_TOKEN=<redacted>\n```\n", 1},
         {"no newline", "no newline", 0},
         {"", "", 0},
+
+        /* Code is judged a command at a time, so tools and keys vouch for values. */
+        {"## Commands\ndocker login -u a -p hunter2\n",
+         "## Commands\ndocker login -u a -p <redacted>\n", 1},
+        {"Run `htpasswd -b f user hunter2` once", "Run `htpasswd -b f user <redacted>` once", 1},
+        {"```\ncurl -d '{\"password\": \"hunter2\"}' https://x\n```\n",
+         "```\ncurl -d '{\"password\": \"<redacted>\"}' https://x\n```\n", 1},
+        {"## Commands\ncurl -H 'Authorization: Bearer abc123' https://x\n",
+         "## Commands\ncurl -H 'Authorization: <redacted>' https://x\n", 1},
+        {"## Commands\nx --password 'two words'\n", "## Commands\nx --password '<redacted>'\n", 1},
+        {"## Commands\necho hunter2 | sudo -S apt update\n",
+         "## Commands\necho <redacted> | sudo -S apt update\n", 1},
+        {"## Commands\nsudo -S ls <<< 'hunter2'\n", "## Commands\nsudo -S ls <<< '<redacted>'\n",
+         1},
+        {"## Commands\necho hi && sudo -S ls\n", "## Commands\necho hi && sudo -S ls\n", 0},
+        {"## Commands\necho hi | `sudo -S ls`\n", "## Commands\necho hi | `sudo -S ls`\n", 0},
+
+        /* References and placeholders name secrets without holding them. */
+        {"## Commands\ncurl -H \"Authorization: Bearer $TOKEN\" x\n",
+         "## Commands\ncurl -H \"Authorization: Bearer $TOKEN\" x\n", 0},
+        {"## Commands\nexport PGPASSWORD=$PGPASSWORD\npsql --password \"$PW\"\n",
+         "## Commands\nexport PGPASSWORD=$PGPASSWORD\npsql --password \"$PW\"\n", 0},
+        {"Set `--password <password>`, then `--token=<token>`.",
+         "Set `--password <password>`, then `--token=<token>`.", 0},
+        {"## Commands\ngit log --author=bob\n", "## Commands\ngit log --author=bob\n", 0},
+
+        /* A quote that never closes, or closes past a backtick, is a plain character. */
+        {"## Commands\n# don't use -p here\n", "## Commands\n# don't use -p here\n", 0},
+        {"## Commands\nx 'a `b' --token=t1\n", "## Commands\nx 'a `b' --token=<redacted>\n", 1},
+        {"line\r\nnext", "line\nnext", 0},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct buf out = BUF_INIT;
@@ -375,6 +405,24 @@ static void test_scrub(void)
         CHECK_STR(out.ptr, cases[k].out);
         buf_free(&out);
     }
+}
+
+static void test_redact_values(void)
+{
+    struct strlist values = STRLIST_INIT;
+    struct buf out = BUF_INIT;
+    strlist_push(&values, "hunter2xyz");
+    strlist_push(&values, "other-value");
+    CHECK_INT(entry_redact("a hunter2xyz b other-value c hunter2xyz\n", &values, &out), 1);
+    CHECK_STR(out.ptr, "a <redacted> b <redacted> c <redacted>\n");
+    buf_reset(&out);
+    CHECK_INT(entry_redact("## Commands\nmysql -psecret\n", &values, &out), 1);
+    CHECK_STR(out.ptr, "## Commands\nmysql -p<redacted>\n");
+    buf_reset(&out);
+    CHECK_INT(entry_redact("nothing here\n", &values, &out), 0);
+    CHECK_STR(out.ptr, "nothing here\n");
+    strlist_free(&values);
+    buf_free(&out);
 }
 
 static void test_highlight(void)
@@ -548,6 +596,7 @@ void suite_entry(void)
     RUN(test_set);
     RUN(test_sections);
     RUN(test_scrub);
+    RUN(test_redact_values);
     RUN(test_highlight);
     RUN(test_split);
     RUN(test_sentences);

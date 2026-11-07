@@ -1053,8 +1053,111 @@ static void test_reply(void)
     }
 }
 
+#define REDACT_ENTRY(id, why)                                                                      \
+    "---\nid: " id "\ntools: [docker]\nsignatures: [docker:login]\nverified: 2026-11-06\n"         \
+    "scope: global\n---\n## Goal\nLog in.\n\n## Commands\ndocker login -u a -p s3cretvalue\n\n"    \
+    "## Why these flags\n" why "\n\n## Gotchas\nNone.\n"
+
+static void test_redact(void)
+{
+    struct env e;
+    struct author_redact r;
+    struct strlist values = STRLIST_INIT;
+    struct buf warn = BUF_INIT, err = BUF_INIT, cmd = BUF_INIT;
+    env_open(&e, 1);
+    test_file("kb/docker/leak.md", REDACT_ENTRY("docker/leak", "Uses hunter2xyz."));
+    test_file("kb/docker/broken.md", "not an entry, but hunter2xyz is in it\n");
+    test_file("kb/docker/clean.md", "---\nid: docker/clean\n---\n## Goal\nNothing.\n");
+    buf_printf(&cmd, "git -C '%s/kb' add -A && git -C '%s/kb' commit -qm hand", e.home, e.home);
+    CHECK_INT(system(cmd.ptr), 0);
+
+    strlist_push(&values, "hunter2xyz");
+    CHECK_INT(author_redact(&e.a, &e.kbs.global, &values, &r, &warn, &err), 0);
+    CHECK_INT(r.entries, 2);
+    CHECK_INT(r.committed, 1);
+    CHECK_INT(r.review, 0);
+    CHECK_INT(r.in_history, 1);
+    char *text = entry_file(&e, "docker/leak");
+    CHECK(strstr(text, "docker login -u a -p <redacted>\n") != NULL);
+    CHECK(strstr(text, "Uses <redacted>.") != NULL);
+    free(text);
+    text = entry_file(&e, "docker/broken");
+    CHECK_STR(text, "not an entry, but <redacted> is in it\n");
+    free(text);
+    text = entry_file(&e, "docker/clean");
+    CHECK_STR(text, "---\nid: docker/clean\n---\n## Goal\nNothing.\n");
+    free(text);
+    CHECK(kb_get(&e.kbs.global, "docker/leak") != NULL);
+
+    /* Again: nothing left to rewrite, but history still holds the value. */
+    CHECK_INT(author_redact(&e.a, &e.kbs.global, &values, &r, &warn, &err), 0);
+    CHECK_INT(r.entries, 0);
+    CHECK_INT(r.committed, 0);
+    CHECK_INT(r.in_history, 1);
+
+    /* With no value, today's rules run and history is not asked. */
+    strlist_free(&values);
+    test_file("kb/docker/again.md", REDACT_ENTRY("docker/again", "None."));
+    e.a.review_global = 1;
+    CHECK_INT(author_redact(&e.a, &e.kbs.global, &values, &r, &warn, &err), 0);
+    CHECK_INT(r.entries, 1);
+    CHECK_INT(r.committed, 0);
+    CHECK_INT(r.review, 1);
+    CHECK_INT(r.in_history, 0);
+    text = entry_file(&e, "docker/again");
+    CHECK(strstr(text, "-p <redacted>") != NULL);
+    free(text);
+
+    /* A file it cannot read is described and left alone. */
+    test_file("kb/docker/locked.md", "hunter2xyz\n");
+    buf_reset(&cmd);
+    buf_printf(&cmd, "%s/kb/docker/locked.md", e.home);
+    CHECK_INT(chmod(cmd.ptr, 0), 0);
+    strlist_push(&values, "hunter2xyz");
+    buf_reset(&warn);
+    CHECK_INT(author_redact(&e.a, &e.kbs.global, &values, &r, &warn, &err), 0);
+    if (getuid() != 0)
+        CHECK(strstr(buf_str(&warn), "docker/locked.md: ") != NULL);
+    chmod(cmd.ptr, 0644);
+
+    strlist_free(&values);
+    buf_free(&warn);
+    buf_free(&err);
+    buf_free(&cmd);
+    env_close(&e);
+}
+
+/* A base outside git is rewritten, and has no history to report. */
+static void test_redact_no_git(void)
+{
+    struct env e;
+    struct author_redact r;
+    struct strlist values = STRLIST_INIT;
+    struct buf warn = BUF_INIT, err = BUF_INIT;
+    env_open(&e, 0);
+    test_file("kb/docker/leak.md", REDACT_ENTRY("docker/leak", "Uses hunter2xyz."));
+    strlist_push(&values, "hunter2xyz");
+    CHECK_INT(author_redact(&e.a, &e.kbs.global, &values, &r, &warn, &err), 0);
+    CHECK_INT(r.entries, 1);
+    CHECK_INT(r.committed, 0);
+    CHECK_INT(r.in_history, 0);
+
+    /* A base whose directory went away fails. */
+    char missing[] = "/nonexistent/vade/kb";
+    struct kb gone = e.kbs.global;
+    gone.root = missing;
+    CHECK_INT(author_redact(&e.a, &gone, &values, &r, &warn, &err), -1);
+    CHECK(strstr(buf_str(&err), "/nonexistent/vade/kb: ") != NULL);
+    strlist_free(&values);
+    buf_free(&warn);
+    buf_free(&err);
+    env_close(&e);
+}
+
 void suite_author(void)
 {
+    RUN(test_redact);
+    RUN(test_redact_no_git);
     RUN(test_create_and_enrich);
     RUN(test_create_failures);
     RUN(test_duplicate_and_collision);

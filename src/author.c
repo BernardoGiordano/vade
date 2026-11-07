@@ -822,6 +822,73 @@ int author_sweep(struct author *a, struct kb *kb, struct author_sweep *s, struct
     return rc;
 }
 
+/* Redacting ----------------------------------------------------------------- */
+
+/* Whether the git history under root holds any of values. A base outside git has none. */
+static int in_history(const char *root, const struct strlist *values, int *found, struct buf *err)
+{
+    static const char *const args[] = {"log",         "--all", "-p", "--no-color", "--no-ext-diff",
+                                       "--format=%B", "--",    ".",  NULL};
+    struct buf out = BUF_INIT, why = BUF_INIT;
+    int status = 0;
+    int rc = kb_git_run(root, args, 0, &out, &status, &why);
+    *found = 0;
+    for (size_t k = 0; rc == 0 && status == 0 && k < values->n && !*found; k++)
+        *found = strstr(buf_str(&out), values->v[k]) != NULL;
+    if (rc != 0)
+        buf_puts(err, buf_str(&why));
+    buf_free(&out);
+    buf_free(&why);
+    return rc;
+}
+
+int author_redact(struct author *a, struct kb *kb, const struct strlist *values,
+                  struct author_redact *r, struct buf *warn, struct buf *err)
+{
+    struct strlist rels = STRLIST_INIT, paths = STRLIST_INIT;
+    struct buf msg = BUF_INIT;
+    int lock = -1;
+    memset(r, 0, sizeof *r);
+    r->review = kb->project ? a->review_project : a->review_global;
+    if (kb_lock(&lock, err) != 0)
+        return -1;
+    int rc = kb_entry_files(kb->root, &rels);
+    if (rc != 0)
+        buf_printf(err, "%s: %s", kb->root, strerror(errno));
+    for (size_t k = 0; rc == 0 && k < rels.n; k++) {
+        struct buf path = BUF_INIT, text = BUF_INIT, clean = BUF_INIT;
+        buf_printf(&path, "%s/%s", kb->root, rels.v[k]);
+        if (read_file(path.ptr, ENTRY_MAX_SIZE, &text) != 0) {
+            buf_printf(warn, "%s: %s\n", rels.v[k], strerror(errno));
+        } else if (entry_redact(text.ptr, values, &clean)) {
+            if (write_file(path.ptr, clean.ptr, clean.len) != 0) {
+                buf_printf(err, "%s: %s", rels.v[k], strerror(errno));
+                rc = -1;
+            } else {
+                strlist_push(&paths, rels.v[k]);
+            }
+        }
+        buf_free(&path);
+        buf_free(&text);
+        buf_free(&clean);
+    }
+    r->entries = (int)paths.n;
+    if (rc == 0 && paths.n) {
+        rc = kb_reindex(kb, warn, err);
+        strlist_push(&paths, "index.tsv");
+        buf_printf(&msg, "vade: redact %d entr%s", r->entries, r->entries == 1 ? "y" : "ies");
+        if (rc == 0 && !r->review)
+            rc = kb_commit(kb, (const char *const *)paths.v, paths.n, msg.ptr, &r->committed, err);
+    }
+    kb_unlock(lock);
+    if (rc == 0 && values->n)
+        rc = in_history(kb->root, values, &r->in_history, err);
+    strlist_free(&rels);
+    strlist_free(&paths);
+    buf_free(&msg);
+    return rc;
+}
+
 /* Entry points ------------------------------------------------------------- */
 
 int author_signature(struct author *a, const struct sig_context *c, struct author_result *r,

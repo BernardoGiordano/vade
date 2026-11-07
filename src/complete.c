@@ -17,6 +17,7 @@ static const struct {
     {"add", "--project", NULL},
     {"index", "", NULL},
     {"sync", "", NULL},
+    {"redact", "--value", NULL},
     {"capture", "", NULL},
     {"sig", "", NULL},
     {"setup", "claude-code", NULL},

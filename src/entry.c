@@ -966,15 +966,135 @@ void entry_add_variation(struct entry *e, const char *text)
 
 /* Secrets ------------------------------------------------------------------ */
 
-/* <branch>, <file-name>: a placeholder the reader fills in, never a value. */
-static int placeholder(const char *w, size_t n)
+/* The words of one command in a line, or one word of prose. */
+struct scrub_group {
+    size_t first;
+    size_t n;
+    int pipe; /* a pipe follows it */
+};
+
+/* In code, a quote that closes before the next backtick keeps its spaces in the word. */
+static size_t word_end(const char *s, size_t i, size_t n, int code)
 {
-    if (n < 3 || w[0] != '<' || w[n - 1] != '>')
-        return 0;
-    for (size_t k = 1; k + 1 < n; k++)
-        if (!islower((unsigned char)w[k]) && w[k] != '-' && w[k] != '_')
-            return 0;
-    return 1;
+    while (i < n && !isspace((unsigned char)s[i]) && s[i] != '`') {
+        const char *close = code && (s[i] == '\'' || s[i] == '"') && i + 1 < n
+                                ? memchr(s + i + 1, s[i], n - i - 1)
+                                : NULL;
+        if (close && !memchr(s + i, '`', (size_t)(close - (s + i))))
+            i = (size_t)(close - s);
+        i++;
+    }
+    return i;
+}
+
+static int is_separator(const char *w, size_t n)
+{
+    static const char *const seps[] = {"|", "|&", "||", "&&", ";", "&"};
+    for (size_t k = 0; k < ARRAY_LEN(seps); k++)
+        if (strlen(seps[k]) == n && memcmp(w, seps[k], n) == 0)
+            return 1;
+    return 0;
+}
+
+/*
+ * Scrub one line. Code, which is the whole line or what backticks hold, is
+ * judged a command at a time, so a flag or tool vouches for the word after
+ * it. Prose is judged a word at a time.
+ */
+static int scrub_line(const char *s, size_t n, int code_line, struct buf *out)
+{
+    struct scrub_group *g = NULL;
+    size_t *span = NULL, ng = 0, capg = 0, nspan = 0, capspan = 0;
+    int tick = 0, open = 0, changed = 0;
+    for (size_t i = 0; i < n;) {
+        if (s[i] == '`' || isspace((unsigned char)s[i])) {
+            /* A pipe joins commands only within one stretch of code. */
+            if (s[i] == '`') {
+                tick = !tick;
+                open = 0;
+                if (ng)
+                    g[ng - 1].pipe = 0;
+            }
+            i++;
+            continue;
+        }
+        int code = code_line || tick;
+        size_t j = word_end(s, i, n, code);
+        if (code && is_separator(s + i, j - i)) {
+            if (open)
+                g[ng - 1].pipe = s[i] == '|' && (j - i == 1 || s[i + 1] == '&');
+            open = 0;
+        } else {
+            if (!open) {
+                struct scrub_group fresh = {nspan / 2, 0, 0};
+                VEC_PUSH(g, ng, capg, fresh);
+            }
+            VEC_PUSH(span, nspan, capspan, i);
+            VEC_PUSH(span, nspan, capspan, j);
+            g[ng - 1].n++;
+            open = code;
+        }
+        i = j;
+    }
+
+    /* Each word bare, with the quotes around a whole word set aside. */
+    size_t nw = nspan / 2;
+    char **text = xcalloc(nw + 1, sizeof *text), **repl = xcalloc(nw + 1, sizeof *repl);
+    char *quote = xcalloc(nw + 1, 1);
+    for (size_t k = 0; k < nw; k++) {
+        const char *w = s + span[2 * k];
+        size_t len = span[2 * k + 1] - span[2 * k];
+        if (len >= 2 && (w[0] == '\'' || w[0] == '"') && w[len - 1] == w[0] &&
+            !memchr(w + 1, w[0], len - 2)) {
+            quote[k] = w[0];
+            text[k] = xstrndup(w + 1, len - 2);
+        } else {
+            text[k] = xstrndup(w, len);
+        }
+    }
+    for (size_t k = 0; k < ng; k++)
+        redact_command((const char *const *)text + g[k].first, g[k].n, repl + g[k].first);
+
+    /* echo pw | sudo -S: what the writer sends is the reader's secret. */
+    for (size_t k = 0; k + 1 < ng; k++) {
+        const char *const *next = (const char *const *)text + g[k + 1].first;
+        if (!g[k].pipe || !redact_reads_secret(next, g[k + 1].n))
+            continue;
+        char **piped = xcalloc(g[k].n, sizeof *piped);
+        redact_piped((const char *const *)text + g[k].first, g[k].n, piped);
+        for (size_t m = 0; m < g[k].n; m++) {
+            if (piped[m]) {
+                free(repl[g[k].first + m]);
+                repl[g[k].first + m] = piped[m];
+            }
+        }
+        free(piped);
+    }
+
+    size_t pos = 0;
+    for (size_t k = 0; k < nw; k++) {
+        buf_put(out, s + pos, span[2 * k] - pos);
+        if (repl[k]) {
+            if (quote[k])
+                buf_putc(out, quote[k]);
+            buf_puts(out, repl[k]);
+            if (quote[k])
+                buf_putc(out, quote[k]);
+            changed++;
+        } else {
+            buf_put(out, s + span[2 * k], span[2 * k + 1] - span[2 * k]);
+        }
+        pos = span[2 * k + 1];
+        free(text[k]);
+        free(repl[k]);
+    }
+    buf_put(out, s + pos, n - pos);
+    free(text);
+    free(repl);
+    free(quote);
+    free(span);
+    free(g);
+    return changed;
 }
 
 int entry_scrub(const char *text, struct buf *out)
@@ -990,42 +1110,28 @@ int entry_scrub(const char *text, struct buf *out)
         if (is_fence(&l))
             fence = !fence;
 
-        /* Flag context such as --password <value> applies only inside code. */
-        int tick = 0;
-        char *prev = NULL;
-        for (size_t i = 0; i < l.n;) {
-            char c = l.s[i];
-            if (isspace((unsigned char)c) || c == '`') {
-                if (c == '`') {
-                    tick = !tick;
-                    free(prev);
-                    prev = NULL;
-                }
-                buf_putc(out, c);
-                i++;
-                continue;
-            }
-            size_t j = i;
-            while (j < l.n && !isspace((unsigned char)l.s[j]) && l.s[j] != '`')
-                j++;
-            char *w = xstrndup(l.s + i, j - i);
-            int code = fence || commands || tick;
-            struct redact_ctx ctx = {code ? prev : NULL, NULL};
-            char *r = placeholder(w, j - i) ? NULL : redact_word(w, &ctx);
-            buf_puts(out, r ? r : w);
-            changed += r != NULL;
-            free(r);
-            free(prev);
-            prev = w;
-            i = j;
-        }
-        free(prev);
+        /* "key": "value" pairs first, since a space can split one across words. */
+        struct buf line = BUF_INIT, paired = BUF_INIT;
+        buf_put(&line, l.s, l.n);
+        changed += (int)redact_pairs(buf_str(&line), &paired);
+        changed += scrub_line(buf_str(&paired), paired.len, fence || commands, out);
+        buf_free(&line);
+        buf_free(&paired);
         if (l.s + l.n < p)
             buf_putc(out, '\n');
     }
     if (!out->ptr)
         buf_put(out, "", 0);
     return changed;
+}
+
+int entry_redact(const char *text, const struct strlist *values, struct buf *out)
+{
+    struct buf cur = BUF_INIT;
+    buf_replace_all(text, values, REDACTED, &cur);
+    entry_scrub(cur.ptr, out);
+    buf_free(&cur);
+    return strcmp(buf_str(out), text) != 0;
 }
 
 /* Helpers ------------------------------------------------------------------ */

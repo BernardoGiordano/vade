@@ -18,6 +18,8 @@ struct seg {
     size_t n;
     size_t cap;
     size_t nassign;
+    size_t herestring; /* token index of a <<< word, or 0 */
+    int piped;         /* stdin comes from the segment before, through a pipe */
 };
 
 struct pass {
@@ -73,6 +75,12 @@ static void seg_finish(struct pass *p, struct seg *cur)
     memset(cur, 0, sizeof *cur);
 }
 
+static int ends_with(const char *s, const char *suffix)
+{
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0;
+}
+
 static void parse(struct pass *p)
 {
     struct seg cur = {0};
@@ -81,12 +89,16 @@ static void parse(struct pass *p)
         const struct tok *t = &p->lx.toks[i];
         if (t->kind == TOK_SEP) {
             seg_finish(p, &cur);
+            cur.piped = strcmp(t->text, "|") == 0 || strcmp(t->text, "|&") == 0;
             skip = 0;
             continue;
         }
         if (t->kind == TOK_REDIR) {
-            if (i + 1 < p->lx.len && p->lx.toks[i + 1].kind == TOK_WORD)
+            if (i + 1 < p->lx.len && p->lx.toks[i + 1].kind == TOK_WORD) {
+                if (ends_with(t->text, "<<<"))
+                    cur.herestring = i + 1;
                 i++;
+            }
             continue;
         }
         if (t->kind != TOK_WORD || skip)
@@ -123,32 +135,80 @@ static const char *word(const struct pass *p, size_t ti)
     return p->logical[ti] ? p->logical[ti] : p->lx.toks[ti].text;
 }
 
+/* Redact the tokens ti[0..n) as the words of one command. */
+static void redact_run(struct pass *p, const size_t *ti, size_t n, unsigned char *done)
+{
+    const char **w = xreallocarray(NULL, n, sizeof *w);
+    char **out = xreallocarray(NULL, n, sizeof *out);
+    for (size_t k = 0; k < n; k++)
+        w[k] = p->lx.toks[ti[k]].text;
+    redact_command(w, n, out);
+    for (size_t k = 0; k < n; k++) {
+        set_word(p, ti[k], out[k]);
+        done[ti[k]] = 1;
+    }
+    free(w);
+    free(out);
+}
+
+/* The words of s's argv. */
+static const char **seg_argv(const struct pass *p, const struct seg *s)
+{
+    size_t n = s->n - s->nassign;
+    const char **w = xreallocarray(NULL, n ? n : 1, sizeof *w);
+    for (size_t k = 0; k < n; k++)
+        w[k] = p->lx.toks[s->w[s->nassign + k]].text;
+    return w;
+}
+
+/* What a segment feeds a command that reads a secret on stdin: echo's words, a here-string. */
+static void redact_stdin(struct pass *p, unsigned char *done)
+{
+    for (size_t k = 0; k < p->nsegs; k++) {
+        const struct seg *s = &p->segs[k];
+        const char **w = seg_argv(p, s);
+        if (redact_reads_secret(w, s->n - s->nassign)) {
+            if (s->herestring) {
+                /* A here-string is what echo would write. */
+                const char *echo[] = {"echo", p->lx.toks[s->herestring].text};
+                char *out[2];
+                redact_piped(echo, 2, out);
+                set_word(p, s->herestring, out[1]);
+                done[s->herestring] = 1;
+            }
+            if (s->piped && k > 0) {
+                const struct seg *from = &p->segs[k - 1];
+                size_t n = from->n - from->nassign;
+                const char **fw = seg_argv(p, from);
+                char **out = xreallocarray(NULL, n ? n : 1, sizeof *out);
+                redact_piped(fw, n, out);
+                for (size_t m = 0; m < n; m++)
+                    if (out[m])
+                        set_word(p, from->w[from->nassign + m], out[m]);
+                free(fw);
+                free(out);
+            }
+        }
+        free(w);
+    }
+}
+
 static void redact_words(struct pass *p)
 {
     unsigned char *done = xcalloc(p->lx.len, 1);
     for (size_t k = 0; k < p->nsegs; k++) {
         const struct seg *s = &p->segs[k];
-        const char *prev = NULL, *stool = NULL;
-        for (size_t m = 0; m < s->n; m++) {
-            size_t ti = s->w[m];
-            const char *text = p->lx.toks[ti].text;
-            int arg = m >= s->nassign;
-            struct redact_ctx ctx = {arg ? prev : NULL, stool};
-            set_word(p, ti, redact_word(text, &ctx));
-            done[ti] = 1;
-            if (arg) {
-                prev = text;
-                if (redact_secret_tool(sig_basename(text)))
-                    stool = sig_basename(text);
-            }
-        }
+        for (size_t m = 0; m < s->nassign; m++)
+            redact_run(p, &s->w[m], 1, done);
+        if (s->n > s->nassign)
+            redact_run(p, s->w + s->nassign, s->n - s->nassign, done);
     }
+    redact_stdin(p, done);
 
     /* Redirection targets and heredoc delimiters belong to no simple command. */
-    struct redact_ctx none = {NULL, NULL};
     for (size_t ti = 0; ti < p->lx.len; ti++)
         if (p->lx.toks[ti].kind == TOK_WORD && !done[ti])
-            set_word(p, ti, redact_word(p->lx.toks[ti].text, &none));
+            redact_run(p, &ti, 1, done);
     free(done);
 }
 

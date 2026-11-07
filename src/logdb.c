@@ -573,3 +573,94 @@ int logdb_open_last(sqlite3 *db, const char *id, long long *ts_ms, struct buf *e
         return fail(db, err, "read opened");
     return rc == SQLITE_ROW ? 0 : 1;
 }
+
+/* Rewriting what is stored ------------------------------------------------ */
+
+/* Each table that stores command text: select two key columns and the text, update by them. */
+static const struct {
+    const char *select;
+    const char *update; /* ?1 and ?2 the key, ?3 the text */
+} stored_text[] = {
+    {"SELECT id, 0, command FROM captures", "UPDATE captures SET command = ?3 WHERE id = ?1"},
+    {"SELECT capture_id, seq, argv FROM invocations",
+     "UPDATE invocations SET argv = ?3 WHERE capture_id = ?1 AND seq = ?2"},
+    {"SELECT week, pos, example FROM digest_picks",
+     "UPDATE digest_picks SET example = ?3 WHERE week = ?1 AND pos = ?2"},
+};
+
+struct rewrite {
+    sqlite3_value *a;
+    sqlite3_value *b;
+    char *text;
+};
+
+static int rewrite_table(sqlite3 *db, size_t t, logdb_rewrite_fn fn, void *ud, long long *changed,
+                         struct buf *err)
+{
+    sqlite3_stmt *sel = NULL, *upd = NULL;
+    struct rewrite *v = NULL;
+    size_t n = 0, cap = 0;
+    int rc = -1, step = SQLITE_DONE;
+    if (sqlite3_prepare_v2(db, stored_text[t].select, -1, &sel, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, stored_text[t].update, -1, &upd, NULL) != SQLITE_OK) {
+        fail(db, err, "prepare rewrite");
+        goto done;
+    }
+
+    /* Read everything first, so no update runs under the open read. */
+    while ((step = sqlite3_step(sel)) == SQLITE_ROW) {
+        const char *text = (const char *)sqlite3_column_text(sel, 2);
+        char *next = text ? fn(text, ud) : NULL;
+        if (!next)
+            continue;
+        struct rewrite r = {sqlite3_value_dup(sqlite3_column_value(sel, 0)),
+                            sqlite3_value_dup(sqlite3_column_value(sel, 1)), next};
+        if (!r.a || !r.b)
+            die_oom();
+        VEC_PUSH(v, n, cap, r);
+    }
+    if (step != SQLITE_DONE) {
+        fail(db, err, "read stored commands");
+        goto done;
+    }
+    for (size_t k = 0; k < n; k++) {
+        sqlite3_reset(upd);
+        sqlite3_bind_value(upd, 1, v[k].a);
+        sqlite3_bind_value(upd, 2, v[k].b);
+        sqlite3_bind_text(upd, 3, v[k].text, -1, SQLITE_STATIC);
+        if (sqlite3_step(upd) != SQLITE_DONE) {
+            fail(db, err, "rewrite a stored command");
+            goto done;
+        }
+    }
+    *changed += (long long)n;
+    rc = 0;
+done:
+    for (size_t k = 0; k < n; k++) {
+        sqlite3_value_free(v[k].a);
+        sqlite3_value_free(v[k].b);
+        free(v[k].text);
+    }
+    free(v);
+    sqlite3_finalize(sel);
+    sqlite3_finalize(upd);
+    return rc;
+}
+
+int logdb_rewrite(sqlite3 *db, logdb_rewrite_fn fn, void *ud, long long *changed, struct buf *err)
+{
+    *changed = 0;
+    if (exec(db, "PRAGMA secure_delete = ON; BEGIN IMMEDIATE", err) != 0)
+        return -1;
+    for (size_t t = 0; t < ARRAY_LEN(stored_text); t++) {
+        if (rewrite_table(db, t, fn, ud, changed, err) != 0) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return -1;
+        }
+    }
+    if (exec(db, "COMMIT", err) != 0)
+        return -1;
+
+    /* VACUUM writes the file anew, and the checkpoint empties the WAL that held the old pages. */
+    return *changed ? exec(db, "VACUUM; PRAGMA wal_checkpoint(TRUNCATE)", err) : 0;
+}

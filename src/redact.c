@@ -1,7 +1,6 @@
 #include "redact.h"
 
 #include "sig.h"
-#include "util.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -13,16 +12,68 @@ static const char *const denied_tools[] = {
     "op",        "pass", "secret-tool", "security",      "vault",
 };
 
-/* Tools whose short flag carries a secret. separate: the secret may also be the next word. */
+/*
+ * Where a tool's command line carries a secret that no name or shape gives
+ * away. A row covers the words after its tool once sub, when set, has
+ * appeared among them.
+ */
+enum arg_kind {
+    ARG_SHORT,   /* -pVALUE, and -p VALUE when separate */
+    ARG_LONG,    /* --opt=VALUE and --opt VALUE */
+    ARG_LITERAL, /* --opt=KEY=VALUE and --opt KEY=VALUE */
+    ARG_CONFIG,  /* KEY VALUE and KEY=VALUE, when KEY names a secret */
+    ARG_LAST,    /* the last word, once the short flag opt is set */
+};
+
 static const struct {
     const char *tool;
-    char flag;
-    int separate;
-} secret_tools[] = {
-    {"curl", 'u', 1},       {"mariadb", 'p', 0},   {"mysql", 'p', 0},
-    {"mysqladmin", 'p', 0}, {"mysqldump", 'p', 0}, {"mysqlimport", 'p', 0},
-    {"mysqlshow", 'p', 0},  {"redis-cli", 'a', 1}, {"sshpass", 'p', 1},
+    const char *sub;
+    enum arg_kind kind;
+    const char *opt; /* the flag; ARG_CONFIG has none */
+    int separate;    /* ARG_SHORT: the value may also be the next word */
+    int userinfo;    /* the value is user:password, and the user stays */
+} secret_args[] = {
+    {"aws", "configure", ARG_CONFIG, "", 0, 0},
+    {"curl", NULL, ARG_SHORT, "-u", 1, 1},
+    {"curl", NULL, ARG_SHORT, "-U", 1, 1},
+    {"curl", NULL, ARG_LONG, "--user", 0, 1},
+    {"curl", NULL, ARG_LONG, "--proxy-user", 0, 1},
+    {"docker", "login", ARG_SHORT, "-p", 1, 0},
+    {"htpasswd", NULL, ARG_LAST, "-b", 0, 0},
+    {"kubectl", "secret", ARG_LITERAL, "--from-literal", 0, 0},
+    {"mariadb", NULL, ARG_SHORT, "-p", 0, 0},
+    {"mysql", NULL, ARG_SHORT, "-p", 0, 0},
+    {"mysqladmin", NULL, ARG_SHORT, "-p", 0, 0},
+    {"mysqldump", NULL, ARG_SHORT, "-p", 0, 0},
+    {"mysqlimport", NULL, ARG_SHORT, "-p", 0, 0},
+    {"mysqlshow", NULL, ARG_SHORT, "-p", 0, 0},
+    {"npm", "config", ARG_CONFIG, "", 0, 0},
+    {"pnpm", "config", ARG_CONFIG, "", 0, 0},
+    {"podman", "login", ARG_SHORT, "-p", 1, 0},
+    {"redis-cli", NULL, ARG_SHORT, "-a", 1, 0},
+    {"sshpass", NULL, ARG_SHORT, "-p", 1, 0},
+    {"yarn", "config", ARG_CONFIG, "", 0, 0},
 };
+
+/* Commands that read a secret on stdin once sub and opt, when set, appear after the tool. */
+static const struct {
+    const char *tool;
+    const char *sub;
+    const char *opt;
+} stdin_secret[] = {
+    {"chpasswd", NULL, NULL},
+    {"docker", "login", "--password-stdin"},
+    {"gh", "login", "--with-token"},
+    {"helm", "login", "--password-stdin"},
+    {"passwd", NULL, "--stdin"},
+    {"podman", "login", "--password-stdin"},
+    {"sudo", NULL, "-S"},
+    {"sudo", NULL, "--stdin"},
+    {"vade", "redact", "--value"},
+};
+
+/* Commands that write their arguments, as they would to a pipe. */
+static const char *const writers[] = {"echo", "printf"};
 
 enum charset { CS_ALNUM, CS_ALNUM_US, CS_B64URL, CS_UPPER_DIGIT, CS_HEX, CS_JWT };
 
@@ -77,37 +128,19 @@ int redact_denied(const char *tool, const char *coarse)
     return strncmp(tool, "git-credential-", 15) == 0 || strncmp(coarse, "git:credential", 14) == 0;
 }
 
-static char secret_flag(const char *tool, int *separate)
-{
-    for (size_t k = 0; k < ARRAY_LEN(secret_tools); k++) {
-        if (strcmp(tool, secret_tools[k].tool) == 0) {
-            *separate = secret_tools[k].separate;
-            return secret_tools[k].flag;
-        }
-    }
-    *separate = 0;
-    return 0;
-}
-
-int redact_secret_tool(const char *tool)
-{
-    int separate;
-    return secret_flag(tool, &separate) != 0;
-}
-
 static int ends_with(const char *s, size_t n, const char *suffix)
 {
     size_t m = strlen(suffix);
     return n >= m && memcmp(s + n - m, suffix, m) == 0;
 }
 
-/* Whether a flag, variable or parameter name suggests its value is a secret. */
+/* Whether a flag, variable, key or parameter name suggests its value is a secret. */
 static int secret_name(const char *s, size_t n)
 {
     static const char *const words[] = {
-        "pass",       "token",      "secret",      "apikey",      "api_key",    "api-key",
-        "auth",       "credential", "private_key", "private-key", "privatekey", "access_key",
-        "access-key", "accesskey",  "bearer",      "cookie",      "signature",
+        "pass",       "token",       "secret",      "apikey",     "api_key",    "api-key",
+        "credential", "private_key", "private-key", "privatekey", "access_key", "access-key",
+        "accesskey",  "bearer",      "cookie",      "signature",
     };
     static const char *const benign[] = {"bypass", "passthrough", "pass-through", "compass"};
     static const char *const suffixes[] = {"file",    "path", "stdin", "dir",  "env", "cmd",
@@ -133,6 +166,12 @@ static int secret_name(const char *s, size_t n)
     for (size_t k = 0; k < ARRAY_LEN(words); k++)
         if (strstr(low, words[k]))
             return 1;
+
+    /* auth and authorization, but not author or authority. */
+    for (const char *a = low; (a = strstr(a, "auth")) != NULL; a += 4)
+        if (strncmp(a + 4, "or", 2) != 0 || strncmp(a + 4, "oriz", 4) == 0 ||
+            strncmp(a + 4, "oris", 4) == 0)
+            return 1;
     return strcmp(low, "key") == 0 || ends_with(low, n, "_key") || ends_with(low, n, "-key");
 }
 
@@ -142,37 +181,167 @@ static int secret_param(const char *s, size_t n)
            (n == 3 && (s[0] | 0x20) == 's' && (s[1] | 0x20) == 'i' && (s[2] | 0x20) == 'g');
 }
 
-static int prev_takes_secret(const char *prev, const char *stool)
+/* <branch>, <file-name>: a placeholder the reader fills in, never a value. REDACTED is one too. */
+static int placeholder(const char *s, size_t n)
 {
-    if (prev[0] != '-' || prev[1] == '\0' || strchr(prev, '='))
+    if (n < 3 || s[0] != '<' || s[n - 1] != '>')
         return 0;
-    if (stool) {
-        /* With an attached value, as in -pSECRET, prev holds the secret, not a flag name. */
-        int separate;
-        char f = secret_flag(stool, &separate);
-        if (f && prev[1] == f)
-            return separate && prev[2] == '\0';
-        if (strcmp(stool, "curl") == 0 &&
-            (strcmp(prev, "--user") == 0 || strcmp(prev, "--proxy-user") == 0 ||
-             strcmp(prev, "-U") == 0))
-            return 1;
-    }
-    if (prev[1] != '-' && prev[2] == '\0')
-        return 0;
-    return secret_name(prev, strlen(prev));
+    for (size_t k = 1; k + 1 < n; k++)
+        if (!isalnum((unsigned char)s[k]) && s[k] != '-' && s[k] != '_')
+            return 0;
+    return 1;
 }
 
-/* prefix + user:<redacted> for curl credentials; NULL when there is no password part. */
-static char *curl_userinfo(const char *prefix, const char *value)
+/* Whether a value could be a secret: not empty, not a placeholder, and not only a $REFERENCE. */
+static int secret_value(const char *v, size_t n)
 {
-    const char *colon = strchr(value, ':');
-    if (!colon || !colon[1])
-        return NULL;
+    if (n >= 2 && (v[0] == '"' || v[0] == '\'') && v[n - 1] == v[0]) {
+        v++;
+        n -= 2;
+    }
+    if (n == 0 || placeholder(v, n))
+        return 0;
+    if (v[0] != '$' || n == 1)
+        return 1;
+    size_t i = 1, brace = v[1] == '{';
+    i += brace;
+    if (i < n && isdigit((unsigned char)v[i])) {
+        while (i < n && isdigit((unsigned char)v[i]))
+            i++;
+    } else if (i < n && (isalpha((unsigned char)v[i]) || v[i] == '_')) {
+        while (i < n && (isalnum((unsigned char)v[i]) || v[i] == '_'))
+            i++;
+    } else {
+        return 1;
+    }
+    if (brace) {
+        if (i >= n || v[i] != '}')
+            return 1;
+        i++;
+    }
+    return i != n;
+}
+
+/*
+ * The first plen bytes of word, then REDACTED in place of value, or NULL when
+ * value cannot be a secret. With userinfo, value is user:password and the
+ * user stays.
+ */
+static char *with_value(const char *word, size_t plen, const char *value, int userinfo)
+{
     struct buf b = BUF_INIT;
-    buf_puts(&b, prefix);
-    buf_put(&b, value, (size_t)(colon + 1 - value));
+    if (userinfo) {
+        const char *colon = strchr(value, ':');
+        if (!colon || !secret_value(colon + 1, strlen(colon + 1)))
+            return NULL;
+        plen = (size_t)(colon + 1 - word);
+    } else if (!secret_value(value, strlen(value))) {
+        return NULL;
+    }
+    buf_put(&b, word, plen);
     buf_puts(&b, REDACTED);
     return buf_detach(&b);
+}
+
+static int has_word(const char *const *w, size_t from, size_t to, const char *s)
+{
+    for (size_t k = from; k < to; k++)
+        if (strcmp(w[k], s) == 0)
+            return 1;
+    return 0;
+}
+
+static int has_rows(const char *tool)
+{
+    for (size_t r = 0; r < ARRAY_LEN(secret_args); r++)
+        if (strcmp(tool, secret_args[r].tool) == 0)
+            return 1;
+    return 0;
+}
+
+/* Whether w sets opt: the same word, or for a short opt such as -S a cluster like -kS. */
+static int sets_flag(const char *w, const char *opt)
+{
+    if (strcmp(w, opt) == 0)
+        return 1;
+    if (opt[0] != '-' || opt[1] == '-' || opt[2] || w[0] != '-' || !w[1])
+        return 0;
+    for (const char *p = w + 1; *p; p++)
+        if (!isalpha((unsigned char)*p))
+            return 0;
+    return strchr(w + 1, opt[1]) != NULL;
+}
+
+/*
+ * Redact w[k] by the rows for the tool named at w[t]. *claimed says a row read
+ * w[k] as a value, which keeps the generic rules away from it.
+ */
+static char *by_rows(const char *const *w, size_t n, size_t t, size_t k, int *claimed)
+{
+    const char *tool = sig_basename(w[t]), *word = w[k], *prev = k > t + 1 ? w[k - 1] : NULL;
+    for (size_t r = 0; r < ARRAY_LEN(secret_args); r++) {
+        const char *opt = secret_args[r].opt, *value = NULL;
+        size_t olen = strlen(opt), plen = 0;
+        if (strcmp(tool, secret_args[r].tool) != 0 ||
+            (secret_args[r].sub && !has_word(w, t + 1, k, secret_args[r].sub)))
+            continue;
+        switch (secret_args[r].kind) {
+        case ARG_SHORT:
+            if (olen == 2 && word[0] == '-' && word[1] == opt[1] && word[2]) {
+                value = word + 2;
+                plen = 2;
+            } else if (secret_args[r].separate && prev && strcmp(prev, opt) == 0) {
+                value = word;
+            }
+            break;
+        case ARG_LONG:
+        case ARG_LITERAL:
+            if (strncmp(word, opt, olen) == 0 && word[olen] == '=')
+                value = word + olen + 1;
+            else if (prev && strcmp(prev, opt) == 0)
+                value = word;
+            if (value && secret_args[r].kind == ARG_LITERAL)
+                value = strchr(value, '=') ? strchr(value, '=') + 1 : NULL;
+            plen = value ? (size_t)(value - word) : 0;
+            break;
+        case ARG_CONFIG: {
+            const char *eq = strchr(word, '=');
+            if (word[0] == '-')
+                break;
+            if (eq && secret_name(word, (size_t)(eq - word))) {
+                value = eq + 1;
+                plen = (size_t)(value - word);
+            } else if (prev && prev[0] != '-' && !strchr(prev, '=') &&
+                       secret_name(prev, strlen(prev))) {
+                value = word;
+            }
+            break;
+        }
+        case ARG_LAST:
+            for (size_t j = t + 1; k == n - 1 && word[0] != '-' && j < k && !value; j++)
+                if (sets_flag(w[j], opt))
+                    value = word;
+            break;
+        }
+        if (value) {
+            *claimed = 1;
+            return with_value(word, plen, value, secret_args[r].userinfo);
+        }
+    }
+    return NULL;
+}
+
+/* Redact word by names: a flag before it that takes a secret, or its own NAME= or --flag=. */
+static char *by_name(const char *word, const char *prev)
+{
+    char *r = NULL;
+    if (prev && prev[0] == '-' && prev[1] && !strchr(prev, '=') && (prev[1] == '-' || prev[2]) &&
+        secret_name(prev, strlen(prev)) && (r = with_value(word, 0, word, 0)) != NULL)
+        return r;
+    const char *eq = strchr(word, '=');
+    if (eq && (sig_is_assignment(word) || word[0] == '-') && secret_name(word, (size_t)(eq - word)))
+        r = with_value(word, (size_t)(eq + 1 - word), eq + 1, 0);
+    return r;
 }
 
 static void replace(struct buf *cur, struct buf *next)
@@ -202,10 +371,76 @@ static void rule_header(struct buf *cur)
         end++;
     if (end >= cur->len)
         return;
+
+    /* Authorization: Bearer $TOKEN names the secret without holding it. */
+    const char *last = strrchr(cur->ptr + end, ' ');
+    last = last ? last + 1 : cur->ptr + end;
+    if (!secret_value(last, strlen(last)))
+        return;
     struct buf out = BUF_INIT;
     buf_put(&out, cur->ptr, end);
     buf_puts(&out, REDACTED);
     replace(cur, &out);
+}
+
+/* The end of the string that opens with the quote at s[i], or n when it never closes. */
+static size_t string_end(const char *s, size_t i, size_t n)
+{
+    char q = s[i];
+    for (i++; i < n && s[i] != q; i++)
+        if (s[i] == '\\' && i + 1 < n)
+            i++;
+    return i;
+}
+
+/*
+ * Every quote may open a key, so a pair inside a quoted shell word, as in
+ * '{"password": "x"}', is still found.
+ */
+static size_t pairs(const char *s, size_t n, struct buf *out)
+{
+    size_t done = 0, count = 0;
+    for (size_t i = 0; i < n;) {
+        if (s[i] != '"' && s[i] != '\'') {
+            i++;
+            continue;
+        }
+        size_t key = i + 1, key_end = string_end(s, i, n), j = key_end + 1;
+        i = key;
+        while (j < n && (s[j] == ' ' || s[j] == '\t'))
+            j++;
+        if (key_end >= n || j >= n || s[j] != ':')
+            continue;
+        for (j++; j < n && (s[j] == ' ' || s[j] == '\t'); j++)
+            ;
+        if (j >= n || (s[j] != '"' && s[j] != '\''))
+            continue;
+        size_t val = j + 1, val_end = string_end(s, j, n);
+        if (val_end >= n)
+            continue;
+        i = val_end + 1;
+        if (secret_name(s + key, key_end - key) && secret_value(s + val, val_end - val)) {
+            buf_put(out, s + done, val - done);
+            buf_puts(out, REDACTED);
+            done = val_end;
+            count++;
+        }
+    }
+    buf_put(out, s + done, n - done);
+    return count;
+}
+
+size_t redact_pairs(const char *text, struct buf *out)
+{
+    return pairs(text, strlen(text), out);
+}
+
+static void rule_pairs(struct buf *cur)
+{
+    struct buf out = BUF_INIT;
+    if (pairs(cur->ptr, cur->len, &out))
+        replace(cur, &out);
+    buf_free(&out);
 }
 
 static void rule_urls(struct buf *cur)
@@ -233,7 +468,7 @@ static void rule_urls(struct buf *cur)
                 at = s + k;
         if (at)
             colon = memchr(s + a, ':', (size_t)(at - (s + a)));
-        if (colon && colon + 1 < at) {
+        if (colon && secret_value(colon + 1, (size_t)(at - colon - 1))) {
             buf_put(&out, s + a, (size_t)(colon + 1 - (s + a)));
             buf_puts(&out, REDACTED);
             buf_put(&out, at, (size_t)(s + e - at));
@@ -260,7 +495,7 @@ static void rule_urls(struct buf *cur)
             buf_putc(&out, '=');
             while (k < u && s[k] != '&' && s[k] != '#')
                 k++;
-            if (k > val && secret_param(s + key, keylen)) {
+            if (secret_param(s + key, keylen) && secret_value(s + val, k - val)) {
                 buf_puts(&out, REDACTED);
             } else {
                 buf_put(&out, s + val, k - val);
@@ -395,40 +630,18 @@ static void rule_entropy(struct buf *cur)
     replace(cur, &out);
 }
 
-char *redact_word(const char *w, const struct redact_ctx *ctx)
+char *redact_word(const char *w)
 {
-    int separate = 0, curl = ctx->stool && strcmp(ctx->stool, "curl") == 0;
-    char f = ctx->stool ? secret_flag(ctx->stool, &separate) : 0;
-
-    if (w[0] == '\0')
-        return NULL;
-    if (ctx->prev && prev_takes_secret(ctx->prev, ctx->stool))
-        return curl ? curl_userinfo("", w) : xstrdup(REDACTED);
-
-    const char *eq = strchr(w, '=');
-    if (eq && eq[1] && (sig_is_assignment(w) || w[0] == '-') && secret_name(w, (size_t)(eq - w))) {
-        struct buf b = BUF_INIT;
-        buf_put(&b, w, (size_t)(eq + 1 - w));
-        buf_puts(&b, REDACTED);
-        return buf_detach(&b);
-    }
-
-    if (f && w[0] == '-' && w[1] == f && w[2]) {
-        if (curl) {
-            char prefix[3] = {'-', f, '\0'};
-            return curl_userinfo(prefix, w + 2);
-        }
-        struct buf b = BUF_INIT;
-        buf_printf(&b, "-%c%s", f, REDACTED);
-        return buf_detach(&b);
-    }
-
+    char *r = by_name(w, NULL);
+    if (r || w[0] == '\0')
+        return r;
     if (strstr(w, "-----BEGIN") && strstr(w, "PRIVATE KEY"))
         return xstrdup(REDACTED);
 
     struct buf cur = BUF_INIT;
     buf_puts(&cur, w);
     rule_header(&cur);
+    rule_pairs(&cur);
     rule_urls(&cur);
     rule_shapes(&cur);
     rule_entropy(&cur);
@@ -437,6 +650,88 @@ char *redact_word(const char *w, const struct redact_ctx *ctx)
         return NULL;
     }
     return buf_detach(&cur);
+}
+
+int redact_reads_secret(const char *const *w, size_t n)
+{
+    for (size_t t = 0; t < n; t++) {
+        for (size_t r = 0; r < ARRAY_LEN(stdin_secret); r++) {
+            if (strcmp(sig_basename(w[t]), stdin_secret[r].tool) != 0 ||
+                (stdin_secret[r].sub && !has_word(w, t + 1, n, stdin_secret[r].sub)))
+                continue;
+            if (!stdin_secret[r].opt)
+                return 1;
+            for (size_t k = t + 1; k < n; k++)
+                if (sets_flag(w[k], stdin_secret[r].opt))
+                    return 1;
+        }
+    }
+    return 0;
+}
+
+static void set_out(char **out, size_t k, char *r, const char *orig, size_t *changed)
+{
+    if (r && strcmp(r, orig) == 0) {
+        free(r);
+        r = NULL;
+    }
+    out[k] = r;
+    *changed += r != NULL;
+}
+
+size_t redact_command(const char *const *w, size_t n, char **out)
+{
+    size_t changed = 0, t = n; /* the word naming the tool whose rows apply, or n */
+    int prev_claimed = 0;
+    for (size_t k = 0; k < n; k++) {
+        int claimed = 0;
+        char *r = t < n ? by_rows(w, n, t, k, &claimed) : NULL;
+        if (!claimed)
+            r = by_name(w[k], k && !prev_claimed ? w[k - 1] : NULL);
+        if (!claimed && !r)
+            r = redact_word(w[k]);
+        set_out(out, k, r, w[k], &changed);
+        prev_claimed = claimed;
+        if (has_rows(sig_basename(w[k])))
+            t = k;
+    }
+
+    /* A here-string, which entries keep among the words, is stdin too. */
+    for (size_t k = 0; k < n && redact_reads_secret(w, n); k++) {
+        if (strncmp(w[k], "<<<", 3) != 0)
+            continue;
+        size_t v = w[k][3] ? k : k + 1, skip = v == k ? 3 : 0;
+        if (v >= n || !secret_value(w[v] + skip, strlen(w[v] + skip)))
+            continue;
+        if (out[v]) {
+            free(out[v]);
+            changed--;
+        }
+        set_out(out, v, xstrdup(skip ? "<<<" REDACTED : REDACTED), w[v], &changed);
+    }
+    return changed;
+}
+
+size_t redact_piped(const char *const *w, size_t n, char **out)
+{
+    size_t changed = 0, k = 0;
+    for (size_t j = 0; j < n; j++)
+        out[j] = NULL;
+    while (k < n && !has_word(writers, 0, ARRAY_LEN(writers), sig_basename(w[k])))
+        k++;
+    if (k == n)
+        return 0;
+
+    /* echo's own options are not what it writes. */
+    int echo = strcmp(sig_basename(w[k]), "echo") == 0;
+    for (k++;
+         echo && k < n && w[k][0] == '-' && w[k][1] && strspn(w[k] + 1, "neE") == strlen(w[k] + 1);
+         k++)
+        ;
+    for (; k < n; k++)
+        if (secret_value(w[k], strlen(w[k])))
+            set_out(out, k, xstrdup(REDACTED), w[k], &changed);
+    return changed;
 }
 
 char *redact_quote(const char *s)

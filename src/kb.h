@@ -39,6 +39,9 @@ void kb_free(struct kb *kb);
 /* Load kb again from its root. On failure kb stays as it was. */
 int kb_reload(struct kb *kb, struct buf *err);
 
+/* Push the path of every <tool>/<slug>.md under root, relative to it, valid or not. */
+int kb_entry_files(const char *root, struct strlist *rels);
+
 /* Parse every entry file under root, sorted by id. Bad files are described in warn and skipped. */
 int kb_scan(const char *root, struct kb *kb, struct buf *warn, struct buf *err);
 

@@ -175,8 +175,20 @@ static int rebase(const char *root, const char *remote, struct buf *err)
     return -1;
 }
 
+/* Whether a line holds text that looks secret. */
+static int secret_line(const char *s, size_t n)
+{
+    struct buf clean = BUF_INIT;
+    char *line = xstrndup(s, n);
+    int hit = entry_scrub(line, &clean) > 0;
+    free(line);
+    buf_free(&clean);
+    return hit;
+}
+
 int sync_scan_diff(const char *diff, struct strlist *files)
 {
+    size_t before = files->n;
     const char *file = "?";
     char *owned = NULL;
     for (const char *p = diff; *p;) {
@@ -186,40 +198,67 @@ int sync_scan_diff(const char *diff, struct strlist *files)
             free(owned);
             owned = xstrndup(p + 6, n - 6);
             file = owned;
-        } else if (n > 1 && p[0] == '+' && strncmp(p, "+++", 3) != 0) {
-            struct buf clean = BUF_INIT;
-            char *line = xstrndup(p + 1, n - 1);
-            if (entry_scrub(line, &clean) > 0)
-                strlist_add(files, file);
-            free(line);
-            buf_free(&clean);
+        } else if (n > 1 && p[0] == '+' && strncmp(p, "+++", 3) != 0 && secret_line(p + 1, n - 1)) {
+            strlist_add(files, file);
         }
         p += nl ? n + 1 : n;
     }
     free(owned);
-    return (int)files->n;
+    return (int)(files->n - before);
 }
 
-/* Fail when commits in range add text that looks secret. */
+int sync_scan_messages(const char *log, struct strlist *where)
+{
+    size_t before = where->n;
+    for (const char *rec = strchr(log, '\x1e'); rec; rec = strchr(rec, '\x1e')) {
+        const char *hash = ++rec, *nl = strchr(hash, '\n'), *end = strchr(hash, '\x1e');
+        if (!end)
+            end = hash + strlen(hash);
+        if (!nl || nl > end)
+            continue;
+        for (const char *p = nl + 1; p < end;) {
+            const char *eol = memchr(p, '\n', (size_t)(end - p));
+            size_t n = eol ? (size_t)(eol - p) : (size_t)(end - p);
+            if (secret_line(p, n)) {
+                struct buf label = BUF_INIT;
+                buf_printf(&label, "the message of %.*s", (int)(nl - hash), hash);
+                strlist_add(where, label.ptr);
+                buf_free(&label);
+                break;
+            }
+            p += n + 1;
+        }
+    }
+    return (int)(where->n - before);
+}
+
+/* Fail when commits in range add text that looks secret, to any file or in a message. */
 static int check_outgoing(const char *root, const char *range, struct buf *err)
 {
-    struct buf diff = BUF_INIT;
-    struct strlist files = STRLIST_INIT;
+    struct buf diff = BUF_INIT, log = BUF_INIT;
+    struct strlist where = STRLIST_INIT;
     int status = 0;
     int rc = GIT(root, 0, &diff, &status, err, "log", "-p", "--unified=0", "--no-color",
-                 "--no-ext-diff", "--format=", range, "--", "*.md");
+                 "--no-ext-diff", "--format=", range);
+    if (rc == 0 && status == 0)
+        rc = GIT(root, 0, &log, &status, err, "log", SYNC_MESSAGE_FORMAT, range);
     if (rc == 0 && status != 0)
         rc = -1;
-    if (rc == 0 && sync_scan_diff(buf_str(&diff), &files) > 0) {
+    if (rc == 0) {
+        sync_scan_diff(buf_str(&diff), &where);
+        sync_scan_messages(buf_str(&log), &where);
+    }
+    if (rc == 0 && where.n > 0) {
         buf_puts(err, "outgoing commits add secret-looking text to");
-        for (size_t k = 0; k < files.n; k++)
-            buf_printf(err, "%s %s", k ? "," : "", files.v[k]);
+        for (size_t k = 0; k < where.n; k++)
+            buf_printf(err, "%s %s", k ? "," : "", where.v[k]);
         buf_puts(err, ". Nothing was pushed. Rewrite those commits with git; if this is a false "
                       "alarm, git push them yourself");
         rc = -1;
     }
-    strlist_free(&files);
+    strlist_free(&where);
     buf_free(&diff);
+    buf_free(&log);
     return rc;
 }
 

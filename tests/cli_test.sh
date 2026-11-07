@@ -66,6 +66,14 @@ expect_not "$out" "s3cr3t" "secret stays out of the queue"
 if grep -q s3cr3t "$VADE_HOME"/log.db*; then fail "secret reached disk"; fi
 ok
 
+echo '{"command": "echo hunter2 | sudo -S ls && echo plainvalue42"}' | "$VADE" capture
+expect_has "$("$VADE" sig 'echo hunter2 | sudo -S ls')" "echo <redacted> | sudo -S ls" \
+    "what feeds sudo -S is redacted"
+out=$(printf 'plainvalue42\n' | "$VADE" redact --value)
+expect_has "$out" "log.db     2 stored commands rewritten" "redact rewrites the log"
+if grep -q plainvalue42 "$VADE_HOME"/log.db*; then fail "redacted value stayed on disk"; fi
+ok
+
 # vade-sh ---------------------------------------------------------------------
 
 out=$(VADE_SHELL=/bin/sh "$SHIM" -c 'echo hi; id -g >/dev/null')

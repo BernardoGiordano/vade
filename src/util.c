@@ -352,6 +352,24 @@ void buf_replace(const char *text, const char *name, const char *value, struct b
     }
 }
 
+void buf_replace_all(const char *text, const struct strlist *names, const char *value,
+                     struct buf *out)
+{
+    struct buf cur = BUF_INIT, next = BUF_INIT;
+    buf_puts(&cur, text);
+    for (size_t k = 0; k < names->n; k++) {
+        buf_reset(&next);
+        buf_put(&next, "", 0);
+        buf_replace(cur.ptr, names->v[k], value, &next);
+        struct buf t = cur;
+        cur = next;
+        next = t;
+    }
+    buf_put(out, cur.ptr, cur.len);
+    buf_free(&cur);
+    buf_free(&next);
+}
+
 void one_line(const char *s, size_t max, struct buf *out)
 {
     size_t n = strlen(s);

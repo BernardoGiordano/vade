@@ -136,29 +136,46 @@ static void scan_file(const char *root, const char *dir, const char *file, struc
     buf_free(&want);
 }
 
-int kb_scan(const char *root, struct kb *kb, struct buf *warn, struct buf *err)
+int kb_entry_files(const char *root, struct strlist *rels)
 {
     struct strlist dirs = STRLIST_INIT;
-    if (list_dir(root, &dirs) != 0) {
-        buf_printf(err, "%s: %s", root, strerror(errno));
+    if (list_dir(root, &dirs) != 0)
         return -1;
-    }
-    clear_entries(kb);
     for (size_t k = 0; k < dirs.n; k++) {
-        struct buf sub = BUF_INIT;
+        struct buf sub = BUF_INIT, rel = BUF_INIT;
         struct strlist files = STRLIST_INIT;
         buf_printf(&sub, "%s/%s", root, dirs.v[k]);
         if (is_dir(sub.ptr) && list_dir(sub.ptr, &files) == 0) {
             for (size_t m = 0; m < files.n; m++) {
                 size_t n = strlen(files.v[m]);
+                buf_reset(&rel);
+                buf_printf(&rel, "%s/%s", dirs.v[k], files.v[m]);
                 if (n > 3 && strcmp(files.v[m] + n - 3, ".md") == 0)
-                    scan_file(root, dirs.v[k], files.v[m], kb, warn);
+                    strlist_push(rels, rel.ptr);
             }
         }
         strlist_free(&files);
         buf_free(&sub);
+        buf_free(&rel);
     }
     strlist_free(&dirs);
+    return 0;
+}
+
+int kb_scan(const char *root, struct kb *kb, struct buf *warn, struct buf *err)
+{
+    struct strlist rels = STRLIST_INIT;
+    if (kb_entry_files(root, &rels) != 0) {
+        buf_printf(err, "%s: %s", root, strerror(errno));
+        return -1;
+    }
+    clear_entries(kb);
+    for (size_t k = 0; k < rels.n; k++) {
+        char *slash = strchr(rels.v[k], '/');
+        *slash = '\0';
+        scan_file(root, rels.v[k], slash + 1, kb, warn);
+    }
+    strlist_free(&rels);
     if (kb->n > 1)
         qsort(kb->ents, kb->n, sizeof *kb->ents, cmp_entry);
     return 0;

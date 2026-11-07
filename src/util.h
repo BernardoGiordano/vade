@@ -96,6 +96,10 @@ void shell_quote(const char *s, struct buf *out);
 /* Copy text to out with every occurrence of name replaced by value. */
 void buf_replace(const char *text, const char *name, const char *value, struct buf *out);
 
+/* Copy text to out with every occurrence of each of names replaced by value. */
+void buf_replace_all(const char *text, const struct strlist *names, const char *value,
+                     struct buf *out);
+
 /* s on one line, cut to at most max bytes on a UTF-8 boundary with "..." after the cut. */
 void one_line(const char *s, size_t max, struct buf *out);
 

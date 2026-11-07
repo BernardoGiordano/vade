@@ -126,6 +126,15 @@ int logdb_digest_seen(sqlite3 *db, struct strlist *ids, struct buf *err);
 int logdb_digest_claim(sqlite3 *db, const char *week, long long ts_ms, int *claimed,
                        struct buf *err);
 
+/*
+ * Rewrite every stored command: captures, the invocations derived from them and
+ * the digest's examples. fn returns the new text, or NULL to keep it. The old
+ * text is overwritten on disk, not left in free pages or the WAL. *changed
+ * counts the rows rewritten.
+ */
+typedef char *(*logdb_rewrite_fn)(const char *text, void *ud);
+int logdb_rewrite(sqlite3 *db, logdb_rewrite_fn fn, void *ud, long long *changed, struct buf *err);
+
 /* Record that the user read entry id at ts_ms. */
 int logdb_open_mark(sqlite3 *db, const char *id, long long ts_ms, struct buf *err);
 
