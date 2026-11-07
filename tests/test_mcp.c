@@ -212,7 +212,12 @@ static void test_tools(void)
     };
     static const struct exchange cases[] = {
         {LOOKUP("git merge --no-ff topic"), NULL, "\"text\":\"---\\nid: git/merge-branch\\n"},
-        {LOOKUP("git merge --squash topic"), NULL, "id: git/merge-branch"},
+        {LOOKUP("git merge --squash topic"), NULL,
+         "\"text\":\"No entry covers 'git merge --squash topic' exactly; this only matches on "
+         "git:merge.\\n\\n---\\nid: git/merge-branch"},
+        {LOOKUP("git stash --keep-index"), NULL,
+         "\"text\":\"No entry matches 'git stash --keep-index'.\""},
+        {LOOKUP("tshark capture remotely"), NULL, "\"text\":\"---\\nid: tshark/remote-capture"},
         {LOOKUP("git:rebase:--autosquash,-i"), NULL, "id: git/rebase-autosquash"},
         {LOOKUP("combine branches"), NULL, "id: git/merge-branch"},
         {LOOKUP("fixups"), NULL, "id: git/rebase-autosquash"},

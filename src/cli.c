@@ -160,8 +160,12 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
 
 /* vade capture, vade sig --------------------------------------------------- */
 
-static int cmd_capture(FILE *in, FILE *err)
+static int cmd_capture(int argc, FILE *in, FILE *err)
 {
+    if (argc != 2) {
+        fputs("usage: vade capture\n", err);
+        return 2;
+    }
     struct buf input = BUF_INIT, e = BUF_INIT;
     struct capture c;
     sqlite3 *db = NULL;
@@ -509,8 +513,12 @@ static int reindex_one(struct kb *kb, FILE *out, FILE *err)
     return rc;
 }
 
-static int cmd_index(FILE *out, FILE *err)
+static int cmd_index(int argc, FILE *out, FILE *err)
 {
+    if (argc != 2) {
+        fputs("usage: vade index\n", err);
+        return 2;
+    }
     struct ctx c;
     int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
     if (rc == 0 && c.kbs.has_project && reindex_one(&c.kbs.project, out, err) != 0)
@@ -576,34 +584,30 @@ static int cmd_query(int argc, char *const argv[], int from, FILE *out, FILE *er
         struct lookup l;
         kbset_view(&c.kbs, &v);
         lookup_query(&v, q.ptr, &l);
-        int any_exact = 0;
-        for (size_t k = 0; k < l.n; k++)
-            any_exact |= l.v[k].exact;
+        struct buf note = BUF_INIT;
+        lookup_note(&l, q.ptr, &note);
+        fputs(buf_str(&note), err);
+        buf_free(&note);
 
-        if (l.tier == TIER_NONE) {
+        if (l.n == 0) {
             fprintf(err, "No entry matches '%s'.\n", q.ptr);
             rc = 1;
-        } else if (l.tier == TIER_SIG) {
-            int printed = 0;
-            for (size_t k = 0; k < l.n; k++) {
-                if (any_exact && !l.v[k].exact)
-                    continue;
-                if (printed++)
-                    fputc('\n', out);
-                print_entry(&c, l.v[k].item.kb, l.v[k].item.e->id, out, err);
-            }
-        } else if (l.n == 1 || l.confident) {
-            const struct kb *kb = l.v[0].item.kb;
-            char *id = xstrdup(l.v[0].item.e->id);
-            print_entry(&c, kb, id, out, err);
-            if (l.tier == TIER_TEXT && l.confident)
-                heal(&c, kb, id, q.ptr, err);
-            free(id);
-        } else {
+        } else if (l.several) {
             fprintf(out, "Several entries match '%s':\n", q.ptr);
             for (size_t k = 0; k < l.n; k++) {
                 const struct entry *e = l.v[k].item.e;
                 fprintf(out, "  %-32s %s\n", e->id, e->aliases.n ? e->aliases.v[0] : "");
+            }
+        } else {
+            for (size_t k = 0; k < l.n; k++) {
+                if (k)
+                    fputc('\n', out);
+                print_entry(&c, l.v[k].item.kb, l.v[k].item.e->id, out, err);
+            }
+            if (l.learn) {
+                char *id = xstrdup(l.v[0].item.e->id);
+                heal(&c, l.v[0].item.kb, id, q.ptr, err);
+                free(id);
             }
         }
         lookup_free(&l);
@@ -1346,9 +1350,115 @@ static int cmd_mcp(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
 
 /* Dispatch ----------------------------------------------------------------- */
 
+/* Tests for a command's bare words: which of how many this one is. */
+static int word_none(const char *w, int nth, int bare)
+{
+    (void)w;
+    (void)nth;
+    (void)bare;
+    return 0;
+}
+
+static int word_one(const char *w, int nth, int bare)
+{
+    (void)w;
+    (void)nth;
+    return bare == 1;
+}
+
+static int word_url(const char *w, int nth, int bare)
+{
+    (void)nth;
+    return bare == 1 && strpbrk(w, "/:.") != NULL;
+}
+
+static int word_file(const char *w, int nth, int bare)
+{
+    (void)nth;
+    return bare == 1 && (strcmp(w, "-") == 0 || strpbrk(w, "/.") || access(w, F_OK) == 0);
+}
+
+static int word_signature(const char *w, int nth, int bare)
+{
+    (void)nth;
+    return strchr(w, ':') || (bare == 1 && !lookup_stopword(w));
+}
+
+/* Any line can be a command, unless it opens the way a sentence does. */
+static int word_command(const char *w, int nth, int bare)
+{
+    (void)bare;
+    return nth > 0 || !lookup_stopword(w);
+}
+
+static const struct {
+    const char *name;
+    const char *valued[3]; /* options that can follow a bare word and take the next one */
+    int (*word)(const char *w, int nth, int bare);
+} command_args[] = {
+    {"help", {NULL}, word_none},
+    {"version", {NULL}, word_none},
+    {"new", {NULL}, word_none},
+    {"capture", {NULL}, word_none},
+    {"sig", {NULL}, word_command},
+    {"init", {NULL}, word_url},
+    {"index", {NULL}, word_none},
+    {"why", {NULL}, word_command},
+    {"write", {"-n", "--session"}, word_signature},
+    {"add", {NULL}, word_file},
+    {"digest", {NULL}, word_none},
+    {"quiz", {NULL}, word_none},
+    {"sync", {NULL}, word_none},
+    {"completion", {NULL}, word_one},
+    {"shell-init", {NULL}, word_one},
+    {"setup", {NULL}, word_one},
+    {"hook", {"--exit-code", "--cwd", "--session"}, word_one},
+    {"mcp", {NULL}, word_none},
+};
+
+/* The index of the next bare word at or after i, or argc. Options belong to the command. */
+static int next_bare(int argc, char *const argv[], const char *const valued[3], int i)
+{
+    for (; i < argc; i++) {
+        const char *w = argv[i];
+        if (w[0] != '-' || !w[1])
+            return i;
+        for (size_t k = 0; k < 3 && valued[k]; k++)
+            i += strcmp(w, valued[k]) == 0;
+    }
+    return argc;
+}
+
+/*
+ * A word that names a command claims the line only when the arguments fit that
+ * command. An option right after it shows the command was meant, so the command
+ * gets to report whatever is wrong with the rest.
+ */
+static int command_fits(int argc, char *const argv[])
+{
+    size_t row = 0;
+    while (row < ARRAY_LEN(command_args) && strcmp(argv[1], command_args[row].name) != 0)
+        row++;
+    if (row == ARRAY_LEN(command_args) || (argc > 2 && argv[2][0] == '-' && argv[2][1]))
+        return 1;
+
+    const char *const *valued = command_args[row].valued;
+    int bare = 0, nth = 0;
+    for (int i = next_bare(argc, argv, valued, 2); i < argc;
+         i = next_bare(argc, argv, valued, i + 1))
+        bare++;
+    for (int i = next_bare(argc, argv, valued, 2); i < argc;
+         i = next_bare(argc, argv, valued, i + 1))
+        if (!command_args[row].word(argv[i], nth++, bare))
+            return 0;
+    return 1;
+}
+
 int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
 {
     const char *cmd = argc > 1 ? argv[1] : "help";
+    if (argc > 1 && !command_fits(argc, argv))
+        return cmd_query(argc, argv, 1, out, err);
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
         fputs(usage, out);
         return 0;
@@ -1360,13 +1470,13 @@ int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
     if (strcmp(cmd, "new") == 0)
         return cmd_new(argc, argv, out, err);
     if (strcmp(cmd, "capture") == 0)
-        return cmd_capture(in, err);
+        return cmd_capture(argc, in, err);
     if (strcmp(cmd, "sig") == 0)
         return cmd_sig(argc, argv, out, err);
     if (strcmp(cmd, "init") == 0)
         return cmd_init(argc, argv, out, err);
     if (strcmp(cmd, "index") == 0)
-        return cmd_index(out, err);
+        return cmd_index(argc, out, err);
     if (strcmp(cmd, "why") == 0)
         return cmd_why(argc, argv, out, err);
     if (strcmp(cmd, "write") == 0)

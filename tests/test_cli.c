@@ -273,8 +273,7 @@ static void test_init_and_index(void)
     CHECK(strstr(r.err, "already exists") != NULL);
     result_free(&r);
 
-    static const char *const bad[][3] = {
-        {"init", "--project", "url"}, {"init", "a", "b"}, {"init", "--bogus", NULL}};
+    static const char *const bad[][3] = {{"init", "--project", "url"}, {"init", "--bogus", NULL}};
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         r = cli(NULL, (const char *const[]){"vade", bad[k][0], bad[k][1], bad[k][2], NULL});
         CHECK_INT(r.rc, 2);
@@ -338,6 +337,90 @@ static void test_init_and_index(void)
     test_home_end();
 }
 
+static void test_words_that_name_commands(void)
+{
+    const struct {
+        const char *const *args;
+        const char *query;
+    } queries[] = {
+        {(const char *const[]){"vade", "index", "a", "file", NULL}, "index a file"},
+        {(const char *const[]){"vade", "sync", "a", "fork", NULL}, "sync a fork"},
+        {(const char *const[]){"vade", "capture", "traffic", NULL}, "capture traffic"},
+        {(const char *const[]){"vade", "version", "bump", NULL}, "version bump"},
+        {(const char *const[]){"vade", "help", "wanted", NULL}, "help wanted"},
+        {(const char *const[]){"vade", "add", "a", "remote", NULL}, "add a remote"},
+        {(const char *const[]){"vade", "add", "remote", NULL}, "add remote"},
+        {(const char *const[]){"vade", "init", "a", "repo", NULL}, "init a repo"},
+        {(const char *const[]){"vade", "init", "repo", NULL}, "init repo"},
+        {(const char *const[]){"vade", "new", "widget", NULL}, "new widget"},
+        {(const char *const[]){"vade", "write", "a", "test", NULL}, "write a test"},
+        {(const char *const[]){"vade", "write", "unit", "tests", NULL}, "write unit tests"},
+        {(const char *const[]){"vade", "digest", "a", "file", NULL}, "digest a file"},
+        {(const char *const[]){"vade", "quiz", "me", NULL}, "quiz me"},
+        {(const char *const[]){"vade", "mcp", "server", NULL}, "mcp server"},
+        {(const char *const[]){"vade", "setup", "a", "server", NULL}, "setup a server"},
+        {(const char *const[]){"vade", "hook", "a", "script", NULL}, "hook a script"},
+        {(const char *const[]){"vade", "completion", "of", "words", NULL}, "completion of words"},
+        {(const char *const[]){"vade", "shell-init", "a", "file", NULL}, "shell-init a file"},
+        {(const char *const[]){"vade", "why", "does", "it", "fail", NULL}, "why does it fail"},
+        {(const char *const[]){"vade", "sig", "of", "a", "process", NULL}, "sig of a process"},
+        {(const char *const[]){"vade", "--", "index", NULL}, "index"},
+    };
+    test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    for (size_t k = 0; k < ARRAY_LEN(queries); k++) {
+        struct buf want = BUF_INIT;
+        buf_printf(&want, "No entry matches '%s'.\n", queries[k].query);
+        r = cli(NULL, queries[k].args);
+        if (r.rc != 1 || strcmp(r.out, "") != 0 || strcmp(r.err, want.ptr) != 0)
+            test_fail(__FILE__, __LINE__, "'%s': rc %d out '%s' err '%s'", queries[k].query, r.rc,
+                      r.out, r.err);
+        result_free(&r);
+        buf_free(&want);
+    }
+
+    /* A query that holds entry words finds them. */
+    r = CLI(NULL, "new", "branch");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "id: git/merge-branch") != NULL);
+    result_free(&r);
+
+    /* Arguments that fit a command still reach it. */
+    test_file("plain", "---\nid: git/rebase-onto\ntools: [git]\nsignatures: [git:rebase]\n---\n"
+                       "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nG\n");
+    r = CLI(NULL, "add", "plain");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "added      git/rebase-onto") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "write", "jq");
+    CHECK(strstr(r.err, "vade write:") != NULL);
+    result_free(&r);
+
+    /* An option right after the word shows the command was meant. */
+    static const char *const usage[][3] = {
+        {"index", "--frob", NULL},   {"capture", "--frob", NULL}, {"new", "-n", "x"},
+        {"version", "--frob", NULL}, {"add", "--frob", NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(usage); k++) {
+        r = cli(NULL, (const char *const[]){"vade", usage[k][0], usage[k][1], usage[k][2], NULL});
+        if (strstr(r.err, "No entry matches"))
+            test_fail(__FILE__, __LINE__, "%s %s: read as a query", usage[k][0], usage[k][1]);
+        result_free(&r);
+    }
+    r = CLI(NULL, "index", "--frob");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade index\n");
+    result_free(&r);
+    r = CLI(NULL, "capture", "--frob");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade capture\n");
+    result_free(&r);
+    test_home_end();
+}
+
 static void test_query(void)
 {
     test_home_begin();
@@ -384,15 +467,31 @@ static void test_query(void)
         result_free(&r);
     }
 
-    /* A tier-3 hit that holds every word teaches the entry that phrasing. */
+    /* A short phrase answers without teaching the entry anything. */
     r = CLI(NULL, "replay", "feature");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.err, "'replay feature' is now an alias of git/rebase-onto") != NULL);
+    CHECK(strstr(r.out, "id: git/rebase-onto") != NULL);
+    CHECK_STR(r.err, "");
+    result_free(&r);
+
+    /* A tier-3 hit on every word of a longer phrase teaches the entry that phrasing. */
+    r = CLI(NULL, "replay", "feature", "branch");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "id: git/rebase-onto") != NULL);
+    CHECK(strstr(r.err, "'replay feature branch' is now an alias of git/rebase-onto") != NULL);
     result_free(&r);
     r = CLI(NULL, "index");
     result_free(&r);
-    r = CLI(NULL, "replay", "feature");
+    r = CLI(NULL, "replay", "feature", "branch");
     CHECK_STR(r.err, "");
+    result_free(&r);
+
+    /* A near hit says what it matched on before it prints. */
+    r = CLI(NULL, "git", "merge", "--squash", "x");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "id: git/merge-branch") != NULL);
+    CHECK_STR(r.err,
+              "No entry covers 'git merge --squash x' exactly; this only matches on git:merge.\n");
     result_free(&r);
 
     /* A project entry shadows the global one with the same id. */
@@ -415,7 +514,7 @@ static void test_query(void)
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.err, "vade add: an entry starts with") != NULL);
     result_free(&r);
-    r = CLI(NULL, "add", "a", "b");
+    r = CLI(NULL, "add", "--frob");
     CHECK_INT(r.rc, 2);
     result_free(&r);
     char *big = xmalloc(ENTRY_MAX_SIZE + 2);
@@ -1217,6 +1316,7 @@ void suite_cli(void)
 {
     RUN(test_init_and_index);
     RUN(test_query);
+    RUN(test_words_that_name_commands);
     RUN(test_write_and_why);
     RUN(test_ignored);
     RUN(test_help_version);

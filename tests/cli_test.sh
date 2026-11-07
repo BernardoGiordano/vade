@@ -475,4 +475,59 @@ if command -v zsh >/dev/null 2>&1; then
 --once" "zsh loads the completion"
 fi
 
+# Lookup: English after a tool, a near miss, and words that name commands.
+VADE_HOME=$BASE/lookup
+mkdir -p "$VADE_HOME"
+"$VADE" init >/dev/null
+"$VADE" add >/dev/null <<'ENTRY'
+---
+id: find/large-files
+tools: [find]
+aliases: [find big files]
+signatures: ["find::-size,-type"]
+---
+## Goal
+List files above a size.
+
+## Commands
+find . -type f -size +100M
+
+## Why these flags
+`-size` compares against a threshold.
+
+## Gotchas
+Sizes round up to the unit.
+ENTRY
+"$VADE" add >/dev/null <<'ENTRY'
+---
+id: find/delete-empty-dirs
+tools: [find]
+aliases: [remove hollow folders]
+signatures: ["find::-delete,-empty,-type"]
+---
+## Goal
+Delete empty directories under a path.
+
+## Commands
+find . -type d -empty -delete
+
+## Why these flags
+`-delete` implies `-depth`.
+
+## Gotchas
+Run it without `-delete` first.
+ENTRY
+commits=$(git -C "$VADE_HOME/kb" rev-list --count HEAD)
+expect_eq "$("$VADE" find empty directories 2>&1 >/dev/null)" "" \
+    "english after a tool finds its variation without a note"
+expect_has "$("$VADE" find empty directories)" "find . -type d -empty -delete" \
+    "english after a tool reaches the variation it describes"
+expect_has "$("$VADE" find . -type d -name x 2>&1)" "this only matches on find" \
+    "a near hit says what it matched"
+expect_has "$("$VADE" how do I find big files)" "id: find/large-files" "a phrase reaches its alias"
+set +e; out=$("$VADE" index a widget 2>&1); rc=$?; set -e
+expect_eq "$rc" 1 "words that do not fit a command are a query"
+expect_has "$out" "No entry matches 'index a widget'" "the query is reported whole"
+expect_eq "$(git -C "$VADE_HOME/kb" rev-list --count HEAD)" "$commits" "short lookups commit nothing"
+
 echo "cli_test: $passed checks passed"

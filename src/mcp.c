@@ -243,25 +243,20 @@ static int tool_lookup(const struct mcp *m, const char *query, struct buf *text)
     struct lookup l;
     kbset_view(&kbs, &v);
     lookup_query(&v, query, &l);
-    int any_exact = 0;
-    for (size_t k = 0; k < l.n; k++)
-        any_exact |= l.v[k].exact;
+    lookup_note(&l, query, text);
 
-    if (l.tier == TIER_NONE) {
+    if (l.n == 0) {
         buf_printf(text, "No entry matches '%s'.", query);
-    } else if (l.tier == TIER_SIG) {
-        for (size_t k = 0; k < l.n; k++)
-            if (!any_exact || l.v[k].exact)
-                append_entry(l.v[k].item.kb, l.v[k].item.e->id, text);
-    } else if (l.n == 1 || l.confident) {
-        append_entry(l.v[0].item.kb, l.v[0].item.e->id, text);
-    } else {
+    } else if (l.several) {
         buf_printf(text, "Several entries match '%s':\n", query);
         for (size_t k = 0; k < l.n; k++) {
             const struct entry *e = l.v[k].item.e;
             buf_printf(text, "  %s  %s\n", e->id, e->aliases.n ? e->aliases.v[0] : "");
         }
         buf_puts(text, "Look one up by its id to read it.");
+    } else {
+        for (size_t k = 0; k < l.n; k++)
+            append_entry(l.v[k].item.kb, l.v[k].item.e->id, text);
     }
     lookup_free(&l);
     view_free(&v);

@@ -4,15 +4,21 @@
 #include "kb.h"
 
 /*
- * Three-tier lookup, cheapest first:
+ * Lookup decides what a query is before it matches anything:
+ *
+ *   shell syntax or flags, an id, a signature    tar -xzf a, git/rebase-onto, git:merge
+ *   plain words a tool's grammar claims          git merge topic, tar xzf a
+ *   any other plain words                        find empty directories
+ *
+ * The first two try tier 1 and the last tries it only after tiers 2 and 3:
  *
  *   1  the query is a command, signature or id an entry lists     free
  *   2  the query and an alias contain one another                 one index scan
  *   3  the query's words appear in an entry's text                reads the entries
  *
- * A tier-3 match that holds every query word in exactly one entry is
- * confident: the caller adds the query to that entry's aliases, so the same
- * phrasing matches at tier 2 next time.
+ * Callers trust the result. They print every hit, or list the hits when
+ * several is set, say lookup_note() when it has something to say, and add the
+ * query to v[0]'s aliases when learn is set.
  */
 
 enum tier {
@@ -24,7 +30,7 @@ enum tier {
 
 struct hit {
     struct view_item item;
-    int exact; /* tier 1: the fine signature or id matched, not only the coarse one */
+    int exact; /* the id, a signature or a command's fine signature matched */
     int score; /* tier 3: query words the entry holds */
 };
 
@@ -33,8 +39,9 @@ struct lookup {
     size_t n;
     size_t cap;
     enum tier tier;
-    int words;     /* content words in the query */
-    int confident; /* tier 3 */
+    int several; /* the hits are alternatives, so the reader picks one */
+    int learn;   /* the query holds enough words to name v[0] from now on */
+    char *near;  /* what the hits matched when they cover only part of the query */
 };
 
 /* The entry listing sig, or NULL. */
@@ -45,6 +52,12 @@ const struct view_item *lookup_coarse(const struct view *v, const char *coarse);
 
 void lookup_query(const struct view *v, const char *query, struct lookup *out);
 void lookup_free(struct lookup *l);
+
+/* Append a line saying the hits cover only part of query. Appends nothing when they cover it. */
+void lookup_note(const struct lookup *l, const char *query, struct buf *out);
+
+/* Whether a lowercase word carries no meaning in a query: a, how, the. */
+int lookup_stopword(const char *word);
 
 /* Lowercased content words of text, with stopwords dropped and plurals folded. */
 void lookup_words(const char *text, struct strlist *out);

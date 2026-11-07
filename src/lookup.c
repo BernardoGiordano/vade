@@ -7,11 +7,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Words an alias needs beyond the entry's tools before a read may learn it. */
+#define ALIAS_WORDS 3
+
+enum query_kind {
+    QUERY_PHRASE,  /* find empty directories, how do I rename a branch */
+    QUERY_COMMAND, /* git merge topic, tar xzf a */
+    QUERY_SHELL,   /* tar -xzf a, git:merge, git/rebase-onto */
+};
+
 static const char *const stopwords[] = {
     "a",  "an",   "and", "are", "can",  "do",   "does", "for", "from", "how",   "i",
     "in", "into", "is",  "it",  "me",   "my",   "of",   "on",  "or",   "the",   "this",
     "to", "up",   "use", "via", "what", "when", "with", "you", "your", "using",
 };
+
+int lookup_stopword(const char *word)
+{
+    for (size_t k = 0; k < ARRAY_LEN(stopwords); k++)
+        if (strcmp(word, stopwords[k]) == 0)
+            return 1;
+    return 0;
+}
 
 static int ends(const char *w, size_t n, const char *suffix)
 {
@@ -52,10 +69,7 @@ void lookup_words(const char *text, struct strlist *out)
         char *w = xstrndup(s, (size_t)(p - s));
         for (char *c = w; *c; c++)
             *c = (char)tolower((unsigned char)*c);
-        int stop = 0;
-        for (size_t k = 0; k < ARRAY_LEN(stopwords) && !stop; k++)
-            stop = strcmp(w, stopwords[k]) == 0;
-        if (!stop) {
+        if (!lookup_stopword(w)) {
             fold(w);
             strlist_add(out, w);
         }
@@ -79,18 +93,22 @@ const struct view_item *lookup_sig(const struct view *v, const char *sig)
     return NULL;
 }
 
+static int lists_coarse(const struct entry *e, const char *coarse)
+{
+    int same = 0;
+    for (size_t m = 0; m < e->signatures.n && !same; m++) {
+        char *c = entry_sig_coarse(e->signatures.v[m]);
+        same = strcmp(c, coarse) == 0;
+        free(c);
+    }
+    return same;
+}
+
 const struct view_item *lookup_coarse(const struct view *v, const char *coarse)
 {
-    for (size_t k = 0; k < v->n; k++) {
-        const struct strlist *sigs = &v->v[k].e->signatures;
-        for (size_t m = 0; m < sigs->n; m++) {
-            char *c = entry_sig_coarse(sigs->v[m]);
-            int same = strcmp(c, coarse) == 0;
-            free(c);
-            if (same)
-                return &v->v[k];
-        }
-    }
+    for (size_t k = 0; k < v->n; k++)
+        if (lists_coarse(v->v[k].e, coarse))
+            return &v->v[k];
     return NULL;
 }
 
@@ -106,24 +124,122 @@ static void add_hit(struct lookup *l, const struct view_item *it, int exact, int
     VEC_PUSH(l->v, l->n, l->cap, h);
 }
 
-static void tier_sig(const struct view *v, const char *q, struct lookup *l)
+/* Whether prose could hold a word: alphanumerics, inner hyphens, closing punctuation. */
+static int word_plain(const char *w, size_t n)
+{
+    while (n && strchr("?!,.:", w[n - 1]))
+        n--;
+    if (n == 0 || !isalnum((unsigned char)w[0]))
+        return 0;
+    for (size_t k = 1; k < n; k++)
+        if (!isalnum((unsigned char)w[k]) && !strchr("-_'", w[k]))
+            return 0;
+    return 1;
+}
+
+static int all_plain(const char *q)
+{
+    while (*q) {
+        size_t n = strcspn(q, " \t\n");
+        if (n && !word_plain(q, n))
+            return 0;
+        q += n;
+        q += strspn(q, " \t\n");
+    }
+    return 1;
+}
+
+static int known_tool(const struct view *v, const char *tool)
+{
+    for (size_t k = 0; k < v->n; k++)
+        if (strlist_has(&v->v[k].e->tools, tool))
+            return 1;
+    return 0;
+}
+
+/*
+ * Plain words after a tool are a command only when the tool's grammar claims
+ * them. git merge topic names a subcommand and tar xzf a spells flags an entry
+ * lists, but find has no use for the words in find empty directories.
+ */
+static enum query_kind classify(const struct view *v, const char *q, const struct analysis *a,
+                                const char *tool)
+{
+    if (!all_plain(q))
+        return QUERY_SHELL;
+    if (!tool)
+        return QUERY_PHRASE;
+    const struct invocation *first = &a->inv[0];
+    int subcommand = strcmp(first->coarse, first->tool) != 0;
+    int flags = strcmp(first->fine, first->coarse) != 0;
+    return subcommand || (flags && lookup_sig(v, first->fine)) ? QUERY_COMMAND : QUERY_PHRASE;
+}
+
+static void tier_name(const struct view *v, const char *q, struct lookup *l)
 {
     for (size_t k = 0; k < v->n; k++)
         if (strcmp(v->v[k].e->id, q) == 0 || strlist_has(&v->v[k].e->signatures, q))
             add_hit(l, &v->v[k], 1, 0);
+}
 
-    struct analysis a;
-    analyze(q, &a);
-    for (size_t k = 0; k < a.ninv; k++) {
-        if (sig_trivial(a.inv[k].tool))
-            continue;
-        const struct view_item *it = lookup_sig(v, a.inv[k].fine);
-        if (it)
-            add_hit(l, it, 1, 0);
-        else if ((it = lookup_coarse(v, a.inv[k].coarse)) != NULL)
-            add_hit(l, it, 0, 0);
+/* Add every entry on coarse, and return how many there are. */
+static size_t add_coarse(const struct view *v, const char *coarse, struct lookup *l)
+{
+    size_t count = 0;
+    for (size_t k = 0; k < v->n; k++) {
+        if (lists_coarse(v->v[k].e, coarse)) {
+            add_hit(l, &v->v[k], 0, 0);
+            count++;
+        }
     }
-    analysis_free(&a);
+    return count;
+}
+
+/* Keep the exact hits when there are any, because they answer the command outright. */
+static void keep_exact(struct lookup *l)
+{
+    size_t kept = 0;
+    for (size_t k = 0; k < l->n; k++)
+        if (l->v[k].exact)
+            l->v[kept++] = l->v[k];
+    if (kept) {
+        l->n = kept;
+        l->several = 0;
+        free(l->near);
+        l->near = NULL;
+    }
+}
+
+/*
+ * Match each invocation by its fine signature, then by its coarse one. A phrase
+ * reaches here last, so its words are not flags and only the coarse step applies.
+ */
+static void tier_command(const struct view *v, const char *q, const struct analysis *a, int phrase,
+                         struct lookup *l)
+{
+    struct strlist near = STRLIST_INIT;
+    for (size_t k = 0; k < a->ninv; k++) {
+        const struct invocation *inv = &a->inv[k];
+        if (sig_trivial(inv->tool))
+            continue;
+        const struct view_item *it = phrase ? NULL : lookup_sig(v, inv->fine);
+        if (it) {
+            add_hit(l, it, 1, 0);
+            continue;
+        }
+        size_t count = add_coarse(v, inv->coarse, l);
+        l->several |= count > 1;
+        if (count && strcmp(phrase ? q : inv->fine, inv->coarse) != 0)
+            strlist_add(&near, inv->coarse);
+    }
+    if (near.n) {
+        struct buf parts = BUF_INIT;
+        for (size_t m = 0; m < near.n; m++)
+            buf_printf(&parts, "%s%s", m ? ", " : "", near.v[m]);
+        l->near = buf_detach(&parts);
+    }
+    strlist_free(&near);
+    keep_exact(l);
 }
 
 /* Lowercase words separated by single spaces, with a space at each end. */
@@ -146,10 +262,26 @@ static char *normalize(const char *s)
     return buf_detach(&b);
 }
 
-/* Whole-word containment either way; normalize() pads both with spaces. */
-static int contains_either(const char *a, const char *b)
+static size_t content_words(const char *s)
 {
-    return strlen(a) > 2 && strlen(b) > 2 && (strstr(a, b) || strstr(b, a));
+    struct strlist w = STRLIST_INIT;
+    lookup_words(s, &w);
+    size_t n = w.n;
+    strlist_free(&w);
+    return n;
+}
+
+/*
+ * Whole-word containment either way; normalize() pads both with spaces. The
+ * shorter side needs two content words, so one word answers only for itself.
+ */
+static int alias_hit(const char *a, const char *b)
+{
+    if (strcmp(a, b) == 0)
+        return 1;
+    const char *shorter = strlen(a) < strlen(b) ? a : b;
+    const char *longer = shorter == a ? b : a;
+    return strstr(longer, shorter) && content_words(shorter) >= 2;
 }
 
 static void tier_alias(const struct view *v, const char *q, struct lookup *l)
@@ -163,12 +295,13 @@ static void tier_alias(const struct view *v, const char *q, struct lookup *l)
         free(slug);
         for (size_t m = 0; m < e->aliases.n && !hit; m++) {
             char *na = normalize(e->aliases.v[m]);
-            hit = contains_either(na, nq);
+            hit = alias_hit(na, nq);
             free(na);
         }
         if (hit)
             add_hit(l, &v->v[k], 0, 0);
     }
+    l->several = l->n > 1;
     free(nq);
 }
 
@@ -182,11 +315,12 @@ static void entry_words(const struct view_item *it, struct strlist *out)
     for (size_t k = 0; k < it->e->aliases.n; k++)
         buf_printf(&text, "%s ", it->e->aliases.v[k]);
     if (kb_read_entry(it->kb, it->e->id, &full, &err) == 0) {
-        char *goal = entry_section(full.body, "Goal");
-        char *cmds = entry_section(full.body, "Commands");
-        buf_printf(&text, "%s %s", goal ? goal : "", cmds ? cmds : "");
-        free(goal);
-        free(cmds);
+        static const char *const sections[] = {"Goal", "Commands", "Variations"};
+        for (size_t k = 0; k < ARRAY_LEN(sections); k++) {
+            char *section = entry_section(full.body, sections[k]);
+            buf_printf(&text, "%s ", section ? section : "");
+            free(section);
+        }
         entry_free(&full);
     }
     lookup_words(text.ptr, out);
@@ -202,31 +336,67 @@ static int cmp_hit(const void *a, const void *b)
     return strcmp(x->item.e->id, y->item.e->id);
 }
 
-static void tier_text(const struct view *v, const char *q, struct lookup *l)
+/* A query earns an alias with enough words beyond the entry's own tools to mean one thing. */
+static int earns_alias(const struct strlist *words, const struct entry *e)
 {
-    struct strlist qw = STRLIST_INIT;
+    struct strlist tools = STRLIST_INIT;
+    int beyond = 0;
+    for (size_t k = 0; k < e->tools.n; k++)
+        lookup_words(e->tools.v[k], &tools);
+    for (size_t m = 0; m < words->n; m++)
+        beyond += !strlist_has(&tools, words->v[m]);
+    strlist_free(&tools);
+    return beyond >= ALIAS_WORDS;
+}
+
+/*
+ * Naming tool is no evidence while the query says more than that. The tool's
+ * entries answer first. Other entries answer only when they stay silent and
+ * tool_only is clear, because a command is about its tool and a phrase may not be.
+ */
+static void tier_text(const struct view *v, const char *q, const char *tool, int tool_only,
+                      struct lookup *l)
+{
+    struct strlist qw = STRLIST_INIT, tw = STRLIST_INIT;
     lookup_words(q, &qw);
-    l->words = (int)qw.n;
-    int need = ((int)qw.n + 1) / 2, full = 0;
-    for (size_t k = 0; k < v->n && qw.n; k++) {
-        struct strlist ew = STRLIST_INIT;
-        entry_words(&v->v[k], &ew);
-        int score = 0;
-        for (size_t m = 0; m < qw.n; m++) {
-            int found = 0;
-            for (size_t j = 0; j < ew.n && !found; j++)
-                found = lookup_word_match(qw.v[m], ew.v[j]);
-            score += found;
+    if (tool)
+        lookup_words(tool, &tw);
+    int others = 0;
+    for (size_t m = 0; m < qw.n; m++)
+        others += !strlist_has(&tw, qw.v[m]);
+    int need = ((others ? others : (int)qw.n) + 1) / 2, full = 0;
+    for (int pass = tool ? 0 : 1; pass < (tool_only ? 1 : 2) && l->n == 0; pass++) {
+        full = 0;
+        for (size_t k = 0; k < v->n && qw.n; k++) {
+            if (pass == 0 && !strlist_has(&v->v[k].e->tools, tool))
+                continue;
+            struct strlist ew = STRLIST_INIT;
+            entry_words(&v->v[k], &ew);
+            int score = 0, evidence = 0;
+            for (size_t m = 0; m < qw.n; m++) {
+                int found = 0;
+                for (size_t j = 0; j < ew.n && !found; j++)
+                    found = lookup_word_match(qw.v[m], ew.v[j]);
+                score += found;
+                evidence += found && (!others || !strlist_has(&tw, qw.v[m]));
+            }
+            strlist_free(&ew);
+            if (evidence >= need && evidence > 0)
+                add_hit(l, &v->v[k], 0, score);
+            full += score == (int)qw.n;
         }
-        strlist_free(&ew);
-        if (score >= need && score > 0)
-            add_hit(l, &v->v[k], 0, score);
-        full += score == (int)qw.n;
     }
     if (l->n > 1)
         qsort(l->v, l->n, sizeof *l->v, cmp_hit);
-    l->confident = full == 1 && l->n > 0 && l->v[0].score == (int)qw.n;
+
+    /* One entry holds every word, so the others are not alternatives. */
+    if (full == 1 && l->n > 0 && l->v[0].score == (int)qw.n) {
+        l->n = 1;
+        l->learn = earns_alias(&qw, l->v[0].item.e);
+    }
+    l->several = l->n > 1;
     strlist_free(&qw);
+    strlist_free(&tw);
 }
 
 void lookup_query(const struct view *v, const char *query, struct lookup *out)
@@ -240,23 +410,49 @@ void lookup_query(const struct view *v, const char *query, struct lookup *out)
     while (isspace((unsigned char)*s))
         s++;
 
-    tier_sig(v, s, out);
+    struct analysis a;
+    analyze(s, &a);
+    const char *tool = a.ninv && known_tool(v, a.inv[0].tool) ? a.inv[0].tool : NULL;
+    enum query_kind kind = classify(v, s, &a, tool);
+
+    if (kind == QUERY_SHELL)
+        tier_name(v, s, out);
+    if (kind != QUERY_PHRASE && out->n == 0)
+        tier_command(v, s, &a, 0, out);
     if (out->n) {
         out->tier = TIER_SIG;
-    } else {
+    } else if (kind != QUERY_SHELL || !tool) {
+        /* Flags on a tool the base knows name that command, so loose text would mislead. */
         tier_alias(v, s, out);
         if (out->n) {
             out->tier = TIER_ALIAS;
         } else {
-            tier_text(v, s, out);
+            tier_text(v, s, tool, kind == QUERY_COMMAND, out);
             out->tier = out->n ? TIER_TEXT : TIER_NONE;
+            if (kind == QUERY_SHELL) {
+                out->learn = 0;
+                out->near = out->n ? xstrdup("its words") : NULL;
+            }
+        }
+        if (out->n == 0 && kind == QUERY_PHRASE) {
+            tier_command(v, s, &a, 1, out);
+            out->tier = out->n ? TIER_SIG : TIER_NONE;
         }
     }
+    analysis_free(&a);
     free(q);
+}
+
+void lookup_note(const struct lookup *l, const char *query, struct buf *out)
+{
+    if (l->near)
+        buf_printf(out, "No entry covers '%s' exactly; %s on %s.\n", query,
+                   l->n > 1 ? "these only match" : "this only matches", l->near);
 }
 
 void lookup_free(struct lookup *l)
 {
     free(l->v);
+    free(l->near);
     memset(l, 0, sizeof *l);
 }
