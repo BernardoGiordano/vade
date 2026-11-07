@@ -47,6 +47,8 @@ static void say(struct report *r, enum doctor_level lv, const char *link, const 
     struct buf msg = BUF_INIT;
     if (lv > r->worst)
         r->worst = lv;
+    if (!r->out)
+        return;
     va_start(ap, fmt);
     buf_vprintf(&msg, fmt, ap);
     va_end(ap);
@@ -60,6 +62,8 @@ static void more(struct report *r, const char *fmt, ...)
 {
     va_list ap;
     struct buf msg = BUF_INIT;
+    if (!r->out)
+        return;
     va_start(ap, fmt);
     buf_vprintf(&msg, fmt, ap);
     va_end(ap);

@@ -61,6 +61,7 @@ void suite_logdb(void);
 void suite_capture(void);
 void suite_shim(void);
 void suite_cli(void);
+void suite_status(void);
 void suite_toml(void);
 void suite_config(void);
 void suite_proc(void);

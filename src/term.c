@@ -206,10 +206,12 @@ int term_confirm(struct term *t, FILE *in, const char *question)
     buf_printf(&prompt, "%s [y/N] ", question);
     term_ask(t, prompt.ptr);
     buf_free(&prompt);
-    if (!fgets(line, sizeof line, in)) {
+    /* A terminal echoes the answer and its newline; a file or a pipe does not. */
+    int got = fgets(line, sizeof line, in) != NULL;
+    if (!got || !isatty(fileno(in)))
         fputc('\n', t->f);
+    if (!got)
         return 0;
-    }
     const char *w = line + strspn(line, " \t");
     size_t n = strcspn(w, " \t\r\n");
     if (w[n + strspn(w + n, " \t\r\n")] != '\0')

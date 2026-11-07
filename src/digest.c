@@ -57,14 +57,10 @@ static int by_worth(const void *pa, const void *pb)
     return worth_compare(&a->use, &b->use);
 }
 
-int digest_get(sqlite3 *db, const struct view *v, long long now_ms, const char *week,
-               struct digest_picks *picks, struct buf *err)
+/* Choose the week's picks from the last seven days. */
+static int choose(sqlite3 *db, const struct view *v, long long now_ms, struct digest_picks *picks,
+                  struct buf *err)
 {
-    if (logdb_digest_load(db, week, picks, err) != 0)
-        return -1;
-    if (picks->n)
-        return 0;
-
     struct strlist seen = STRLIST_INIT;
     struct worth_list uses = {NULL, 0, 0};
     struct candidates c = {NULL, 0, 0};
@@ -78,12 +74,32 @@ int digest_get(sqlite3 *db, const struct view *v, long long now_ms, const char *
         for (size_t k = 0; k < c.n && k < DIGEST_PICKS; k++)
             digest_picks_add(picks, c.v[k].item->e->id, c.v[k].use.fine, c.v[k].use.example,
                              c.v[k].use.count);
-        rc = logdb_digest_store(db, week, picks, err);
     }
     free(c.v);
     worth_list_free(&uses);
     strlist_free(&seen);
     return rc;
+}
+
+int digest_get(sqlite3 *db, const struct view *v, long long now_ms, const char *week,
+               struct digest_picks *picks, struct buf *err)
+{
+    if (logdb_digest_load(db, week, picks, err) != 0)
+        return -1;
+    if (picks->n)
+        return 0;
+    int rc = choose(db, v, now_ms, picks, err);
+    if (rc == 0 && picks->n)
+        rc = logdb_digest_store(db, week, picks, err);
+    return rc;
+}
+
+int digest_peek(sqlite3 *db, const struct view *v, long long now_ms, const char *week,
+                struct digest_picks *picks, struct buf *err)
+{
+    if (logdb_digest_load(db, week, picks, err) != 0)
+        return -1;
+    return picks->n ? 0 : choose(db, v, now_ms, picks, err);
 }
 
 /* One pick's section. Returns 0 when its entry can no longer be read. */

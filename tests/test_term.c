@@ -248,7 +248,7 @@ static void test_confirm(void)
         sink_open(&s, 1, 0, 0);
         CHECK_INT(term_confirm(&s.t, in, "Write it?"), cases[k].yes);
         char *got = sink_read(&s);
-        CHECK_STR(got, *cases[k].answer ? "Write it? [y/N] " : "Write it? [y/N] \n");
+        CHECK_STR(got, "Write it? [y/N] \n");
         free(got);
         fclose(in);
     }

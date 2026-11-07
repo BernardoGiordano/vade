@@ -19,12 +19,14 @@
 #include "quiz.h"
 #include "redact.h"
 #include "sig.h"
+#include "status.h"
 #include "sync.h"
 #include "term.h"
 #include "util.h"
 #include "worth.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -678,6 +680,63 @@ static int cmd_whole(int argc, char *const argv[], FILE *in, struct term *out, s
     return cmd_query(argc, argv, from, argv[1][2] == 'f' ? SHOW_FULL : SHOW_RAW, in, out, err);
 }
 
+/* vade list ---------------------------------------------------------------- */
+
+/* The entries of v, under a title per base when both bases have some. */
+static void list_table(const struct view *v, struct term *out)
+{
+    struct term_table tb;
+    const struct kb *section = NULL;
+    int titled = v->v[0].kb->project && !v->v[v->n - 1].kb->project;
+    term_table_init(&tb, 2);
+    tb.indent = titled ? 2 : 0;
+    for (size_t k = 0; k < v->n; k++) {
+        const struct entry *e = v->v[k].e;
+        struct buf aliases = BUF_INIT;
+        if (titled && v->v[k].kb != section) {
+            struct buf title = BUF_INIT;
+            section = v->v[k].kb;
+            buf_printf(&title, section->project ? "project %s:" : "%s:", section->scope);
+            term_table_title(&tb, title.ptr);
+            buf_free(&title);
+        }
+        for (size_t m = 0; m < e->aliases.n; m++)
+            buf_printf(&aliases, "%s%s", m ? "; " : "", e->aliases.v[m]);
+        term_table_add(&tb, (const char *const[]){e->id, buf_str(&aliases)});
+        buf_free(&aliases);
+    }
+    term_table_print(out, &tb);
+    term_table_free(&tb);
+}
+
+static int cmd_list(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+{
+    (void)in;
+    if (argc > 3 || (argc == 3 && argv[2][0] == '-'))
+        return usage("list", err);
+    const char *tool = argc == 3 ? argv[2] : NULL;
+    struct ctx c;
+    int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
+    if (rc == 0) {
+        struct view all, v;
+        kbset_view(&c.kbs, &all);
+        view_involving(&all, tool, &v);
+        if (v.n) {
+            list_table(&v, out);
+            term_hint(out, "vade <id>", "reads one");
+        } else if (tool) {
+            term_line(out, "No entry involves '%s'.", tool);
+        } else {
+            term_line(out, "The knowledge base has no entries yet.");
+            term_hint(out, "vade new", "shows what is worth writing up");
+        }
+        view_free(&v);
+        view_free(&all);
+    }
+    ctx_close(&c);
+    return rc;
+}
+
 /* vade why ----------------------------------------------------------------- */
 
 /* Explain one invocation. Returns 0 when an entry covers it. */
@@ -959,6 +1018,234 @@ static int cmd_add(int argc, char *const argv[], FILE *in, struct term *out, str
     buf_free(&text);
     buf_free(&e);
     return rc;
+}
+
+/* vade edit ---------------------------------------------------------------- */
+
+/* Remove dir and the files in it, which may include an editor's backups. */
+static void remove_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    struct buf path = BUF_INIT;
+    while (d && (de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        buf_reset(&path);
+        buf_printf(&path, "%s/%s", dir, de->d_name);
+        unlink(path.ptr);
+    }
+    if (d)
+        closedir(d);
+    rmdir(dir);
+    buf_free(&path);
+}
+
+/* Put text in a file named after entry id, in a new directory of its own. */
+static int edit_file(const char *id, const char *text, struct buf *dir, struct buf *file,
+                     struct term *err)
+{
+    const char *tmp = getenv("TMPDIR");
+    buf_printf(dir, "%s/vade-edit-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir->ptr)) {
+        term_say(err, "%s: %s", dir->ptr, strerror(errno));
+        buf_reset(dir);
+        return -1;
+    }
+    buf_printf(file, "%s/%s.md", dir->ptr, strchr(id, '/') + 1);
+    if (write_file_mode(file->ptr, text, strlen(text), 0600) == 0)
+        return 0;
+    term_say(err, "%s: %s", file->ptr, strerror(errno));
+    rmdir(dir->ptr);
+    buf_reset(dir);
+    buf_reset(file);
+    return -1;
+}
+
+/* Open path in $VISUAL, else $EDITOR, else vi, run by sh so it may take arguments. */
+static int run_editor(const char *path, struct term *out, struct term *err)
+{
+    const char *editor = getenv("VISUAL");
+    if (!editor || !*editor)
+        editor = getenv("EDITOR");
+    if (!editor || !*editor)
+        editor = "vi";
+    struct buf cmd = BUF_INIT, e = BUF_INIT;
+    buf_printf(&cmd, "%s \"$1\"", editor);
+    const char *argv[] = {"/bin/sh", "-c", cmd.ptr, "sh", path, NULL};
+    int status = 0;
+    fflush(out->f);
+    fflush(err->f);
+    int rc = proc_attach(argv, &status, &e);
+    if (rc != 0)
+        term_say(err, "%s", e.ptr);
+    else if (status != 0)
+        term_say(err, "%s exited with status %d", editor, status);
+    buf_free(&cmd);
+    buf_free(&e);
+    return rc == 0 && status == 0 ? 0 : -1;
+}
+
+/*
+ * Edit entry id in a copy, and hand each saved version to the author. A version
+ * at fault opens again when the person asks; otherwise the copy stays for them.
+ */
+static int edit_loop(struct ctx *c, const struct kb *kb, const char *id, const char *before,
+                     const char *file, FILE *in, struct term *out, struct term *err)
+{
+    struct buf text = BUF_INIT, e = BUF_INIT, hint = BUF_INIT;
+    int rc = -1, again = 1;
+    while (again && run_editor(file, out, err) == 0) {
+        struct author a;
+        struct author_result r;
+        again = 0;
+        buf_reset(&text);
+        buf_reset(&e);
+        if (read_file(file, ENTRY_MAX_SIZE, &text) != 0) {
+            term_say(err, "%s: %s", file, strerror(errno));
+        } else if (strcmp(text.ptr, before) == 0) {
+            term_status(out, TONE_PLAIN, TERM_WORD, "unchanged", "%s", id);
+            rc = 0;
+        } else {
+            ctx_author(c, &c->kbs.global, &a);
+            if (author_edit(&a, kb, id, before, text.ptr, &r, &e) == 0) {
+                author_report(&r, r.path, out, err);
+                strlist_add(&c->opened, id);
+                buf_printf(&hint, "vade %s", id);
+                term_hint(out, hint.ptr, "reads it");
+                rc = 0;
+            } else {
+                term_say(err, "%s", e.ptr);
+                again = r.bad_draft && term_confirm(err, in, "Edit it again?");
+                rc = again ? -1 : 1;
+            }
+            author_result_free(&r);
+        }
+    }
+    buf_free(&text);
+    buf_free(&e);
+    buf_free(&hint);
+    return rc;
+}
+
+static int cmd_edit(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+{
+    if (argc != 3 || argv[2][0] == '-')
+        return usage("edit", err);
+    struct ctx c;
+    struct view v;
+    struct buf path = BUF_INIT, before = BUF_INIT, dir = BUF_INIT, file = BUF_INIT;
+    const struct view_item *it = NULL;
+    const char *id = argv[2];
+    int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
+    memset(&v, 0, sizeof v);
+    if (rc == 0) {
+        kbset_view(&c.kbs, &v);
+        if (!(it = view_get(&v, id))) {
+            term_say(err, "no entry has the id %s; vade list shows them", id);
+            rc = 1;
+        }
+    }
+    if (rc == 0) {
+        kb_entry_path(it->kb, id, &path);
+        if (read_file(path.ptr, ENTRY_MAX_SIZE, &before) != 0) {
+            term_say(err, "%s: %s; run 'vade index' if you moved it", path.ptr, strerror(errno));
+            rc = 1;
+        } else if (edit_file(id, before.ptr, &dir, &file, err) != 0) {
+            rc = 1;
+        }
+    }
+
+    /* The author reloads the bases, so only the kb, not the view, outlives the first edit. */
+    int keep = 0;
+    if (rc == 0) {
+        int done = edit_loop(&c, it->kb, id, before.ptr, file.ptr, in, out, err);
+        rc = done == 0 ? 0 : 1;
+        keep = done > 0;
+        if (keep)
+            term_say(err, "%s is unchanged; the edit is kept in %s", id, file.ptr);
+    }
+    if (dir.len && !keep)
+        remove_dir(dir.ptr);
+    view_free(&v);
+    ctx_close(&c);
+    buf_free(&path);
+    buf_free(&before);
+    buf_free(&dir);
+    buf_free(&file);
+    return rc;
+}
+
+/* vade skip ---------------------------------------------------------------- */
+
+/* Why sig, which the queue does not hold, cannot be skipped. */
+static void not_queued(const struct view *v, sqlite3 *db, const char *sig, struct term *err)
+{
+    const struct view_item *it = lookup_sig(v, sig);
+    struct buf e = BUF_INIT;
+    int seen = it ? 1 : logdb_seen(db, sig, &e);
+    if (it)
+        term_say(err, "%s has an entry, %s, so it is not queued", sig, it->e->id);
+    else if (seen < 0)
+        term_say(err, "%s", e.ptr);
+    else if (seen == 0)
+        term_say(err, "%s was never captured; vade new lists the queue", sig);
+    else
+        term_say(err, "%s is not in the queue; it was skipped already, or is not worth an entry",
+                 sig);
+    buf_free(&e);
+}
+
+static int cmd_skip(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+{
+    (void)in;
+    if (argc < 3)
+        return usage("skip", err);
+    for (int i = 2; i < argc; i++) {
+        if (argv[i][0] == '-') {
+            term_say(err, "unknown argument '%s'", argv[i]);
+            return 2;
+        }
+    }
+    struct buf e = BUF_INIT;
+    struct kbset kbs;
+    struct view v;
+    struct worth_list queue = {NULL, 0, 0};
+    struct strlist queued = STRLIST_INIT;
+    sqlite3 *db = NULL;
+    char cwd[PATH_MAX];
+    memset(&v, 0, sizeof v);
+    int rc = kbset_open(&kbs, getcwd(cwd, sizeof cwd) ? cwd : NULL, &e);
+    if (rc == 0) {
+        kbset_view(&kbs, &v);
+        rc = capture_open(&db, &e);
+        if (rc == 0)
+            rc = worth_queue(db, &kbs, &queue, &e);
+        worth_sigs(&queue, &queued);
+    }
+    if (rc != 0)
+        term_say(err, "%s", buf_str(&e));
+    int missed = 0;
+    for (int i = 2; rc == 0 && i < argc; i++) {
+        if (!strlist_has(&queued, argv[i])) {
+            not_queued(&v, db, argv[i], err);
+            missed = 1;
+        } else if (logdb_decline(db, argv[i], now_ms(), &e) == 0) {
+            term_status(out, TONE_PLAIN, TERM_WORD, "skipped", "%s", argv[i]);
+        } else {
+            term_say(err, "%s", e.ptr);
+            rc = -1;
+        }
+    }
+    if (rc == 0 && !missed)
+        term_hint(out, "vade write <signature>", "still drafts one you skipped");
+    sqlite3_close(db);
+    kbset_free(&kbs);
+    view_free(&v);
+    worth_list_free(&queue);
+    strlist_free(&queued);
+    buf_free(&e);
+    return rc == 0 && !missed ? 0 : 1;
 }
 
 /* vade digest -------------------------------------------------------------- */
@@ -1786,22 +2073,48 @@ static int cmd_setup(int argc, char *const argv[], FILE *in, struct term *out, s
     return rc;
 }
 
+/* What doctor checks against: this vade, Claude Code's settings and the working directory. */
+struct checkup {
+    struct buf self, claude;
+    char cwd[PATH_MAX];
+    struct doctor_env env;
+};
+
+static void checkup_open(struct checkup *k, const char *argv0)
+{
+    memset(k, 0, sizeof *k);
+    self_path(argv0, &k->self);
+    claude_dir(&k->claude);
+    k->env = (struct doctor_env){k->self.ptr, k->claude.len ? k->claude.ptr : NULL,
+                                 getcwd(k->cwd, sizeof k->cwd), now_ms(), disabled()};
+}
+
+static void checkup_close(struct checkup *k)
+{
+    buf_free(&k->self);
+    buf_free(&k->claude);
+}
+
 static int cmd_doctor(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     (void)in;
     if (argc != 2)
         return usage("doctor", err);
-    struct buf self = BUF_INIT, claude = BUF_INIT;
-    char cwd[PATH_MAX];
-    self_path(argv[0], &self);
-    claude_dir(&claude);
-    struct doctor_env env = {
-        self.ptr, claude.len ? claude.ptr : NULL, getcwd(cwd, sizeof cwd), now_ms(), disabled(),
-    };
-    enum doctor_level lv = doctor_run(&env, out);
-    buf_free(&self);
-    buf_free(&claude);
+    struct checkup k;
+    checkup_open(&k, argv[0]);
+    enum doctor_level lv = doctor_run(&k.env, out);
+    checkup_close(&k);
     return lv == DOCTOR_FAIL ? 1 : 0;
+}
+
+/* vade alone: where you stand. */
+static int cmd_status(char *const argv[], struct term *out)
+{
+    struct checkup k;
+    checkup_open(&k, argv[0]);
+    status_print(&k.env, out);
+    checkup_close(&k);
+    return 0;
 }
 
 static int cmd_mcp(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
@@ -1891,6 +2204,53 @@ static int word_command(const char *w, int nth, int bare)
     return nth > 0 || !lookup_stopword(w);
 }
 
+/* Spelled like an id, so a mistyped one reaches edit and hears that no entry has it. */
+static int word_id(const char *w, int nth, int bare)
+{
+    (void)nth;
+    return bare == 1 && entry_valid_id(w);
+}
+
+/* A tool some visible entry involves. Any other word stays a query: vade list files. */
+static int word_tool(const char *w, int nth, int bare)
+{
+    struct kbset kbs;
+    struct view all, v;
+    struct buf e = BUF_INIT;
+    char cwd[PATH_MAX];
+    int found = 0;
+    (void)nth;
+    if (bare == 1 && kbset_open(&kbs, getcwd(cwd, sizeof cwd) ? cwd : NULL, &e) == 0) {
+        kbset_view(&kbs, &all);
+        view_involving(&all, w, &v);
+        found = v.n > 0;
+        view_free(&v);
+        view_free(&all);
+        kbset_free(&kbs);
+    }
+    buf_free(&e);
+    return found;
+}
+
+/* A signature vade has captured, or a word spelled like one, so a mistyped one reaches skip. */
+static int word_captured(const char *w, int nth, int bare)
+{
+    (void)nth;
+    (void)bare;
+    struct buf path = BUF_INIT, e = BUF_INIT;
+    sqlite3 *db = NULL;
+    int seen = strchr(w, ':') != NULL;
+    if (!seen && vade_home(&path) == 0) {
+        buf_puts(&path, "/log.db");
+        if (access(path.ptr, F_OK) == 0 && logdb_open_readonly(path.ptr, &db, &e) == 0)
+            seen = logdb_seen(db, w, &e) == 1;
+    }
+    sqlite3_close(db);
+    buf_free(&path);
+    buf_free(&e);
+    return seen;
+}
+
 static int word_help(const char *w, int nth, int bare);
 
 static int cmd_help(int argc, char *const argv[], FILE *in, struct term *out, struct term *err);
@@ -1922,6 +2282,15 @@ static const struct cli_command commands[] = {
         .summary = "the entry's file as it is",
         .dynamic = "ids",
         .run = cmd_whole,
+    },
+    {
+        .name = "list",
+        .group = CLI_LOOKUP,
+        .usage = "list [<tool>]",
+        .summary = "the entries, or those that involve a tool",
+        .dynamic = "tools",
+        .fits = word_tool,
+        .run = cmd_list,
     },
     {
         .name = "why",
@@ -2000,6 +2369,24 @@ static const struct cli_command commands[] = {
         .flags = {{"--project", NULL, "store it in the project knowledge base"}},
         .fits = word_file,
         .run = cmd_add,
+    },
+    {
+        .name = "edit",
+        .group = CLI_BUILD,
+        .usage = "edit <id>",
+        .summary = "change an entry in $EDITOR, stored once it validates",
+        .dynamic = "ids",
+        .fits = word_id,
+        .run = cmd_edit,
+    },
+    {
+        .name = "skip",
+        .group = CLI_BUILD,
+        .usage = "skip <signature>...",
+        .summary = "take signatures off the write queue",
+        .dynamic = "sigs",
+        .fits = word_captured,
+        .run = cmd_skip,
     },
     {
         .name = "index",
@@ -2237,12 +2624,12 @@ static void overview(int all, struct term *out)
     for (size_t k = 0; k < ARRAY_LEN(environment); k++)
         term_table_add(&tb, (const char *const[]){environment[k].name, environment[k].what});
 
-    term_line(out, "usage: vade <query>\n       vade <command> [args]\n");
+    term_line(out, "usage: vade [<query>]\n       vade <command> [args]\n");
     term_raw(out, "\n");
     term_table_print(out, &tb);
     term_table_free(&tb);
     term_raw(out, "\n");
-    term_line(out, "vade <command> --help shows its options%s",
+    term_line(out, "vade alone shows where you stand. vade <command> --help shows its options%s",
               all ? "." : ", and vade help --all adds plumbing.");
 }
 
@@ -2335,6 +2722,17 @@ static int cmd_complete(int argc, char *const argv[], FILE *in, struct term *out
                 if (complete_word_ok(v.v[k].e->id))
                     buf_printf(&words, "%s\n", v.v[k].e->id);
             view_free(&v);
+        } else if (strcmp(kind, "tools") == 0) {
+            struct view v;
+            struct strlist tools = STRLIST_INIT;
+            kbset_view(&kbs, &v);
+            for (size_t k = 0; k < v.n; k++)
+                for (size_t t = 0; t < v.v[k].e->tools.n; t++)
+                    if (complete_word_ok(v.v[k].e->tools.v[t]) &&
+                        strlist_add(&tools, v.v[k].e->tools.v[t]))
+                        buf_printf(&words, "%s\n", v.v[k].e->tools.v[t]);
+            strlist_free(&tools);
+            view_free(&v);
         } else if (strcmp(kind, "sigs") == 0) {
             struct worth_list rows = {NULL, 0, 0};
             sqlite3 *db = NULL;
@@ -2405,7 +2803,7 @@ static int wants_help(const struct cli_command *c, int argc, char *const argv[])
 static int dispatch(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     if (argc < 2)
-        return cmd_help(argc, argv, in, out, err);
+        return cmd_status(argv, out);
 
     /* No query starts with '-', so an option-shaped word always claims the line. */
     const struct cli_command *c = command_named(argv[1]);

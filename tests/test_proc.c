@@ -108,6 +108,24 @@ static void test_errors(void)
     run_free(&r);
 }
 
+static void test_attach(void)
+{
+    struct buf err = BUF_INIT;
+    int status = -1;
+    CHECK_INT(proc_attach((const char *const[]){"/bin/sh", "-c", "exit 3", NULL}, &status, &err),
+              0);
+    CHECK_INT(status, 3);
+    CHECK_INT(
+        proc_attach((const char *const[]){"/bin/sh", "-c", "kill -TERM $$", NULL}, &status, &err),
+        0);
+    CHECK_INT(status, 128 + 15);
+    CHECK_STR(buf_str(&err), "");
+    int rc = proc_attach((const char *const[]){"vade-test-no-such-program", NULL}, &status, &err);
+    CHECK(rc == -1 ? strstr(err.ptr, "cannot run vade-test-no-such-program") != NULL
+                   : status == 127);
+    buf_free(&err);
+}
+
 /* Report what a worker can see of its own process, for test_detach to check. */
 int test_proc_worker(char *const argv[])
 {
@@ -262,6 +280,7 @@ void suite_proc(void)
     RUN(test_table);
     RUN(test_large_io);
     RUN(test_errors);
+    RUN(test_attach);
     RUN(test_detach);
     RUN(test_detach_errors);
     RUN(test_worker_input);

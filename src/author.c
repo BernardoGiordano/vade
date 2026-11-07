@@ -77,7 +77,7 @@ void author_result_free(struct author_result *r)
 const char *author_outcome_name(enum author_outcome o)
 {
     static const char *const names[] = {"known",     "created", "enriched", "noted",
-                                        "duplicate", "added",   "aliased"};
+                                        "duplicate", "added",   "aliased",  "edited"};
     return names[o];
 }
 
@@ -85,7 +85,7 @@ void author_report(const struct author_result *r, const char *label, struct term
                    struct term *err)
 {
     static const enum term_tone tones[] = {TONE_PLAIN, TONE_GOOD, TONE_GOOD, TONE_PLAIN,
-                                           TONE_PLAIN, TONE_GOOD, TONE_GOOD};
+                                           TONE_PLAIN, TONE_GOOD, TONE_GOOD, TONE_GOOD};
     term_status(out, tones[r->outcome], TERM_WORD, author_outcome_name(r->outcome), "%-*s  %s",
                 AUTHOR_ID_WIDTH, r->id ? r->id : "-", label);
     if (r->scrubbed)
@@ -731,6 +731,72 @@ done:
     buf_free(&user);
     buf_free(&reply);
     buf_free(&perr);
+    return rc;
+}
+
+/* A person's edit ----------------------------------------------------------- */
+
+/* Check e as the new text of entry id in kb, which the write lock holds. */
+static int edit_fits(const struct kb *kb, const char *id, const struct entry *e, struct buf *err)
+{
+    for (size_t k = 0; k < e->signatures.n; k++) {
+        const struct entry *has = entry_listing(kb, e->signatures.v[k], 0);
+        if (has && strcmp(has->id, id) != 0) {
+            buf_printf(err, "signature '%s' already belongs to %s", e->signatures.v[k], has->id);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int author_edit(struct author *a, const struct kb *kb, const char *id, const char *before,
+                const char *text, struct author_result *r, struct buf *err)
+{
+    struct kb *k = owner(a, kb);
+    struct buf clean = BUF_INIT, why = BUF_INIT, path = BUF_INIT, now = BUF_INIT, msg = BUF_INIT;
+    struct entry e;
+    int lock = -1, parsed = 0, rc = -1;
+    memset(r, 0, sizeof *r);
+    r->outcome = AUTHOR_EDITED;
+    r->bad_draft = 1;
+    r->scrubbed = entry_scrub(text, &clean);
+    if (entry_parse(clean.ptr, &e, &why) != 0)
+        goto done;
+    parsed = 1;
+    if (!e.id || strcmp(e.id, id) != 0) {
+        buf_printf(&why, "the id must stay %s; an edit never renames an entry", id);
+        goto done;
+    }
+    entry_set(&e, "verified", a->today);
+    entry_set(&e, "scope", k->scope);
+    if (entry_check(&e, &why) != 0 || entry_check_body(e.body, &why) != 0)
+        goto done;
+    if (write_begin(a, &lock, &why) != 0) {
+        r->bad_draft = 0;
+        goto done;
+    }
+    kb_entry_path(k, id, &path);
+    if (edit_fits(k, id, &e, &why) != 0) {
+        /* the text is at fault */
+    } else if (read_file(path.ptr, ENTRY_MAX_SIZE, &now) != 0 || strcmp(now.ptr, before) != 0) {
+        buf_printf(&why, "%s changed while it was being edited, so it is left as it is", id);
+        r->bad_draft = 0;
+    } else {
+        r->bad_draft = 0;
+        buf_printf(&msg, "vade: edit %s", id);
+        rc = store(a, k, &e, msg.ptr, r, &why);
+    }
+    kb_unlock(lock);
+done:
+    if (rc != 0)
+        buf_puts(err, why.ptr);
+    if (parsed)
+        entry_free(&e);
+    buf_free(&clean);
+    buf_free(&why);
+    buf_free(&path);
+    buf_free(&now);
+    buf_free(&msg);
     return rc;
 }
 

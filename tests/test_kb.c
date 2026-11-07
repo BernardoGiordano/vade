@@ -236,6 +236,23 @@ static void test_kbset(void)
     CHECK_STR(v.v[2].e->id, "git/rebase");
     CHECK(v.v[2].kb == &s.global);
     view_free(&v);
+
+    /* Narrowing by tool keeps the order and the shadowing; a lookup by id sees the same. */
+    struct view all;
+    kbset_view(&s, &all);
+    view_involving(&all, "make", &v);
+    CHECK_INT(v.n, 1);
+    CHECK_STR(v.v[0].e->id, "make/deploy");
+    view_free(&v);
+    view_involving(&all, NULL, &v);
+    CHECK_INT(v.n, 3);
+    view_free(&v);
+    view_involving(&all, "jq", &v);
+    CHECK_INT(v.n, 0);
+    view_free(&v);
+    CHECK(view_get(&all, "git/merge-branch")->kb == &s.project);
+    CHECK(view_get(&all, "git/nope") == NULL);
+    view_free(&all);
     kbset_free(&s);
 
     test_file("app/.vade/kb/index.tsv", "broken\n");

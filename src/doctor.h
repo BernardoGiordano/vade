@@ -28,7 +28,7 @@ struct doctor_env {
     int disabled; /* VADE_DISABLE is set where vade doctor runs */
 };
 
-/* Print one line per finding to out. Returns the worst level found. */
+/* Print one line per finding to out, or none when out is NULL. Returns the worst level found. */
 enum doctor_level doctor_run(const struct doctor_env *env, struct term *out);
 
 /* The settings link alone, which vade setup checks its work with. */

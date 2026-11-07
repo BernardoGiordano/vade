@@ -39,7 +39,10 @@ struct queue_item {
 /* Open or create the log at path. ":memory:" works. */
 int logdb_open(const char *path, sqlite3 **out, struct buf *err);
 
-/* Open an existing log for reading only. It creates nothing and changes no schema. */
+/*
+ * Open an existing log for reading only. It creates nothing on disk and changes
+ * no schema; the queue's scratch table is temporary, so worth.h can rank from it.
+ */
 int logdb_open_readonly(const char *path, sqlite3 **out, struct buf *err);
 
 int logdb_insert(sqlite3 *db, const struct log_row *row, const struct analysis *a, struct buf *err);
@@ -57,6 +60,9 @@ int logdb_queue(sqlite3 *db, const char *session, queue_fn fn, void *ud, struct 
 
 /* Record that an author judged sig not worth an entry. */
 int logdb_decline(sqlite3 *db, const char *sig, long long ts_ms, struct buf *err);
+
+/* Whether any capture ran a command signed fine. Returns 1 or 0, or -1 on error. */
+int logdb_seen(sqlite3 *db, const char *fine, struct buf *err);
 
 /* Record that a draft for sig came back unusable. */
 int logdb_draft_failed(sqlite3 *db, const char *sig, struct buf *err);
@@ -141,6 +147,9 @@ int logdb_digest_claim(sqlite3 *db, const char *week, long long ts_ms, int *clai
  */
 typedef char *(*logdb_rewrite_fn)(const char *text, void *ud);
 int logdb_rewrite(sqlite3 *db, logdb_rewrite_fn fn, void *ud, long long *changed, struct buf *err);
+
+/* Whether week's digest has been shown. *shown stays 0 when the week has none yet. */
+int logdb_digest_shown(sqlite3 *db, const char *week, int *shown, struct buf *err);
 
 /* Record that the user read entry id at ts_ms. */
 int logdb_open_mark(sqlite3 *db, const char *id, long long ts_ms, struct buf *err);

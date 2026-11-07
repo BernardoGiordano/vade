@@ -192,6 +192,44 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
     return rc;
 }
 
+int proc_attach(const char *const *argv, int *status, struct buf *err)
+{
+    struct sigaction ign, old_int, old_quit;
+    posix_spawnattr_t attr;
+    sigset_t dfl;
+    pid_t pid = -1, waited;
+    int ws = 0;
+    *status = -1;
+
+    /* The child owns the terminal, so ^C is the child's to handle; vade waits for it. */
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGINT, &ign, &old_int);
+    sigaction(SIGQUIT, &ign, &old_quit);
+    sigemptyset(&dfl);
+    sigaddset(&dfl, SIGINT);
+    sigaddset(&dfl, SIGQUIT);
+    sigaddset(&dfl, SIGPIPE);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigdefault(&attr, &dfl);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    int rc = posix_spawnp(&pid, argv[0], NULL, &attr, spawn_argv(argv), environ);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
+        buf_printf(err, "cannot run %s: %s", argv[0], strerror(rc));
+    } else {
+        while ((waited = waitpid(pid, &ws, 0)) < 0 && errno == EINTR)
+            ;
+        if (waited < 0)
+            buf_printf(err, "wait for %s: %s", argv[0], strerror(rc = errno));
+        else
+            *status = WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws);
+    }
+    sigaction(SIGINT, &old_int, NULL);
+    sigaction(SIGQUIT, &old_quit, NULL);
+    return rc == 0 ? 0 : -1;
+}
+
 /* The caller may wait for EOF on pipes it passed down, so drop every fd above stderr. */
 static void close_inherited_fds(void)
 {

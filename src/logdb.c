@@ -52,6 +52,11 @@ static const char schema[] =
     "  failed   INTEGER NOT NULL DEFAULT 0" /* drafts that came back unusable */
     ") STRICT, WITHOUT ROWID;";
 
+/* What the queue leaves out, filled by logdb_documented. Temporary, so a read-only log has it too.
+ */
+static const char documented_sql[] =
+    "CREATE TEMP TABLE documented (sig TEXT PRIMARY KEY) WITHOUT ROWID";
+
 static int fail(sqlite3 *db, struct buf *err, const char *what)
 {
     buf_printf(err, "%s: %s", what, db ? sqlite3_errmsg(db) : "no database");
@@ -87,8 +92,7 @@ int logdb_open(const char *path, sqlite3 **out, struct buf *err)
              "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; "
              "PRAGMA foreign_keys = ON;",
              err) != 0 ||
-        exec(db, schema, err) != 0 ||
-        exec(db, "CREATE TEMP TABLE documented (sig TEXT PRIMARY KEY) WITHOUT ROWID", err) != 0) {
+        exec(db, schema, err) != 0 || exec(db, documented_sql, err) != 0) {
         sqlite3_close(db);
         return -1;
     }
@@ -107,6 +111,10 @@ int logdb_open_readonly(const char *path, sqlite3 **out, struct buf *err)
         return -1;
     }
     sqlite3_busy_timeout(db, 5000);
+    if (exec(db, documented_sql, err) != 0) {
+        sqlite3_close(db);
+        return -1;
+    }
     *out = db;
     return 0;
 }
@@ -253,6 +261,20 @@ int logdb_decline(sqlite3 *db, const char *sig, long long ts_ms, struct buf *err
     int rc = sqlite3_step(st) == SQLITE_DONE ? 0 : fail(db, err, "record decline");
     sqlite3_finalize(st);
     return rc;
+}
+
+int logdb_seen(sqlite3 *db, const char *fine, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM invocations WHERE fine = ?1 LIMIT 1", -1, &st,
+                           NULL) != SQLITE_OK)
+        return fail(db, err, "prepare seen");
+    sqlite3_bind_text(st, 1, fine, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return fail(db, err, "read seen");
+    return rc == SQLITE_ROW;
 }
 
 int logdb_draft_failed(sqlite3 *db, const char *sig, struct buf *err)
@@ -572,6 +594,21 @@ int logdb_digest_claim(sqlite3 *db, const char *week, long long ts_ms, int *clai
         return fail(db, err, "claim digest");
     *claimed = sqlite3_changes(db) > 0;
     return 0;
+}
+
+int logdb_digest_shown(sqlite3 *db, const char *week, int *shown, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    *shown = 0;
+    if (sqlite3_prepare_v2(db, "SELECT shown IS NOT NULL FROM digests WHERE week = ?1", -1, &st,
+                           NULL) != SQLITE_OK)
+        return fail(db, err, "prepare digest shown");
+    bind_text(st, 1, week);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW)
+        *shown = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW || rc == SQLITE_DONE ? 0 : fail(db, err, "read digest shown");
 }
 
 int logdb_open_mark(sqlite3 *db, const char *id, long long ts_ms, struct buf *err)

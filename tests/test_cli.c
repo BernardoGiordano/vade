@@ -8,6 +8,7 @@
 #include "kb.h"
 #include "sig.h"
 
+#include <dirent.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -63,10 +64,37 @@ static void result_free(struct result *r)
 
 static void test_help_version(void)
 {
+    /* vade alone says where things stand; on a fresh home, how to start. */
+    const char *home = test_home_begin();
+    setenv("CLAUDE_CONFIG_DIR", "cc", 1);
     struct result r = cli(NULL, (const char *const[]){"vade", NULL});
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "usage: vade") != NULL);
+    CHECK_STR(r.out, "vade has nothing yet. Two commands start it:\n"
+                     "  vade init               start a knowledge base\n"
+                     "  vade setup claude-code  capture the commands Claude Code runs\n");
+    CHECK_STR(r.err, "");
     result_free(&r);
+    struct buf log = BUF_INIT;
+    buf_printf(&log, "%s/log.db", home);
+    CHECK(access(log.ptr, F_OK) != 0);
+    buf_free(&log);
+
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = cli(NULL, (const char *const[]){"vade", NULL});
+    CHECK_INT(r.rc, 0);
+    CHECK(strncmp(r.out,
+                  "capture  nothing captured yet; vade doctor finds a failure\n"
+                  "base     no entries yet\n"
+                  "queue    nothing to write\n",
+                  strlen("capture  nothing captured yet; vade doctor finds a failure\n"
+                         "base     no entries yet\n"
+                         "queue    nothing to write\n")) == 0);
+    CHECK(strstr(r.out, "\ndigest   nothing for ") != NULL);
+    CHECK(strstr(r.out, " yet\nquiz     nothing due\n") != NULL);
+    result_free(&r);
+    unsetenv("CLAUDE_CONFIG_DIR");
+    test_home_end();
 
     static const char *const help[] = {"help", "-h", "--help"};
     for (size_t k = 0; k < ARRAY_LEN(help); k++) {
@@ -1716,6 +1744,9 @@ static void test_completion_command(void)
     r = CLI(NULL, "__complete", "sigs");
     CHECK_STR(r.out, "rg::-l\n");
     result_free(&r);
+    r = CLI(NULL, "__complete", "tools");
+    CHECK_STR(r.out, "git\n");
+    result_free(&r);
     r = CLI(NULL, "__complete", "other");
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.out, "");
@@ -1723,7 +1754,7 @@ static void test_completion_command(void)
 
     /* vade help completes the commands it can describe, hidden ones left out. */
     r = CLI(NULL, "__complete", "commands");
-    CHECK(strncmp(r.out, "--full\n--raw\nwhy\n", 17) == 0);
+    CHECK(strncmp(r.out, "--full\n--raw\nlist\nwhy\n", 22) == 0);
     CHECK(strstr(r.out, "\nhelp\n") != NULL);
     CHECK(strstr(r.out, "\nmcp\n") != NULL);
     CHECK(strstr(r.out, "__") == NULL);
@@ -1734,6 +1765,268 @@ static void test_completion_command(void)
     CHECK(strstr(r.out, "--full)\n") != NULL);
     CHECK(strstr(r.out, "hook)\n    printf '%s\\n' claude-code shell --no-agent --exit-code --cwd "
                         "--session\n") != NULL);
+    result_free(&r);
+    test_home_end();
+}
+
+static const char tar_entry[] = "---\n"
+                                "id: tar/create-archive\n"
+                                "tools: [tar, gzip]\n"
+                                "aliases: [make a tarball, pack a directory]\n"
+                                "signatures: [\"tar::-c,-f,-z\"]\n"
+                                "---\n"
+                                "## Goal\nPack a directory.\n\n"
+                                "## Commands\ntar -czf <archive>.tgz <dir>\n\n"
+                                "## Why these flags\n`-z` compresses.\n\n"
+                                "## Gotchas\nPaths are relative.\n";
+
+static void test_list_command(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "list");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "run 'vade init'") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(NULL, "list");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "The knowledge base has no entries yet.\n");
+    result_free(&r);
+
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    r = CLI(tar_entry, "add");
+    result_free(&r);
+    r = CLI(NULL, "list");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "git/merge-branch    merge two branches\n"
+                     "tar/create-archive  make a tarball; pack a directory\n");
+    result_free(&r);
+
+    /* Any tool an entry lists narrows the list; a word none lists stays a query. */
+    r = CLI(NULL, "list", "gzip");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "tar/create-archive  make a tarball; pack a directory\n");
+    result_free(&r);
+    r = CLI(NULL, "list", "files");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "No entry matches 'list files'.\n");
+    result_free(&r);
+    r = CLI(NULL, "list", "--all");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade list [<tool>]\n");
+    result_free(&r);
+
+    /* Entries from a project base come first, under titles that tell the bases apart. */
+    r = CLI(NULL, "init", "--project");
+    result_free(&r);
+    r = CLI("---\nid: make/build\ntools: [make]\nsignatures: [make]\n---\n"
+            "## Goal\nG\n## Commands\nmake\n## Why these flags\nW\n## Gotchas\nX\n",
+            "add", "--project");
+    result_free(&r);
+    r = CLI(NULL, "list");
+    CHECK(strncmp(r.out, "project ", 8) == 0);
+    CHECK(strstr(r.out, ":\n  make/build\n\nglobal:\n  git/merge-branch    merge two branches\n") !=
+          NULL);
+    result_free(&r);
+    test_home_end();
+}
+
+/* An executable script at rel in the home, for EDITOR. Returns its path, which the caller frees. */
+static char *editor_script(const char *rel, const char *body)
+{
+    struct buf text = BUF_INIT;
+    buf_printf(&text, "#!/bin/sh\n%s", body);
+    char *path = xstrdup(test_file(rel, text.ptr));
+    chmod(path, 0755);
+    buf_free(&text);
+    return path;
+}
+
+static size_t dir_count(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *de;
+    size_t n = 0;
+    while (d && (de = readdir(d)) != NULL)
+        n += strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0;
+    if (d)
+        closedir(d);
+    return n;
+}
+
+static void test_edit_command(void)
+{
+    const char *home = test_home_begin();
+    const char *was = getenv("TMPDIR");
+    char *saved = was ? xstrdup(was) : NULL;
+    struct buf tmp = BUF_INIT, good = BUF_INIT, bad = BUF_INIT, path = BUF_INIT;
+    buf_printf(&tmp, "%s/tmp", home);
+    buf_printf(&path, "%s/kb/git/merge-branch.md", home);
+    mkdir_p(tmp.ptr, 0700);
+    setenv("TMPDIR", tmp.ptr, 1);
+    unsetenv("VISUAL");
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    char *before = test_slurp(path.ptr);
+    buf_replace(before, "Conflicts.", "Conflicts; git merge --abort backs out.", &good);
+    buf_replace(before, "## Gotchas\nConflicts.\n", "", &bad);
+    test_file("good.md", good.ptr);
+    test_file("bad.md", bad.ptr);
+
+    /* Saving nothing changes nothing, and the copy goes. */
+    setenv("EDITOR", "true", 1);
+    r = CLI(NULL, "edit", "git/merge-branch");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "unchanged  git/merge-branch\n");
+    CHECK_INT(dir_count(tmp.ptr), 0);
+    result_free(&r);
+
+    /* A good edit is stored, and the copy goes with the editor's backup beside it. */
+    struct buf body = BUF_INIT;
+    buf_printf(&body, "cp \"$1\" \"$1~\"\ncp '%s/good.md' \"$1\"\n", home);
+    char *ed = editor_script("ed-good", body.ptr);
+    setenv("EDITOR", ed, 1);
+    r = CLI(NULL, "edit", "git/merge-branch");
+    CHECK_INT(r.rc, 0);
+    CHECK(strncmp(r.out, "edited     git/merge-branch ", 28) == 0);
+    CHECK_STR(r.err, "");
+    CHECK_INT(dir_count(tmp.ptr), 0);
+    result_free(&r);
+    char *now = test_slurp(path.ptr);
+    CHECK(now && strstr(now, "git merge --abort backs out.") != NULL);
+    free(now);
+    free(ed);
+
+    /* A version at fault opens again on yes. */
+    buf_reset(&body);
+    buf_printf(&body,
+               "cd '%s'\nif [ -f tried ]; then cp good.md \"$1\"; else touch tried; cp bad.md "
+               "\"$1\"; fi\n",
+               home);
+    ed = editor_script("ed-twice", body.ptr);
+    setenv("EDITOR", ed, 1);
+    test_file("good.md", before);
+    r = CLI("y\n", "edit", "git/merge-branch");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.err, "vade: section '## Gotchas' is missing\nEdit it again? [y/N] \n");
+    CHECK(strncmp(r.out, "edited     git/merge-branch ", 28) == 0);
+    result_free(&r);
+    free(ed);
+
+    /* On no it stays in its copy, and the entry as it was. */
+    now = test_slurp(path.ptr);
+    struct buf cmd = BUF_INIT;
+    buf_printf(&cmd, "cp '%s/bad.md'", home);
+    setenv("EDITOR", cmd.ptr, 1);
+    r = CLI("n\n", "edit", "git/merge-branch");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade: git/merge-branch is unchanged; the edit is kept in ") != NULL);
+    CHECK(strstr(r.err, "/tmp/vade-edit-") != NULL);
+    CHECK_INT(dir_count(tmp.ptr), 1);
+    result_free(&r);
+    char *after = test_slurp(path.ptr);
+    CHECK_STR(after, now);
+    free(after);
+    free(now);
+
+    /* An editor that fails, and an id no entry has, change nothing. */
+    setenv("EDITOR", "false", 1);
+    r = CLI(NULL, "edit", "git/merge-branch");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "vade: false exited with status 1\n");
+    CHECK_INT(dir_count(tmp.ptr), 1);
+    result_free(&r);
+    r = CLI(NULL, "edit", "git/nope");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "vade: no entry has the id git/nope; vade list shows them\n");
+    result_free(&r);
+
+    /* Words that are not an id stay a query, and edit alone is a usage error. */
+    r = CLI(NULL, "edit", "a", "file");
+    CHECK_STR(r.err, "No entry matches 'edit a file'.\n");
+    result_free(&r);
+    r = CLI(NULL, "edit");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade edit <id>\n");
+    result_free(&r);
+
+    unsetenv("EDITOR");
+    if (saved)
+        setenv("TMPDIR", saved, 1);
+    else
+        unsetenv("TMPDIR");
+    free(saved);
+    free(before);
+    buf_free(&tmp);
+    buf_free(&good);
+    buf_free(&bad);
+    buf_free(&path);
+    buf_free(&cmd);
+    buf_free(&body);
+    test_home_end();
+}
+
+static void test_skip_command(void)
+{
+    static const struct {
+        const char *sig;
+        const char *want;
+    } refused[] = {
+        {"curl::-L,-S,-f,-s",
+         "vade: curl::-L,-S,-f,-s is not in the queue; it was skipped already, or is not worth an "
+         "entry\n"},
+        {"git:merge:--no-ff",
+         "vade: git:merge:--no-ff has an entry, git/merge-branch, so it is not "
+         "queued\n"},
+        {"jq:-r", "vade: jq:-r was never captured; vade new lists the queue\n"},
+    };
+    test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    capture_recent("claude-code", "curl -fsSL https://example.com", 0);
+    capture_recent("claude-code", "git gc", 0);
+    capture_recent("claude-code", "git merge --no-ff main", 0);
+
+    r = CLI(NULL, "skip", "curl::-L,-S,-f,-s");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "skipped    curl::-L,-S,-f,-s\n");
+    result_free(&r);
+    r = CLI(NULL, "new");
+    CHECK(strstr(r.out, "curl") == NULL);
+    CHECK(strstr(r.out, "git:gc") != NULL);
+    result_free(&r);
+
+    for (size_t k = 0; k < ARRAY_LEN(refused); k++) {
+        r = CLI(NULL, "skip", refused[k].sig);
+        CHECK_INT(r.rc, 1);
+        CHECK_STR(r.out, "");
+        CHECK_STR(r.err, refused[k].want);
+        result_free(&r);
+    }
+
+    /* One that cannot be skipped does not stop the rest. */
+    r = CLI(NULL, "skip", "jq:-r", "git:gc");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.out, "skipped    git:gc\n");
+    result_free(&r);
+
+    /* A word vade never captured stays a query; options and nothing are usage errors. */
+    r = CLI(NULL, "skip", "lunch");
+    CHECK_STR(r.err, "No entry matches 'skip lunch'.\n");
+    result_free(&r);
+    r = CLI(NULL, "skip");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade skip <signature>...\n");
+    result_free(&r);
+    r = CLI(NULL, "skip", "--undo", "git:gc");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "vade: unknown argument '--undo'\n");
     result_free(&r);
     test_home_end();
 }
@@ -2010,5 +2303,8 @@ void suite_cli(void)
     RUN(test_lookup_marks_opened);
     RUN(test_sync_command);
     RUN(test_completion_command);
+    RUN(test_list_command);
+    RUN(test_edit_command);
+    RUN(test_skip_command);
     RUN(test_shell_init_digest);
 }

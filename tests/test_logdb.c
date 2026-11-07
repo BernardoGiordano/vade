@@ -312,11 +312,14 @@ static void test_digest_storage(void)
     struct digest_picks in = {NULL, 0, 0}, out = {NULL, 0, 0};
     struct strlist seen = STRLIST_INIT;
     int claimed = -1;
+    int shown = -1;
     CHECK_INT(logdb_open(":memory:", &db, &err), 0);
     CHECK_INT(logdb_digest_load(db, "2026-W45", &out, &err), 0);
     CHECK_INT(out.n, 0);
     CHECK_INT(logdb_digest_claim(db, "2026-W45", 1, &claimed, &err), 0);
     CHECK_INT(claimed, 0);
+    CHECK_INT(logdb_digest_shown(db, "2026-W45", &shown, &err), 0);
+    CHECK_INT(shown, 0);
 
     digest_picks_add(&in, "git/a", "git:a:--x", "git a --x", 5);
     digest_picks_add(&in, "git/b", "git:b", "git b", 2);
@@ -330,8 +333,12 @@ static void test_digest_storage(void)
     CHECK_INT(out.v[0].runs, 5);
     CHECK_STR(out.v[1].id, "git/b");
 
+    CHECK_INT(logdb_digest_shown(db, "2026-W45", &shown, &err), 0);
+    CHECK_INT(shown, 0);
     CHECK_INT(logdb_digest_claim(db, "2026-W45", 9, &claimed, &err), 0);
     CHECK_INT(claimed, 1);
+    CHECK_INT(logdb_digest_shown(db, "2026-W45", &shown, &err), 0);
+    CHECK_INT(shown, 1);
     CHECK_INT(logdb_digest_claim(db, "2026-W45", 9, &claimed, &err), 0);
     CHECK_INT(claimed, 0);
 
@@ -339,11 +346,52 @@ static void test_digest_storage(void)
     CHECK_INT(seen.n, 2);
     CHECK(strlist_has(&seen, "git/a") && strlist_has(&seen, "git/b"));
 
+    sqlite3_exec(db, "DROP TABLE digest_picks; DROP TABLE digests", NULL, NULL, NULL);
+    CHECK_INT(logdb_digest_shown(db, "2026-W45", &shown, &err), -1);
+    CHECK(strstr(err.ptr, "prepare digest shown") != NULL);
+
     digest_picks_free(&in);
     digest_picks_free(&out);
     strlist_free(&seen);
     sqlite3_close(db);
     buf_free(&err);
+}
+
+static void test_seen_and_readonly(void)
+{
+    const char *home = test_home_begin();
+    sqlite3 *db = NULL;
+    struct buf err = BUF_INIT, path = BUF_INIT;
+    struct strlist sigs = STRLIST_INIT;
+    struct seen s = {BUF_INIT, 0, 0};
+    buf_printf(&path, "%s/log.db", home);
+    CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
+    insert(db, 100, "jq .a");
+    insert(db, 101, "rsync -a x y");
+    CHECK_INT(logdb_seen(db, "jq", &err), 1);
+    CHECK_INT(logdb_seen(db, "jq::-r", &err), 0);
+    sqlite3_close(db);
+
+    /* A read-only log still ranks the queue, and refuses every change. */
+    CHECK_INT(logdb_open_readonly(path.ptr, &db, &err), 0);
+    strlist_push(&sigs, "jq");
+    CHECK_INT(logdb_documented(db, &sigs, &err), 0);
+    CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
+    CHECK(strncmp(s.rows.ptr, "rsync::-a ", 10) == 0 && strstr(s.rows.ptr, "\njq") == NULL);
+    CHECK_INT(logdb_decline(db, "rsync::-a", 1, &err), -1);
+    sqlite3_close(db);
+
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    sqlite3_exec(db, "DROP TABLE invocations", NULL, NULL, NULL);
+    buf_reset(&err);
+    CHECK_INT(logdb_seen(db, "jq", &err), -1);
+    CHECK(strstr(err.ptr, "prepare seen") != NULL);
+    sqlite3_close(db);
+    strlist_free(&sigs);
+    buf_free(&s.rows);
+    buf_free(&err);
+    buf_free(&path);
+    test_home_end();
 }
 
 static void record_user_sig(const char *coarse, const char *fine, void *ud)
@@ -484,4 +532,5 @@ void suite_logdb(void)
     RUN(test_agent_uses);
     RUN(test_user_sigs);
     RUN(test_digest_storage);
+    RUN(test_seen_and_readonly);
 }

@@ -24,6 +24,10 @@ void digest_week(long long now_ms, char *week, size_t cap);
 int digest_get(sqlite3 *db, const struct view *v, long long now_ms, const char *week,
                struct digest_picks *picks, struct buf *err);
 
+/* The picks digest_get would return, leaving log.db as it is. */
+int digest_peek(sqlite3 *db, const struct view *v, long long now_ms, const char *week,
+                struct digest_picks *picks, struct buf *err);
+
 /* The digest as Markdown. Leaves out picks whose entry is gone; empty when none remain. */
 void digest_render(const struct view *v, const char *week, const struct digest_picks *picks,
                    struct buf *out);

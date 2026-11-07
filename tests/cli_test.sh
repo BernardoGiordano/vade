@@ -157,6 +157,19 @@ expect_has "$(cat "$VADE_HOME/kb/index.tsv")" \
     "index.tsv row"
 expect_not "$("$VADE" new --all)" "git:merge:--no-ff" "documented signatures leave the queue"
 
+# Correcting the base: list it, edit an entry, skip a queued signature.
+expect_eq "$("$VADE" list)" "git/merge-branch  merge two branches; combine branches" "list"
+expect_has "$(EDITOR='sed -i.bak s/forces/always\ makes/' "$VADE" edit git/merge-branch)" \
+    "edited     git/merge-branch" "edit stores a change"
+expect_has "$("$VADE" git merge --no-ff topic)" '- `--no-ff` always makes a merge commit.' \
+    "the edit is what a lookup reads"
+expect_eq "$(git -C "$VADE_HOME/kb" log -1 --format=%s)" "vade: edit git/merge-branch" "edit commits"
+expect_eq "$("$VADE" skip curl::-H)" "skipped    curl::-H" "skip a queued signature"
+expect_not "$("$VADE" new --all)" "curl::-H" "a skipped signature leaves the queue"
+out=$(CLAUDE_CONFIG_DIR="$VADE_HOME/cc" "$VADE")
+expect_has "$out" "base     1 entry" "vade alone shows the base"
+expect_has "$out" "queue    " "vade alone shows the queue"
+
 # A fake model: records the prompt, answers with a canned entry.
 cat > "$VADE_HOME/reply" <<'ENTRY'
 ---

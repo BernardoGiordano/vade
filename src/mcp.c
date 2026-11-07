@@ -272,20 +272,18 @@ static int tool_list(const struct mcp *m, const char *tool, struct buf *text)
     struct kbset kbs;
     if (open_kbs(m, &kbs, text) != 0)
         return 1;
-    struct view v;
+    struct view all, v;
     struct buf lines = BUF_INIT;
-    size_t count = 0;
-    kbset_view(&kbs, &v);
+    kbset_view(&kbs, &all);
+    view_involving(&all, tool, &v);
     for (size_t k = 0; k < v.n; k++) {
         const struct entry *e = v.v[k].e;
-        if (tool && !strlist_has(&e->tools, tool))
-            continue;
-        count++;
         buf_printf(&lines, "  %s%s:", e->id, v.v[k].kb->project ? " (project)" : "");
         for (size_t a = 0; a < e->aliases.n; a++)
             buf_printf(&lines, "%s %s", a ? ";" : "", e->aliases.v[a]);
         buf_putc(&lines, '\n');
     }
+    size_t count = v.n;
     if (count == 0 && tool)
         buf_printf(text, "No entry involves '%s'.", tool);
     else if (count == 0)
@@ -297,6 +295,7 @@ static int tool_list(const struct mcp *m, const char *tool, struct buf *text)
         buf_printf(text, "%zu entr%s:\n%s", count, count == 1 ? "y" : "ies", lines.ptr);
     buf_free(&lines);
     view_free(&v);
+    view_free(&all);
     kbset_free(&kbs);
     return 0;
 }

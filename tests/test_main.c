@@ -154,6 +154,7 @@ int main(int argc, char *argv[])
     suite_sync();
     suite_complete();
     suite_doctor();
+    suite_status();
     suite_cli();
 
     printf("%d tests, %d failed\n", tests_run, tests_failed);

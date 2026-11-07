@@ -104,6 +104,12 @@ void kbset_free(struct kbset *s);
 
 /* Visible entries: the project's, then global ones no project entry shadows. */
 void kbset_view(const struct kbset *s, struct view *out);
+/* The items of v whose entry involves tool, in order; all of them when tool is NULL. */
+void view_involving(const struct view *v, const char *tool, struct view *out);
+
+/* The visible entry with this id, or NULL. */
+const struct view_item *view_get(const struct view *v, const char *id);
+
 void view_free(struct view *v);
 
 #endif

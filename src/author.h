@@ -18,6 +18,7 @@
  *   author_add        take one entry written elsewhere (vade add)
  *   author_reply      take an agent's whole answer to a request for entries (session end)
  *   author_alias      teach an entry a phrasing that missed (vade <query>)
+ *   author_edit       take a person's edit of one entry (vade edit)
  *   author_sweep      bring hand edits under the same rules (vade sync)
  *   author_redact     take a leaked value out, and rescrub by today's rules (vade redact)
  *
@@ -50,6 +51,7 @@ enum author_outcome {
     AUTHOR_DUPLICATE, /* the model matched the operation to an existing entry */
     AUTHOR_ADDED,     /* a new entry written elsewhere */
     AUTHOR_ALIASED,
+    AUTHOR_EDITED, /* a person changed the entry */
 };
 
 struct author_result {
@@ -107,6 +109,16 @@ size_t author_reply(struct author *a, sqlite3 *db, const char *reply, const stru
 size_t author_list_entries(const struct view *v, const struct strlist *tools, struct buf *out);
 int author_alias(struct author *a, const struct kb *kb, const char *id, const char *alias,
                  struct author_result *r, struct buf *err);
+
+/*
+ * Take a person's edit of entry id in kb: text replaces before, the file as the
+ * edit began. The edit keeps the id, meets the rules a new entry meets, and
+ * lists no signature another entry in kb lists. An entry that changed during
+ * the edit is left alone. r->bad_draft is set when the text is at fault, so
+ * the editor can open it again.
+ */
+int author_edit(struct author *a, const struct kb *kb, const char *id, const char *before,
+                const char *text, struct author_result *r, struct buf *err);
 
 struct author_sweep {
     int entries;         /* entry files that changed */

@@ -347,6 +347,116 @@ static void test_add(void)
     env_close(&e);
 }
 
+static const char edit_merge[] = "---\n"
+                                 "id: git/merge-branch\n"
+                                 "tools: [git]\n"
+                                 "aliases: [merge two branches]\n"
+                                 "signatures: [git:merge, git:merge:--no-ff]\n"
+                                 "verified: 2026-01-01\n"
+                                 "scope: global\n"
+                                 "---\n"
+                                 "## Goal\nBring main in.\n\n"
+                                 "## Commands\ngit merge --no-ff main\n\n"
+                                 "## Why these flags\n`--no-ff` keeps a merge commit.\n\n"
+                                 "## Gotchas\nConflicts.\n";
+
+/* before with one piece of it replaced. */
+static char *edited(const char *before, const char *from, const char *to)
+{
+    struct buf b = BUF_INIT;
+    buf_replace(before, from, to, &b);
+    return buf_detach(&b);
+}
+
+static void test_edit(void)
+{
+    static const struct {
+        const char *from, *to; /* NULL from replaces the whole text */
+        const char *want;
+        int bad_draft;
+    } refused[] = {
+        {"id: git/merge-branch", "id: git/merge-two",
+         "the id must stay git/merge-branch; an edit never renames an entry", 1},
+        {"## Gotchas\nConflicts.\n", "", "section '## Gotchas' is missing", 1},
+        {NULL, "nope", "an entry starts with a --- line opening its frontmatter", 1},
+        {"git:merge:--no-ff]", "git:rebase]",
+         "signature 'git:rebase' already belongs to git/rebase-onto", 1},
+        {"[merge two branches]", "[a|b]", "alias 'a|b' may not contain '|', tabs or newlines", 1},
+    };
+    struct env e;
+    struct author_result r;
+    struct buf err = BUF_INIT, log = BUF_INIT, kb = BUF_INIT;
+    int status = 0;
+    env_open(&e, 1);
+    CHECK_INT(author_add(&e.a, edit_merge, &r, &err), 0);
+    author_result_free(&r);
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: git/rebase-onto\ntools: [git]\nsignatures: [git:rebase]\n---\n"
+                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n",
+                         &r, &err),
+              0);
+    author_result_free(&r);
+    char *before = entry_file(&e, "git/merge-branch");
+
+    for (size_t k = 0; k < ARRAY_LEN(refused); k++) {
+        char *text = refused[k].from ? edited(before, refused[k].from, refused[k].to)
+                                     : xstrdup(refused[k].to);
+        buf_reset(&err);
+        CHECK_INT(author_edit(&e.a, &e.kbs.global, "git/merge-branch", before, text, &r, &err), -1);
+        CHECK_STR(err.ptr, refused[k].want);
+        CHECK_INT(r.bad_draft, refused[k].bad_draft);
+        author_result_free(&r);
+        free(text);
+    }
+    char *now = entry_file(&e, "git/merge-branch");
+    CHECK_STR(now, before);
+    free(now);
+
+    /* An entry that changed since the edit began is left as the other writer made it. */
+    char *text = edited(before, "Conflicts.", "Conflicts, and how to back out.");
+    buf_reset(&err);
+    CHECK_INT(author_edit(&e.a, &e.kbs.global, "git/merge-branch", "older text", text, &r, &err),
+              -1);
+    CHECK_STR(err.ptr,
+              "git/merge-branch changed while it was being edited, so it is left as it is");
+    CHECK_INT(r.bad_draft, 0);
+    author_result_free(&r);
+    free(text);
+
+    /* A good edit is scrubbed, verified today, indexed and committed. */
+    text = edited(before, "Conflicts.", "Conflicts. TOKEN=hunter2hunter2hunter2hunter2 helps.");
+    buf_reset(&err);
+    CHECK_INT(author_edit(&e.a, &e.kbs.global, "git/merge-branch", before, text, &r, &err), 0);
+    CHECK_INT(r.outcome, AUTHOR_EDITED);
+    CHECK_STR(r.id, "git/merge-branch");
+    CHECK_INT(r.scrubbed, 1);
+    CHECK_INT(r.committed, 1);
+    author_result_free(&r);
+    free(text);
+    now = entry_file(&e, "git/merge-branch");
+    CHECK(strstr(now, "verified: 2026-11-06\n") != NULL);
+    CHECK(strstr(now, "TOKEN=<redacted> helps.") != NULL);
+    buf_printf(&kb, "%s/kb", e.home);
+    CHECK_INT(kb_git_run(kb.ptr, (const char *const[]){"log", "-1", "--format=%s", NULL}, 0, &log,
+                         &status, &err),
+              0);
+    CHECK_STR(log.ptr, "vade: edit git/merge-branch\n");
+
+    /* With review on, the edit is written and left uncommitted. */
+    e.a.review_global = 1;
+    text = edited(now, "helps.", "helps here.");
+    CHECK_INT(author_edit(&e.a, &e.kbs.global, "git/merge-branch", now, text, &r, &err), 0);
+    CHECK_INT(r.committed, 0);
+    author_result_free(&r);
+    free(text);
+    free(now);
+    free(before);
+    buf_free(&err);
+    buf_free(&log);
+    buf_free(&kb);
+    env_close(&e);
+}
+
 static void test_prompts(void)
 {
     struct sig_context c;
@@ -1249,6 +1359,7 @@ void suite_author(void)
     RUN(test_create_failures);
     RUN(test_duplicate_and_collision);
     RUN(test_add);
+    RUN(test_edit);
     RUN(test_prompts);
     RUN(test_intake_decisions);
     RUN(test_intake_fold_details);

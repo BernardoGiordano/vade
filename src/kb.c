@@ -552,6 +552,22 @@ void kbset_view(const struct kbset *s, struct view *out)
     }
 }
 
+void view_involving(const struct view *v, const char *tool, struct view *out)
+{
+    memset(out, 0, sizeof *out);
+    for (size_t k = 0; k < v->n; k++)
+        if (!tool || strlist_has(&v->v[k].e->tools, tool))
+            VEC_PUSH(out->v, out->n, out->cap, v->v[k]);
+}
+
+const struct view_item *view_get(const struct view *v, const char *id)
+{
+    for (size_t k = 0; k < v->n; k++)
+        if (strcmp(v->v[k].e->id, id) == 0)
+            return &v->v[k];
+    return NULL;
+}
+
 void view_free(struct view *v)
 {
     free(v->v);

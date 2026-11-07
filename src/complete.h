@@ -6,8 +6,8 @@
 
 /*
  * Shell completion. The script is generated from the command table, and asks
- * vade __complete for what only vade knows: entry ids, queued signatures and
- * the commands vade help takes.
+ * vade __complete for what only vade knows: entry ids, the tools entries
+ * involve, queued signatures and the commands vade help takes.
  */
 
 /*
