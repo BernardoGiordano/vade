@@ -110,12 +110,13 @@ static void test_selection(void)
     log_use(e.db, 2 * day, "claude-code", "git merge --squash c", 0);
     log_use(e.db, 2 * day, "claude-code", "git merge --squash d", 0);
     log_use(e.db, day, "shim", "rg -l x", 0);
-    log_use(e.db, day, "claude-code", "git status", 0);
 
     /* None of these belongs in a digest. */
     log_use(e.db, 8 * day, "claude-code", "make -j4", 0);  /* older than the window */
     log_use(e.db, day, "claude-code", "git rebase -i", 0); /* no entry */
-    log_use(e.db, day, "claude-code", "cd /tmp", 0);       /* trivial */
+    log_use(e.db, day, "claude-code", "cd /tmp", 0);       /* a builtin */
+    log_use(e.db, day, "claude-code", "git status", 0);    /* everyday, though it has an entry */
+    log_use(e.db, day, "claude-code", "jq -r .bad", 1);    /* it failed */
     log_use(e.db, day, LOGDB_AGENT_USER, "make -j8", 0);   /* only the user ran it */
 
     struct digest_picks p = {NULL, 0, 0};
@@ -127,20 +128,19 @@ static void test_selection(void)
     CHECK_INT(p.v[0].runs, 4);
     CHECK_STR(p.v[1].id, "jq/raw-output");
     CHECK_INT(p.v[1].runs, 3);
-    CHECK_STR(p.v[2].id, "git/status");
+    CHECK_STR(p.v[2].id, "rg/list-files");
     digest_picks_free(&p);
 
     /* The week stays pinned, even when the log moves on. */
     for (int k = 0; k < 9; k++)
-        log_use(e.db, day, "claude-code", "rg -l many", 0);
+        log_use(e.db, day, "claude-code", "make -j8", 0);
     CHECK_INT(digest_get(e.db, &e.view, NOW, WEEK, &p, &err), 0);
     CHECK_STR(p.v[0].id, "git/merge-branch");
     digest_picks_free(&p);
 
-    /* A later week never repeats an entry. */
+    /* A later week never repeats an entry, and make waits on the flag the user already ran. */
     CHECK_INT(digest_get(e.db, &e.view, NOW, "2027-W03", &p, &err), 0);
-    CHECK_INT(p.n, 1);
-    CHECK_STR(p.v[0].id, "rg/list-files");
+    CHECK_INT(p.n, 0);
     digest_picks_free(&p);
 
     /* Nothing left: no picks, and nothing pinned. */
@@ -153,11 +153,14 @@ static void test_selection(void)
 static void test_user_ran_it(void)
 {
     static const struct {
+        const char *cmd;
         int code;
         size_t picks;
     } cases[] = {
-        {0, 0}, /* the user can already do it */
-        {1, 1}, /* the user tried and failed, which is no proof */
+        {"jq -r .b", 0, 0},    /* the user can already do it */
+        {"jq -r .b", 1, 1},    /* the user tried and failed, which is no proof */
+        {"jq .b", 0, 1},       /* the user runs the tool, but not this flag */
+        {"jq -S -r .b", 0, 0}, /* the user runs this flag among others */
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct env e;
@@ -165,13 +168,34 @@ static void test_user_ran_it(void)
         struct digest_picks p = {NULL, 0, 0};
         env_open(&e);
         log_use(e.db, 1000, "claude-code", "jq -r .a", 0);
-        log_use(e.db, 1000, LOGDB_AGENT_USER, "jq -r .b", cases[k].code);
+        log_use(e.db, 1000, LOGDB_AGENT_USER, cases[k].cmd, cases[k].code);
         CHECK_INT(digest_get(e.db, &e.view, NOW, WEEK, &p, &err), 0);
         CHECK_INT(p.n, cases[k].picks);
         digest_picks_free(&p);
         buf_free(&err);
         env_close(&e);
     }
+}
+
+static void test_new_tool_beats_frequent(void)
+{
+    struct env e;
+    struct buf err = BUF_INIT;
+    struct digest_picks p = {NULL, 0, 0};
+    env_open(&e);
+
+    /* The user runs git, so a merge flag is only new flags, and jq is a new tool. */
+    log_use(e.db, 1000, LOGDB_AGENT_USER, "git merge main", 0);
+    for (int k = 0; k < 5; k++)
+        log_use(e.db, 1000, "claude-code", "git merge --no-ff a", 0);
+    log_use(e.db, 1000, "claude-code", "jq -r .a", 0);
+    CHECK_INT(digest_get(e.db, &e.view, NOW, WEEK, &p, &err), 0);
+    CHECK_INT(p.n, 2);
+    CHECK_STR(p.v[0].id, "jq/raw-output");
+    CHECK_STR(p.v[1].id, "git/merge-branch");
+    digest_picks_free(&p);
+    buf_free(&err);
+    env_close(&e);
 }
 
 static void test_render(void)
@@ -190,7 +214,7 @@ static void test_render(void)
     digest_render(&e.view, WEEK, &p, &out);
     CHECK_STR(out.ptr, "# vade digest 2027-W02\n"
                        "\n"
-                       "Two operations agents ran lately that you have not run yourself.\n"
+                       "Two operations agents ran lately that vade has not seen you run.\n"
                        "`vade <id>` prints the whole entry.\n"
                        "\n"
                        "## git/merge-branch\n"
@@ -213,5 +237,6 @@ void suite_digest(void)
     RUN(test_week);
     RUN(test_selection);
     RUN(test_user_ran_it);
+    RUN(test_new_tool_beats_frequent);
     RUN(test_render);
 }

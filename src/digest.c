@@ -1,7 +1,7 @@
 #include "digest.h"
 
 #include "lookup.h"
-#include "sig.h"
+#include "worth.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -12,15 +12,10 @@
 
 struct candidate {
     const struct view_item *item;
-    char *fine;
-    char *example;
-    long long runs;
-    long long last_ms;
+    struct worth_item use; /* its strings belong to the list of uses */
 };
 
-struct selection {
-    const struct view *view;
-    const struct strlist *seen;
+struct candidates {
     struct candidate *v;
     size_t n;
     size_t cap;
@@ -35,39 +30,31 @@ void digest_week(long long now_ms, char *week, size_t cap)
 }
 
 /*
- * Rows arrive most-used first, so the first signature to reach an entry is
- * the one the digest shows. Later ones only add to its runs.
+ * Uses arrive best first, so the first signature to reach an entry is the one
+ * the digest shows. Later ones only add to its runs.
  */
-static int consider(const struct agent_use *use, void *ud)
+static void consider(const struct view *v, const struct strlist *seen, const struct worth_item *use,
+                     struct candidates *c)
 {
-    struct selection *s = ud;
-    if (use->yours || sig_trivial(use->tool))
-        return 0;
-    const struct view_item *it = lookup_sig(s->view, use->fine);
-    if (!it || strlist_has(s->seen, it->e->id))
-        return 0;
-    for (size_t k = 0; k < s->n; k++) {
-        if (s->v[k].item == it) {
-            s->v[k].runs += use->count;
-            if (use->last_ms > s->v[k].last_ms)
-                s->v[k].last_ms = use->last_ms;
-            return 0;
+    const struct view_item *it = lookup_sig(v, use->fine);
+    if (!it || strlist_has(seen, it->e->id))
+        return;
+    for (size_t k = 0; k < c->n; k++) {
+        if (c->v[k].item == it) {
+            c->v[k].use.count += use->count;
+            if (use->last_ms > c->v[k].use.last_ms)
+                c->v[k].use.last_ms = use->last_ms;
+            return;
         }
     }
-    struct candidate c = {it, xstrdup(use->fine), xstrdup(use->example ? use->example : ""),
-                          use->count, use->last_ms};
-    VEC_PUSH(s->v, s->n, s->cap, c);
-    return 0;
+    struct candidate cand = {it, *use};
+    VEC_PUSH(c->v, c->n, c->cap, cand);
 }
 
-static int by_use(const void *pa, const void *pb)
+static int by_worth(const void *pa, const void *pb)
 {
     const struct candidate *a = pa, *b = pb;
-    if (a->runs != b->runs)
-        return a->runs > b->runs ? -1 : 1;
-    if (a->last_ms != b->last_ms)
-        return a->last_ms > b->last_ms ? -1 : 1;
-    return strcmp(a->item->e->id, b->item->e->id);
+    return worth_compare(&a->use, &b->use);
 }
 
 int digest_get(sqlite3 *db, const struct view *v, long long now_ms, const char *week,
@@ -79,21 +66,22 @@ int digest_get(sqlite3 *db, const struct view *v, long long now_ms, const char *
         return 0;
 
     struct strlist seen = STRLIST_INIT;
-    struct selection s = {v, &seen, NULL, 0, 0};
+    struct worth_list uses = {NULL, 0, 0};
+    struct candidates c = {NULL, 0, 0};
     int rc = logdb_digest_seen(db, &seen, err);
     if (rc == 0)
-        rc = logdb_agent_uses(db, now_ms - DIGEST_WINDOW_DAYS * DAY_MS, consider, &s, err);
-    if (rc == 0 && s.n) {
-        qsort(s.v, s.n, sizeof *s.v, by_use);
-        for (size_t k = 0; k < s.n && k < DIGEST_PICKS; k++)
-            digest_picks_add(picks, s.v[k].item->e->id, s.v[k].fine, s.v[k].example, s.v[k].runs);
+        rc = worth_digest(db, now_ms - DIGEST_WINDOW_DAYS * DAY_MS, &uses, err);
+    for (size_t k = 0; rc == 0 && k < uses.n; k++)
+        consider(v, &seen, &uses.v[k], &c);
+    if (rc == 0 && c.n) {
+        qsort(c.v, c.n, sizeof *c.v, by_worth);
+        for (size_t k = 0; k < c.n && k < DIGEST_PICKS; k++)
+            digest_picks_add(picks, c.v[k].item->e->id, c.v[k].use.fine, c.v[k].use.example,
+                             c.v[k].use.count);
         rc = logdb_digest_store(db, week, picks, err);
     }
-    for (size_t k = 0; k < s.n; k++) {
-        free(s.v[k].fine);
-        free(s.v[k].example);
-    }
-    free(s.v);
+    free(c.v);
+    worth_list_free(&uses);
     strlist_free(&seen);
     return rc;
 }
@@ -144,7 +132,7 @@ void digest_render(const struct view *v, const char *week, const struct digest_p
     if (shown > 0) {
         buf_printf(out,
                    "# vade digest %s\n\n"
-                   "%s agents ran lately that you have not run yourself.\n"
+                   "%s agents ran lately that vade has not seen you run.\n"
                    "`vade <id>` prints the whole entry.\n",
                    week, counts[shown]);
         buf_puts(out, sections.ptr);

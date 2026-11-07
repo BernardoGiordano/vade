@@ -824,20 +824,6 @@ int author_sweep(struct author *a, struct kb *kb, struct author_sweep *s, struct
 
 /* Entry points ------------------------------------------------------------- */
 
-int author_documented(sqlite3 *db, const struct kbset *kbs, struct buf *err)
-{
-    struct view v;
-    struct strlist sigs = STRLIST_INIT;
-    kbset_view(kbs, &v);
-    for (size_t k = 0; k < v.n; k++)
-        for (size_t m = 0; m < v.v[k].e->signatures.n; m++)
-            strlist_add(&sigs, v.v[k].e->signatures.v[m]);
-    view_free(&v);
-    int rc = logdb_documented(db, &sigs, err);
-    strlist_free(&sigs);
-    return rc;
-}
-
 int author_signature(struct author *a, const struct sig_context *c, struct author_result *r,
                      struct buf *err)
 {

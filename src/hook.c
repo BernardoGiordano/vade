@@ -7,7 +7,7 @@
 #include "kb.h"
 #include "logdb.h"
 #include "proc.h"
-#include "sig.h"
+#include "worth.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -379,39 +379,6 @@ void hook_agent_prompt(const struct strlist *sigs, const struct strlist *example
         buf_printf(out, "\n%s", author_scope_note);
 }
 
-struct queue {
-    struct strlist sigs;
-    struct strlist examples;
-    struct strlist tools; /* each once */
-};
-
-static void queue_free(struct queue *q)
-{
-    strlist_free(&q->sigs);
-    strlist_free(&q->examples);
-    strlist_free(&q->tools);
-}
-
-static int collect(const struct queue_item *it, void *ud)
-{
-    struct queue *q = ud;
-    if (!sig_trivial(it->tool)) {
-        strlist_push(&q->sigs, it->fine);
-        strlist_push(&q->examples, it->example ? it->example : "");
-        strlist_add(&q->tools, it->tool);
-    }
-    return 0;
-}
-
-/* Undocumented signatures the session produced, most used first. */
-static int session_queue(sqlite3 *db, const struct kbset *kbs, const char *session, struct queue *q,
-                         struct buf *err)
-{
-    if (author_documented(db, kbs, err) != 0 || logdb_queue(db, session, collect, q, err) != 0)
-        return -1;
-    return 0;
-}
-
 /* The end of text, scrubbed of secret-looking words: it comes from a model and goes to disk. */
 static void log_tail(FILE *log, const char *what, const struct buf *text)
 {
@@ -427,18 +394,21 @@ static void log_tail(FILE *log, const char *what, const struct buf *text)
 
 /* Resume the session headless, without tools, hooks or MCP, and take the entries it writes. */
 static void agent_entries(struct author *a, sqlite3 *db, const struct config *cfg,
-                          const char *session, const struct queue *q, FILE *log)
+                          const char *session, const struct worth_list *q, FILE *log)
 {
     struct buf prompt = BUF_INIT, out = BUF_INIT, errout = BUF_INIT, e = BUF_INIT;
     struct buf existing = BUF_INIT;
-    struct strlist sigs = STRLIST_INIT, examples = STRLIST_INIT;
+    struct strlist sigs = STRLIST_INIT, examples = STRLIST_INIT, tools = STRLIST_INIT;
     struct view v;
-    for (size_t k = 0; k < q->sigs.n && k < AGENT_MAX_SIGS; k++) {
-        strlist_push(&sigs, q->sigs.v[k]);
-        strlist_push(&examples, q->examples.v[k]);
+    for (size_t k = 0; k < q->n; k++) {
+        strlist_add(&tools, q->v[k].tool);
+        if (k < AGENT_MAX_SIGS) {
+            strlist_push(&sigs, q->v[k].fine);
+            strlist_push(&examples, q->v[k].example);
+        }
     }
     kbset_view(a->kbs, &v);
-    author_list_entries(&v, &q->tools, &existing);
+    author_list_entries(&v, &tools, &existing);
     view_free(&v);
     hook_agent_prompt(&sigs, &examples, buf_str(&existing), a->kbs->has_project, &prompt);
 
@@ -481,6 +451,7 @@ static void agent_entries(struct author *a, sqlite3 *db, const struct config *cf
     }
     strlist_free(&sigs);
     strlist_free(&examples);
+    strlist_free(&tools);
     buf_free(&existing);
     buf_free(&prompt);
     buf_free(&out);
@@ -491,14 +462,18 @@ static void agent_entries(struct author *a, sqlite3 *db, const struct config *cf
 /* Draft what the session still leaves undocumented with the configured model. */
 static int model_entries(struct author *a, sqlite3 *db, const char *session, FILE *log)
 {
-    struct queue q = {STRLIST_INIT, STRLIST_INIT, STRLIST_INIT};
+    struct worth_list q = {NULL, 0, 0};
+    struct strlist sigs = STRLIST_INIT;
     struct buf e = BUF_INIT;
-    int rc = session_queue(db, a->kbs, session, &q, &e);
-    if (rc != 0)
+    int rc = worth_session(db, a->kbs, session, &q, &e);
+    if (rc != 0) {
         fprintf(log, "vade: %s\n", e.ptr);
-    else
-        rc = author_write(a, db, &q.sigs, 0, log, log);
-    queue_free(&q);
+    } else {
+        worth_sigs(&q, &sigs);
+        rc = author_write(a, db, &sigs, 0, log, log);
+    }
+    worth_list_free(&q);
+    strlist_free(&sigs);
     buf_free(&e);
     return rc;
 }
@@ -517,7 +492,7 @@ int hook_session_end(const char *session, const char *cwd, int agent, FILE *log)
     if (cwd && *cwd && chdir(cwd) != 0)
         fprintf(log, "vade: cannot enter %s: %s\n", cwd, strerror(errno));
 
-    struct queue q = {STRLIST_INIT, STRLIST_INIT, STRLIST_INIT};
+    struct worth_list q = {NULL, 0, 0};
     struct config cfg;
     struct kbset kbs;
     struct model model;
@@ -535,14 +510,14 @@ int hook_session_end(const char *session, const char *cwd, int agent, FILE *log)
         fputs("vade: no knowledge base yet; run 'vade init' to start one\n", log);
         rc = 1;
     }
-    if (rc == 0 && (capture_open(&db, &e) != 0 || session_queue(db, &kbs, session, &q, &e) != 0))
+    if (rc == 0 && (capture_open(&db, &e) != 0 || worth_session(db, &kbs, session, &q, &e) != 0))
         rc = -1;
     if (rc < 0)
         fprintf(log, "vade: %s\n", e.ptr);
-    else if (rc == 0 && q.sigs.n == 0)
-        fputs("nothing to write: the session left no undocumented operations\n", log);
+    else if (rc == 0 && q.n == 0)
+        fputs("nothing to write: the session ran nothing new that needs an entry\n", log);
 
-    if (rc == 0 && q.sigs.n > 0) {
+    if (rc == 0 && q.n > 0) {
         struct author a = {
             .kbs = &kbs,
             .target = kbs.has_global ? &kbs.global : &kbs.project,
@@ -573,7 +548,7 @@ int hook_session_end(const char *session, const char *cwd, int agent, FILE *log)
     if (opened)
         kbset_free(&kbs);
     config_free(&cfg);
-    queue_free(&q);
+    worth_list_free(&q);
     buf_free(&e);
     return rc < 0 ? -1 : 0;
 }

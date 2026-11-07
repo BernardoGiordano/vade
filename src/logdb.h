@@ -33,6 +33,7 @@ struct queue_item {
     long long count;
     long long last_ms;
     const char *example;
+    long long failed; /* drafts that came back unusable */
 };
 
 /* Open or create the log at path. ":memory:" works. */
@@ -44,9 +45,9 @@ int logdb_insert(sqlite3 *db, const struct log_row *row, const struct analysis *
 int logdb_documented(sqlite3 *db, const struct strlist *sigs, struct buf *err);
 
 /*
- * Visit undocumented signatures most-used first, then most recent, counting
- * only captures from session when it is not NULL. Declined signatures stay
- * out, and ones whose drafts failed come last. fn returns nonzero to stop.
+ * Visit undocumented signatures in signature order, counting only captures from
+ * session when it is not NULL. Declined signatures stay out. worth.h ranks them.
+ * fn returns nonzero to stop.
  */
 typedef int (*queue_fn)(const struct queue_item *item, void *ud);
 int logdb_queue(sqlite3 *db, const char *session, queue_fn fn, void *ud, struct buf *err);
@@ -86,19 +87,15 @@ void sig_context_add_use(struct use **v, size_t *n, size_t *cap, const char *tex
 /* Fill c for fine. Returns 1, with c empty, when the log has never seen it. */
 int logdb_context(sqlite3 *db, const char *fine, struct sig_context *c, struct buf *err);
 
-/* What agents did with one signature in a span of time. */
-struct agent_use {
-    const char *fine;
-    const char *tool;
-    long long count;
-    long long last_ms;
-    const char *example;
-    int yours; /* the user ran it too, at any time, and it did not fail */
-};
+/*
+ * Visit signatures agents ran without failing since since_ms, in signature
+ * order. Each example is an agent's latest run that did not fail.
+ */
+int logdb_agent_uses(sqlite3 *db, long long since_ms, queue_fn fn, void *ud, struct buf *err);
 
-/* Visit signatures agents ran since since_ms, most-used first. fn returns nonzero to stop. */
-typedef int (*agent_use_fn)(const struct agent_use *use, void *ud);
-int logdb_agent_uses(sqlite3 *db, long long since_ms, agent_use_fn fn, void *ud, struct buf *err);
+/* Visit each signature the user ran without failing, at any time. */
+typedef void (*user_sig_fn)(const char *coarse, const char *fine, void *ud);
+int logdb_user_sigs(sqlite3 *db, user_sig_fn fn, void *ud, struct buf *err);
 
 struct digest_pick {
     char *id;

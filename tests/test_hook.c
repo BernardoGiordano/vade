@@ -354,7 +354,8 @@ static void test_session_end(void)
     capture_into_log("make -j4 test", "s1");
     capture_into_log("rsync -a --delete src/ dst/", "s1");
     capture_into_log("cd /tmp", "s1");
-    capture_into_log("du -sh .", "other");
+    capture_into_log("git status", "s1");
+    capture_into_log("dig +short a", "other");
 
     log = session_end("s1", 1, &rc);
     CHECK_INT(rc, 0);
@@ -368,7 +369,8 @@ static void test_session_end(void)
     CHECK(argv && strstr(argv, "-p\n") && strstr(argv, "--resume\ns1\n--fork-session\n"));
     CHECK(argv && strstr(argv, "--tools\n\n--strict-mcp-config\n"));
     CHECK(argv && strstr(argv, "{\"disableAllHooks\":true}\n"));
-    CHECK(argv && strstr(argv, "rsync::--delete,-a    rsync -a") && !strstr(argv, "du -sh"));
+    CHECK(argv && strstr(argv, "rsync::--delete,-a    rsync -a") && !strstr(argv, "dig +short"));
+    CHECK(argv && !strstr(argv, "git status"));
     CHECK(argv && strstr(argv, "disable=1\n"));
     CHECK(getenv("VADE_DISABLE") == NULL);
     free(argv);
@@ -417,6 +419,16 @@ static void test_session_end(void)
     CHECK(strstr(log, "declined   -  curl::-S,-f,-s") != NULL);
     free(log);
 
+    /* A session of everyday commands costs no resume and no draft. */
+    unlink("claude.argv");
+    capture_into_log("git status", "everyday");
+    capture_into_log("ls -la", "everyday");
+    log = session_end("everyday", 1, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "nothing to write") != NULL);
+    free(log);
+    CHECK(access("claude.argv", F_OK) != 0);
+
     /* The agent declined it, so the next session that runs it costs no resume. */
     unlink("claude.argv");
     capture_into_log("curl -sSf https://example.org", "s4");
@@ -426,7 +438,7 @@ static void test_session_end(void)
     CHECK(strstr(log, "asking") == NULL);
     free(log);
 
-    capture_into_log("du -sh /tmp", "s5");
+    capture_into_log("dig +short b", "s5");
     test_file("config.toml", "claude = \"/nonexistent/claude\"\n");
     log = session_end("s5", 1, &rc);
     CHECK(strstr(log, "/nonexistent/claude exited with status 127") != NULL);
@@ -476,34 +488,35 @@ static void test_session_end_agent_decides(void)
     int rc;
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
     session_config(home, "NONE\n");
-    test_file("model.reply", "---\nid: cp/copy\ntools: [cp]\n---\n## Goal\nG\n## Commands\nC\n"
+    test_file("model.reply", "---\nid: pv/copy\ntools: [pv]\n---\n## Goal\nG\n## Commands\nC\n"
                              "## Why these flags\nW\n## Gotchas\nX\n");
 
     /* The model does not override an agent that declined. */
-    capture_into_log("cp a b", "s1");
+    capture_into_log("pv a", "s1");
     char *log = session_end("s1", 1, &rc);
     CHECK_INT(rc, 0);
-    CHECK(strstr(log, "declined   -  cp") != NULL);
+    CHECK(strstr(log, "declined   -  pv") != NULL);
     CHECK(strstr(log, "created") == NULL);
     free(log);
     CHECK(access("model.calls", F_OK) != 0);
-    CHECK(access("kb/cp/copy.md", F_OK) != 0);
+    CHECK(access("kb/pv/copy.md", F_OK) != 0);
 
     /* A reply vade cannot read is no decision, so the model still drafts. */
     session_config(home, "I could not find that conversation.\n");
-    capture_into_log("mv a b", "s2");
-    test_file("model.reply", "---\nid: mv/move\ntools: [mv]\n---\n## Goal\nG\n## Commands\nC\n"
-                             "## Why these flags\nW\n## Gotchas\nX\n");
+    capture_into_log("socat a b", "s2");
+    test_file("model.reply",
+              "---\nid: socat/relay\ntools: [socat]\n---\n## Goal\nG\n## Commands\nC\n"
+              "## Why these flags\nW\n## Gotchas\nX\n");
     log = session_end("s2", 1, &rc);
     CHECK_INT(rc, 0);
     CHECK(strstr(log, "no entries: I could not") != NULL);
     CHECK(strstr(log, "declined") == NULL);
-    CHECK(strstr(log, "created    mv/move") != NULL);
+    CHECK(strstr(log, "created    socat/relay") != NULL);
     free(log);
 
     /* A bad reply from the model reaches the log scrubbed. */
     session_config(home, "I could not find that conversation.\n");
-    capture_into_log("ln a b", "s3");
+    capture_into_log("dig a", "s3");
     test_file("model.reply", "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n");
     log = session_end("s3", 1, &rc);
     CHECK_INT(rc, -1);
@@ -512,14 +525,14 @@ static void test_session_end_agent_decides(void)
     free(log);
 
     /* The agent sees what exists and may add a signature to it without new prose. */
-    session_config(home, "---\nid: mv/move\nsignatures: [\"mv::-f\"]\n---\n");
-    capture_into_log("mv -f a b", "s4");
+    session_config(home, "---\nid: socat/relay\nsignatures: [\"socat::-u\"]\n---\n");
+    capture_into_log("socat -u a b", "s4");
     log = session_end("s4", 1, &rc);
     CHECK_INT(rc, 0);
-    CHECK(strstr(log, "noted      mv/move") != NULL);
+    CHECK(strstr(log, "noted      socat/relay") != NULL);
     free(log);
     char *argv = test_slurp("claude.argv");
-    CHECK(argv && strstr(argv, "already has these entries") && strstr(argv, "- mv/move:"));
+    CHECK(argv && strstr(argv, "already has these entries") && strstr(argv, "- socat/relay:"));
     CHECK(argv && strstr(argv, "frontmatter alone"));
     CHECK(argv && !strstr(argv, "its own handbook"));
     free(argv);

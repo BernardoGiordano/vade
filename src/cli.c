@@ -18,6 +18,7 @@
 #include "sig.h"
 #include "sync.h"
 #include "util.h"
+#include "worth.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -87,41 +88,6 @@ static const char kb_readme[] =
 
 /* vade new ----------------------------------------------------------------- */
 
-struct row {
-    char *fine;
-    char *example;
-    long long count;
-    long long last_ms;
-};
-
-struct rows {
-    struct row *v;
-    size_t n;
-    size_t cap;
-    size_t limit; /* 0 for no limit */
-};
-
-static int collect(const struct queue_item *it, void *ud)
-{
-    struct rows *rows = ud;
-    if (sig_trivial(it->tool))
-        return 0;
-    struct row r = {xstrdup(it->fine), xstrdup(it->example ? it->example : ""), it->count,
-                    it->last_ms};
-    VEC_PUSH(rows->v, rows->n, rows->cap, r);
-    return rows->limit && rows->n >= rows->limit;
-}
-
-static void rows_free(struct rows *rows)
-{
-    for (size_t k = 0; k < rows->n; k++) {
-        free(rows->v[k].fine);
-        free(rows->v[k].example);
-    }
-    free(rows->v);
-    memset(rows, 0, sizeof *rows);
-}
-
 static void format_time(long long ms, char *out, size_t cap)
 {
     time_t t = (time_t)(ms / 1000);
@@ -132,18 +98,19 @@ static void format_time(long long ms, char *out, size_t cap)
 
 static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
 {
-    struct rows rows = {NULL, 0, 0, 20};
+    struct worth_list rows = {NULL, 0, 0};
+    size_t limit = 20;
     for (int i = 2; i < argc; i++) {
         char *end;
         if (strcmp(argv[i], "--all") == 0) {
-            rows.limit = 0;
+            limit = 0;
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             long n = strtol(argv[++i], &end, 10);
             if (*end || n <= 0) {
                 fprintf(err, "vade new: -n needs a positive number\n");
                 return 2;
             }
-            rows.limit = (size_t)n;
+            limit = (size_t)n;
         } else {
             fprintf(err, "vade new: unknown argument '%s'\n", argv[i]);
             return 2;
@@ -158,9 +125,7 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
     if (rc == 0) {
         rc = capture_open(&db, &e);
         if (rc == 0)
-            rc = author_documented(db, &kbs, &e);
-        if (rc == 0)
-            rc = logdb_queue(db, NULL, collect, &rows, &e);
+            rc = worth_queue(db, &kbs, &rows, &e);
         kbset_free(&kbs);
     }
     sqlite3_close(db);
@@ -168,18 +133,17 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
         fprintf(err, "vade: %s\n", buf_str(&e));
 
     if (rc == 0 && rows.n == 0)
-        fputs("Nothing queued: every captured operation has an entry, or nothing is captured "
-              "yet.\n",
-              out);
+        fputs("Nothing queued: vade has captured nothing that needs an entry yet.\n", out);
     if (rc == 0 && rows.n > 0) {
+        size_t shown = limit && limit < rows.n ? limit : rows.n;
         int width = 9;
-        for (size_t k = 0; k < rows.n; k++) {
+        for (size_t k = 0; k < shown; k++) {
             size_t len = strlen(rows.v[k].fine);
             if (len > (size_t)width)
                 width = len > SIG_WIDTH_MAX ? SIG_WIDTH_MAX : (int)len;
         }
         fprintf(out, "%5s  %-16s  %-*s  %s\n", "COUNT", "LAST SEEN", width, "SIGNATURE", "EXAMPLE");
-        for (size_t k = 0; k < rows.n; k++) {
+        for (size_t k = 0; k < shown; k++) {
             char when[32];
             struct buf ex = BUF_INIT;
             format_time(rows.v[k].last_ms, when, sizeof when);
@@ -189,7 +153,7 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
             buf_free(&ex);
         }
     }
-    rows_free(&rows);
+    worth_list_free(&rows);
     buf_free(&e);
     return rc == 0 ? 0 : 1;
 }
@@ -812,18 +776,17 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
     }
     size_t want = 0;
     if (rc == 0 && sigs.n == 0) {
-        struct rows rows = {NULL, 0, 0, 0};
+        struct worth_list queue = {NULL, 0, 0};
         want = limit;
-        if (author_documented(db, &c.kbs, &e) != 0 ||
-            logdb_queue(db, session, collect, &rows, &e) != 0) {
+        if ((session ? worth_session(db, &c.kbs, session, &queue, &e)
+                     : worth_queue(db, &c.kbs, &queue, &e)) != 0) {
             fprintf(err, "vade: %s\n", e.ptr);
             rc = 1;
         }
-        for (size_t k = 0; k < rows.n; k++)
-            strlist_push(&sigs, rows.v[k].fine);
-        rows_free(&rows);
+        worth_sigs(&queue, &sigs);
+        worth_list_free(&queue);
         if (rc == 0 && sigs.n == 0)
-            fputs("Nothing to write: every queued signature has an entry.\n", out);
+            fputs("Nothing to write: the queue is empty.\n", out);
     }
 
     if (rc == 0 && sigs.n > 0) {
@@ -969,8 +932,8 @@ static int cmd_digest(int argc, char *const argv[], FILE *out, FILE *err)
             fprintf(err, "vade: %s\n", buf_str(&e));
     }
     if (rc == 0 && !text.len && !once)
-        fputs("Nothing for this week: agents ran no documented operation that you have not run "
-              "yourself or seen in a digest.\n",
+        fputs("Nothing for this week: agents ran nothing new that has an entry and has not been "
+              "in a digest.\n",
               out);
     if (rc == 0 && text.len && (claimed || !once)) {
         fputs(text.ptr, out);
@@ -1149,16 +1112,15 @@ static int cmd_complete(int argc, char *const argv[], FILE *out)
                     fprintf(out, "%s\n", v.v[k].e->id);
             view_free(&v);
         } else if (strcmp(kind, "sigs") == 0) {
-            struct rows rows = {NULL, 0, 0, 200};
+            struct worth_list rows = {NULL, 0, 0};
             sqlite3 *db = NULL;
-            if (capture_open(&db, &e) == 0 && author_documented(db, &kbs, &e) == 0 &&
-                logdb_queue(db, NULL, collect, &rows, &e) == 0) {
-                for (size_t k = 0; k < rows.n; k++)
+            if (capture_open(&db, &e) == 0 && worth_queue(db, &kbs, &rows, &e) == 0) {
+                for (size_t k = 0; k < rows.n && k < 200; k++)
                     if (complete_word_ok(rows.v[k].fine))
                         fprintf(out, "%s\n", rows.v[k].fine);
             }
             sqlite3_close(db);
-            rows_free(&rows);
+            worth_list_free(&rows);
         }
         kbset_free(&kbs);
     }

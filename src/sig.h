@@ -63,8 +63,17 @@ int sig_embedded(const char *const *argv, size_t argc, size_t from, size_t *star
 /* Add the canonical flags one word spells for the tool in coarse: -la adds -a and -l. */
 void sig_word_flags(const char *coarse, const char *word, struct strlist *out);
 
-/* Whether tool is too basic to queue for an entry: cd, echo, export and the like. */
+/* Whether tool is a shell builtin with nothing to explain: cd, echo, export and the like. */
 int sig_trivial(const char *tool);
+
+/*
+ * Whether an experienced developer already knows this fine signature, so it
+ * never earns an entry unasked: git:status, ls::-a,-l, but not git:log:--follow.
+ */
+int sig_everyday(const char *coarse, const char *fine);
+
+/* Add the flags a fine signature lists: tshark::-Y,-r adds -Y and -r. */
+void sig_flags(const char *fine, struct strlist *out);
 
 /* Basename of a command word: "/usr/bin/git" -> "git". */
 const char *sig_basename(const char *word);

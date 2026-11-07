@@ -231,6 +231,118 @@ int sig_trivial(const char *tool)
     return 0;
 }
 
+/*
+ * Commands an experienced developer already knows. A row covers its coarse
+ * signature with only the listed flags, or with any flags when flags is NULL.
+ * A flag outside the row makes the operation worth knowing again, so git log
+ * --oneline is everyday and git log --follow is not.
+ */
+struct everyday {
+    const char *coarse;
+    const char *flags;
+};
+
+static const struct everyday everyday[] = {
+    {"awk", " -F "},
+    {"basename", NULL},
+    {"cargo:build", " --release "},
+    {"cargo:check", ""},
+    {"cargo:run", " --release "},
+    {"cargo:test", ""},
+    {"cat", NULL},
+    {"chmod", " -R "},
+    {"chown", " -R "},
+    {"cp", " -R -a -f -i -p -r -v "},
+    {"cut", " -c -d -f "},
+    {"date", NULL},
+    {"df", " -h "},
+    {"diff", " -q -r -u "},
+    {"dirname", NULL},
+    {"du", " -d -h -s "},
+    {"file", NULL},
+    {"find", " -iname -maxdepth -mindepth -name -path -print -type "},
+    {"git:add", " --all -A -p -u "},
+    {"git:blame", ""},
+    {"git:branch", " --all -D -a -d -r -v "},
+    {"git:checkout", " -b "},
+    {"git:cherry-pick", ""},
+    {"git:clone", ""},
+    {"git:commit", " --all --amend --message --no-edit -a -m "},
+    {"git:config", " --get --global --list --local -l "},
+    {"git:diff", " --cached --name-only --staged --stat "},
+    {"git:fetch", " --all --prune --tags -p "},
+    {"git:init", ""},
+    {"git:log", " --all --decorate --graph --oneline --stat -n -p "},
+    {"git:ls-files", ""},
+    {"git:merge", ""},
+    {"git:mv", ""},
+    {"git:pull", " --rebase "},
+    {"git:push", " --set-upstream --tags -u "},
+    {"git:rebase", ""},
+    {"git:remote", " -v "},
+    {"git:remote-add", ""},
+    {"git:reset", " --hard --mixed --soft "},
+    {"git:restore", " --staged "},
+    {"git:rev-parse", " --abbrev-ref --git-dir --short --show-toplevel "},
+    {"git:revert", ""},
+    {"git:rm", " --cached -r "},
+    {"git:show", " --name-only --stat "},
+    {"git:stash", ""},
+    {"git:stash-apply", ""},
+    {"git:stash-drop", ""},
+    {"git:stash-list", ""},
+    {"git:stash-pop", ""},
+    {"git:stash-push", " -m "},
+    {"git:status", NULL},
+    {"git:switch", " -c "},
+    {"git:tag", " -a -d -l -m "},
+    {"go:build", ""},
+    {"go:fmt", ""},
+    {"go:run", ""},
+    {"go:test", " -v "},
+    {"go:vet", ""},
+    {"grep", " --color --exclude --include -A -B -C -E -F -H -R -c -h -i -l -n -o -q -r -s -v -w "},
+    {"head", " -c -n "},
+    {"hostname", NULL},
+    {"kill", NULL},
+    {"less", NULL},
+    {"ln", " -f -s "},
+    {"ls", NULL},
+    {"make", ""},
+    {"man", NULL},
+    {"mkdir", " -p "},
+    {"more", NULL},
+    {"mv", " -f -i -n -v "},
+    {"node", ""},
+    {"npm:ci", ""},
+    {"npm:install", " --save-dev -D -g "},
+    {"npm:run", ""},
+    {"npm:test", ""},
+    {"open", NULL},
+    {"pip3:install", " --upgrade -U -r "},
+    {"pip:install", " --upgrade -U -r "},
+    {"ps", " -a -e -f -u -x "},
+    {"pytest", " -q -v -x "},
+    {"python", " -c "},
+    {"python3", " -c "},
+    {"realpath", NULL},
+    {"rm", " -R -f -i -r -v "},
+    {"rmdir", NULL},
+    {"sed", " -E -e -i -n -r "},
+    {"sort", " -k -n -r -t -u "},
+    {"stat", NULL},
+    {"tail", " -F -c -f -n "},
+    {"tee", " -a "},
+    {"touch", NULL},
+    {"tr", " -d -s "},
+    {"tree", NULL},
+    {"uname", NULL},
+    {"uniq", " -c -d -u "},
+    {"wc", NULL},
+    {"which", NULL},
+    {"whoami", NULL},
+};
+
 const char *sig_basename(const char *word)
 {
     const char *slash = strrchr(word, '/');
@@ -295,6 +407,44 @@ static int word_in(const char *list, const char *w)
     needle[n + 1] = ' ';
     needle[n + 2] = '\0';
     return strstr(list, needle) != NULL;
+}
+
+void sig_flags(const char *fine, struct strlist *out)
+{
+    const char *colon = fine ? strchr(fine, ':') : NULL;
+    colon = colon ? strchr(colon + 1, ':') : NULL;
+    if (!colon)
+        return;
+    for (const char *p = colon + 1; *p;) {
+        size_t n = strcspn(p, ",");
+        char *flag = xstrndup(p, n);
+        strlist_push(out, flag);
+        free(flag);
+        p += n + (p[n] == ',');
+    }
+}
+
+static int flags_within(const char *allowed, const char *fine)
+{
+    if (!allowed)
+        return 1;
+    struct strlist flags = STRLIST_INIT;
+    sig_flags(fine, &flags);
+    int rc = 1;
+    for (size_t k = 0; rc && k < flags.n; k++)
+        rc = word_in(allowed, flags.v[k]);
+    strlist_free(&flags);
+    return rc;
+}
+
+int sig_everyday(const char *coarse, const char *fine)
+{
+    if (sig_trivial(coarse))
+        return 1;
+    for (size_t k = 0; k < ARRAY_LEN(everyday); k++)
+        if (strcmp(everyday[k].coarse, coarse) == 0)
+            return flags_within(everyday[k].flags, fine);
+    return 0;
 }
 
 static int takes_value(const char *valopts, const char *w)

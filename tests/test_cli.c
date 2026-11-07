@@ -113,19 +113,19 @@ static void test_capture_and_new(void)
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.err, "");
     result_free(&r);
-    r = CLI("{\"command\": \"cd /x && git status\", \"timestamp\": 1762437180}", "capture");
+    r = CLI("{\"command\": \"cd /x && git gc && ls -la\", \"timestamp\": 1762437180}", "capture");
     CHECK_INT(r.rc, 0);
     result_free(&r);
 
     r = CLI(NULL, "new");
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.out, "COUNT  LAST SEEN         SIGNATURE          EXAMPLE\n"
-                     "    1  2025-11-06 13:53  git:status         git status\n"
+                     "    1  2025-11-06 13:53  git:gc             git gc\n"
                      "    1  2025-11-06 13:52  git:merge:--no-ff  git merge --no-ff main\n");
     result_free(&r);
 
     r = CLI(NULL, "new", "-n", "1");
-    CHECK(strstr(r.out, "git:status") != NULL);
+    CHECK(strstr(r.out, "git:gc") != NULL);
     CHECK(strstr(r.out, "git:merge") == NULL);
     result_free(&r);
 
@@ -147,8 +147,8 @@ static void test_examples(void)
     struct buf cmd = BUF_INIT, json = BUF_INIT;
     test_home_begin();
 
-    /* "grep " then two-byte characters: the 72-byte cut lands inside one. */
-    buf_puts(&cmd, "grep ");
+    /* "pcre " then two-byte characters: the 72-byte cut lands inside one. */
+    buf_puts(&cmd, "pcre ");
     for (int i = 0; i < 60; i++)
         buf_puts(&cmd, "\xc3\xa9");
     buf_printf(&json, "{\"command\": \"%s\"}", cmd.ptr);
@@ -435,15 +435,16 @@ static void test_write_and_why(void)
     result_free(&r);
     r = CLI(merge_entry, "add");
     result_free(&r);
-    r = CLI("{\"command\": \"git push -u origin topic\", \"session_id\": \"s1\"}", "capture");
+    r = CLI("{\"command\": \"git push --force-with-lease origin topic\", \"session_id\": \"s1\"}",
+            "capture");
     result_free(&r);
-    r = CLI("{\"command\": \"git merge --no-ff topic && git status\", \"session_id\": \"s2\"}",
+    r = CLI("{\"command\": \"git merge --no-ff topic && git gc\", \"session_id\": \"s2\"}",
             "capture");
     result_free(&r);
 
     /* The documented signature has left the queue. */
     r = CLI(NULL, "new");
-    CHECK(strstr(r.out, "git:push:-u") != NULL);
+    CHECK(strstr(r.out, "git:push:--force-with-lease") != NULL);
     CHECK(strstr(r.out, "git:merge:--no-ff") == NULL);
     result_free(&r);
 
@@ -465,14 +466,14 @@ static void test_write_and_why(void)
     test_file("reply", drafted);
     r = CLI(NULL, "write", "--session", "s1");
     CHECK_INT(r.rc, 0);
-    CHECK_STR(r.out, "created    git/push-branch  git:push:-u\n");
+    CHECK_STR(r.out, "created    git/push-branch  git:push:--force-with-lease\n");
     result_free(&r);
     r = CLI(NULL, "write");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "git:status") != NULL);
+    CHECK(strstr(r.out, "git:gc") != NULL);
     result_free(&r);
     r = CLI(NULL, "write", "--all");
-    CHECK_STR(r.out, "Nothing to write: every queued signature has an entry.\n");
+    CHECK_STR(r.out, "Nothing to write: the queue is empty.\n");
     result_free(&r);
     r = CLI(NULL, "write", "git:merge:--no-ff");
     CHECK_STR(r.out, "known      git/merge-branch  git:merge:--no-ff\n");

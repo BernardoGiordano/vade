@@ -5,9 +5,9 @@
 #include "logdb.h"
 
 /*
- * The weekly digest: up to three operations agents ran in the last seven days
- * that have an entry and that the user has not run themselves, each with the
- * flag that carries the meaning and two sentences of why.
+ * The weekly digest: of what worth.h finds in the last seven days, up to three
+ * operations that have an entry, each with the flag that carries the meaning
+ * and two sentences of why.
  *
  * The first digest of an ISO week pins its picks in log.db, so the week reads
  * the same however often it is asked for. An entry is picked only once.

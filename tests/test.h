@@ -75,5 +75,6 @@ void suite_digest(void);
 void suite_quiz(void);
 void suite_sync(void);
 void suite_complete(void);
+void suite_worth(void);
 
 #endif

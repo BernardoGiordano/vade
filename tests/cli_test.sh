@@ -68,11 +68,11 @@ ok
 
 # vade-sh ---------------------------------------------------------------------
 
-out=$(VADE_SHELL=/bin/sh "$SHIM" -c 'echo hi; ls -a / >/dev/null')
+out=$(VADE_SHELL=/bin/sh "$SHIM" -c 'echo hi; id -g >/dev/null')
 expect_eq "$out" "hi" "shim passes stdout through"
 set +e; VADE_SHELL=/bin/sh "$SHIM" -c 'exit 7'; rc=$?; set -e
 expect_eq "$rc" 7 "shim passes the exit code through"
-wait_for "ls::-a"
+wait_for "id::-g"
 
 out=$(VADE_SHELL=/bin/bash "$SHIM" -ec 'printf "%s" "$0"' arg0)
 expect_eq "$out" "arg0" "shim keeps positional parameters"
@@ -80,10 +80,10 @@ expect_eq "$out" "arg0" "shim keeps positional parameters"
 out=$(echo 'echo from-stdin' | VADE_SHELL=/bin/sh "$SHIM")
 expect_eq "$out" "from-stdin" "shim without -c reads stdin"
 
-VADE_DISABLE=1 VADE_SHELL=/bin/sh "$SHIM" -c 'uname -m >/dev/null'
+VADE_DISABLE=1 VADE_SHELL=/bin/sh "$SHIM" -c 'id -gn >/dev/null'
 VADE_AGENT=cli-test VADE_SHELL=/bin/sh "$SHIM" -c 'id -u >/dev/null'
 wait_for "id::-u"
-expect_not "$("$VADE" new --all)" "uname" "VADE_DISABLE skips capture"
+expect_not "$("$VADE" new --all)" "id::-g,-n" "VADE_DISABLE skips capture"
 
 # The worker must come from the executable itself, not from what argv[0] claims.
 /bin/bash -c 'exec -a not-a-shell "$1" -c "df -k >/dev/null"' _ "$SHIM"
@@ -357,11 +357,11 @@ expect_has "$("$VADE" run tests in parallel)" "make -j4 test" "the agent's entry
 expect_not "$("$VADE" new --all)" "rsync::" "the session's queue is drained"
 
 # An agent that fails has decided nothing, so the model drafts what the session left.
-printf '{"command": "du -sh .", "session_id": "cs2"}' | "$VADE" capture
+printf '{"command": "dig +short a", "session_id": "cs2"}' | "$VADE" capture
 printf '#!/bin/sh\nexit 1\n' > "$VADE_HOME/claude"
 printf '%s\n' "{\"session_id\":\"cs2\",\"cwd\":\"$VADE_HOME\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"prompt_input_exit\"}" \
     | "$VADE" hook claude-code
-wait_file "$VADE_HOME/authoring.log" "created    du/mirror-tree"
+wait_file "$VADE_HOME/authoring.log" "created    dig/mirror-tree"
 
 # The user's own shell, through the bash snippet in an interactive shell.
 expect_has "$("$VADE" shell-init zsh)" "add-zsh-hook preexec" "shell-init zsh"
@@ -372,8 +372,8 @@ od -An -N1 /dev/zero >/dev/null
 SHELL
     wait_for "od::-A,-N,-n"
 fi
-printf 'tail -n 5 /dev/null\n' | "$VADE" hook shell --exit-code 0 --cwd /tmp
-wait_for "tail::-n"
+printf 'od -c /dev/null\n' | "$VADE" hook shell --exit-code 0 --cwd /tmp
+wait_for "od::-c"
 expect_has "$("$VADE" setup claude-code)" '"PostToolUseFailure": [' "setup claude-code"
 
 # Digest, quiz, sync, completion ------------------------------------------------

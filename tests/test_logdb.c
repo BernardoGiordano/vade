@@ -10,6 +10,13 @@ struct seen {
     int calls;
 };
 
+static int record_failed(const struct queue_item *it, void *ud)
+{
+    struct seen *s = ud;
+    buf_printf(&s->rows, "%s %lld\n", it->fine, it->failed);
+    return 0;
+}
+
 static int record(const struct queue_item *it, void *ud)
 {
     struct seen *s = ud;
@@ -46,7 +53,7 @@ static long long count(sqlite3 *db, const char *sql)
     return n;
 }
 
-static void test_queue_order(void)
+static void test_queue_rows(void)
 {
     sqlite3 *db;
     struct buf err = BUF_INIT;
@@ -60,9 +67,9 @@ static void test_queue_order(void)
 
     struct seen s = {BUF_INIT, 0, 0};
     CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
-    CHECK_STR(buf_str(&s.rows), "ls::-a,-l ls ls 2 5000 [ls -la /x]\n"
-                                "git:merge:--no-ff git:merge git 2 3000 [git merge --no-ff b]\n"
-                                "git:status git:status git 2 3000 [git status]\n");
+    CHECK_STR(buf_str(&s.rows), "git:merge:--no-ff git:merge git 2 3000 [git merge --no-ff b]\n"
+                                "git:status git:status git 2 3000 [git status]\n"
+                                "ls::-a,-l ls ls 2 5000 [ls -la /x]\n");
     CHECK_INT(count(db, "SELECT COUNT(*) FROM captures"), 5);
     CHECK_INT(count(db, "SELECT COUNT(*) FROM invocations"), 6);
     CHECK_INT(count(db, "SELECT exit_code FROM captures WHERE id = 1"), 0);
@@ -168,8 +175,8 @@ static void test_documented_and_session(void)
     CHECK_INT(logdb_documented(db, &sigs, &err), 0);
     struct seen s = {BUF_INIT, 0, 0};
     CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
-    CHECK_STR(buf_str(&s.rows), "git:push git:push git 1 3000 [git push]\n"
-                                "git:merge:--no-ff git:merge git 1 2000 [git merge --no-ff a]\n");
+    CHECK_STR(buf_str(&s.rows), "git:merge:--no-ff git:merge git 1 2000 [git merge --no-ff a]\n"
+                                "git:push git:push git 1 3000 [git push]\n");
     buf_reset(&s.rows);
     CHECK_INT(logdb_queue(db, "s1", record, &s, &err), 0);
     CHECK_STR(buf_str(&s.rows), "git:merge:--no-ff git:merge git 1 2000 [git merge --no-ff a]\n");
@@ -249,14 +256,15 @@ static void test_opened(void)
     buf_free(&err);
 }
 
-static int record_use(const struct agent_use *u, void *ud)
+static int record_use(const struct queue_item *u, void *ud)
 {
-    buf_printf(ud, "%s %s %lld %lld [%s] %d\n", u->fine, u->tool, u->count, u->last_ms, u->example,
-               u->yours);
+    struct buf *b = ud;
+    buf_printf(b, "%s %s %s %lld %lld [%s]\n", u->fine, u->coarse, u->tool, u->count, u->last_ms,
+               u->example);
     return 0;
 }
 
-static int stop_use(const struct agent_use *u, void *ud)
+static int stop_use(const struct queue_item *u, void *ud)
 {
     (void)u;
     (*(int *)ud)++;
@@ -282,15 +290,13 @@ static void test_agent_uses(void)
     insert_agent(db, 50, "claude-code", "git merge --no-ff old", 0); /* before the window */
     insert_agent(db, 100, "claude-code", "git merge --no-ff a", 0);
     insert_agent(db, 200, "claude-code", "git merge --no-ff b", 0);
+    insert_agent(db, 250, "claude-code", "git merge --no-ff broken", 1); /* it failed */
     insert_agent(db, 300, "shim", "jq -r .x", 0);
-    insert_agent(db, 400, "claude-code", "rg -l foo", 0);
-    insert_agent(db, 500, LOGDB_AGENT_USER, "jq -r .y", 0);  /* the user knows this one */
-    insert_agent(db, 500, LOGDB_AGENT_USER, "rg -l bar", 1); /* but failed at this one */
-    insert_agent(db, 600, LOGDB_AGENT_USER, "make -j4", 0);  /* no agent ran this */
+    insert_agent(db, 400, "claude-code", "rg -l foo", 2);   /* it only ever failed */
+    insert_agent(db, 600, LOGDB_AGENT_USER, "make -j4", 0); /* no agent ran this */
     CHECK_INT(logdb_agent_uses(db, 100, record_use, &rows, &err), 0);
-    CHECK_STR(rows.ptr, "git:merge:--no-ff git 2 200 [git merge --no-ff b] 0\n"
-                        "rg::-l rg 1 400 [rg -l foo] 0\n"
-                        "jq::-r jq 1 300 [jq -r .x] 1\n");
+    CHECK_STR(rows.ptr, "git:merge:--no-ff git:merge git 2 200 [git merge --no-ff b]\n"
+                        "jq::-r jq jq 1 300 [jq -r .x]\n");
     int calls = 0;
     CHECK_INT(logdb_agent_uses(db, 0, stop_use, &calls, &err), 0);
     CHECK_INT(calls, 1);
@@ -340,6 +346,30 @@ static void test_digest_storage(void)
     buf_free(&err);
 }
 
+static void record_user_sig(const char *coarse, const char *fine, void *ud)
+{
+    buf_printf(ud, "%s %s\n", coarse, fine);
+}
+
+static void test_user_sigs(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT, rows = BUF_INIT;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    insert_agent(db, 1, LOGDB_AGENT_USER, "jq -r .a", 0);
+    insert_agent(db, 2, LOGDB_AGENT_USER, "jq -r .b", 0);
+    insert_agent(db, 3, LOGDB_AGENT_USER, "tar -xzf a", 2); /* failing proves nothing */
+    insert_agent(db, 4, "claude-code", "rg -l x", 0);       /* an agent's run is not yours */
+    CHECK_INT(logdb_user_sigs(db, record_user_sig, &rows, &err), 0);
+    CHECK_STR(rows.ptr, "jq jq::-r\n");
+    sqlite3_exec(db, "DROP TABLE invocations", NULL, NULL, NULL);
+    CHECK_INT(logdb_user_sigs(db, record_user_sig, &rows, &err), -1);
+    CHECK(strstr(err.ptr, "prepare user signatures") != NULL);
+    sqlite3_close(db);
+    buf_free(&err);
+    buf_free(&rows);
+}
+
 static void test_queue_marks(void)
 {
     sqlite3 *db = NULL;
@@ -351,12 +381,11 @@ static void test_queue_marks(void)
     insert(db, 102, "rsync -a x y");
     insert(db, 103, "cp a b");
 
-    /* A failed draft sinks below everything that has not failed, however often it ran. */
+    /* Failed drafts stay queued, and their count reaches the visitor. */
     CHECK_INT(logdb_draft_failed(db, "jq", &err), 0);
     CHECK_INT(logdb_draft_failed(db, "jq", &err), 0);
-    CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
-    const char *jq = strstr(s.rows.ptr, "jq jq jq");
-    CHECK(jq && strstr(s.rows.ptr, "rsync::-a") < jq && strstr(s.rows.ptr, "cp cp cp") < jq);
+    CHECK_INT(logdb_queue(db, NULL, record_failed, &s, &err), 0);
+    CHECK_STR(s.rows.ptr, "cp 0\njq 2\nrsync::-a 0\n");
     buf_reset(&s.rows);
 
     /* A declined signature leaves the queue, and failures do not bring it back. */
@@ -384,11 +413,12 @@ void suite_logdb(void)
     RUN(test_documented_and_session);
     RUN(test_queue_marks);
     RUN(test_context);
-    RUN(test_queue_order);
+    RUN(test_queue_rows);
     RUN(test_null_fields);
     RUN(test_error_paths);
     RUN(test_schema_version);
     RUN(test_opened);
     RUN(test_agent_uses);
+    RUN(test_user_sigs);
     RUN(test_digest_storage);
 }

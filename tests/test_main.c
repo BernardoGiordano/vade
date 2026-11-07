@@ -145,6 +145,7 @@ int main(int argc, char *argv[])
     suite_author();
     suite_hook();
     suite_mcp();
+    suite_worth();
     suite_digest();
     suite_quiz();
     suite_sync();

@@ -185,16 +185,17 @@ int logdb_documented(sqlite3 *db, const struct strlist *sigs, struct buf *err)
 int logdb_queue(sqlite3 *db, const char *session, queue_fn fn, void *ud, struct buf *err)
 {
     static const char sql[] =
-        "SELECT i.fine, MIN(i.coarse), MIN(i.tool), COUNT(*) AS n, MAX(c.ts) AS last,"
+        "SELECT i.fine, MIN(i.coarse), MIN(i.tool), COUNT(*), MAX(c.ts),"
         "  (SELECT i2.argv FROM invocations i2 JOIN captures c2 ON c2.id = i2.capture_id"
-        "    WHERE i2.fine = i.fine ORDER BY c2.ts DESC, c2.id DESC LIMIT 1)"
+        "    WHERE i2.fine = i.fine ORDER BY c2.ts DESC, c2.id DESC LIMIT 1),"
+        "  COALESCE(MAX(m.failed), 0)"
         " FROM invocations i JOIN captures c ON c.id = i.capture_id"
         " LEFT JOIN queue_marks m ON m.sig = i.fine"
         " WHERE i.fine NOT IN (SELECT sig FROM temp.documented)"
         "   AND m.declined IS NULL"
         "   AND (?1 IS NULL OR c.session_id = ?1)"
         " GROUP BY i.fine"
-        " ORDER BY COALESCE(MAX(m.failed), 0), n DESC, last DESC, i.fine";
+        " ORDER BY i.fine";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
         return fail(db, err, "prepare queue");
@@ -208,6 +209,7 @@ int logdb_queue(sqlite3 *db, const char *session, queue_fn fn, void *ud, struct 
             sqlite3_column_int64(st, 3),
             sqlite3_column_int64(st, 4),
             (const char *)sqlite3_column_text(st, 5),
+            sqlite3_column_int64(st, 6),
         };
         if (fn(&it, ud)) {
             rc = SQLITE_DONE;
@@ -385,18 +387,17 @@ int logdb_context(sqlite3 *db, const char *fine, struct sig_context *c, struct b
     return 0;
 }
 
-int logdb_agent_uses(sqlite3 *db, long long since_ms, agent_use_fn fn, void *ud, struct buf *err)
+int logdb_agent_uses(sqlite3 *db, long long since_ms, queue_fn fn, void *ud, struct buf *err)
 {
     static const char sql[] =
-        "SELECT i.fine, MIN(i.tool), COUNT(*) AS n, MAX(c.ts) AS last,"
+        "SELECT i.fine, MIN(i.coarse), MIN(i.tool), COUNT(*), MAX(c.ts),"
         "  (SELECT i2.argv FROM invocations i2 JOIN captures c2 ON c2.id = i2.capture_id"
-        "    WHERE i2.fine = i.fine AND c2.agent != ?2 ORDER BY c2.ts DESC, c2.id DESC LIMIT 1),"
-        "  EXISTS (SELECT 1 FROM invocations i3 JOIN captures c3 ON c3.id = i3.capture_id"
-        "    WHERE i3.fine = i.fine AND c3.agent = ?2 AND COALESCE(c3.exit_code, 0) = 0)"
+        "    WHERE i2.fine = i.fine AND c2.agent != ?2 AND COALESCE(c2.exit_code, 0) = 0"
+        "    ORDER BY c2.ts DESC, c2.id DESC LIMIT 1)"
         " FROM invocations i JOIN captures c ON c.id = i.capture_id"
-        " WHERE c.ts >= ?1 AND c.agent != ?2"
+        " WHERE c.ts >= ?1 AND c.agent != ?2 AND COALESCE(c.exit_code, 0) = 0"
         " GROUP BY i.fine"
-        " ORDER BY n DESC, last DESC, i.fine";
+        " ORDER BY i.fine";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
         return fail(db, err, "prepare agent uses");
@@ -404,13 +405,14 @@ int logdb_agent_uses(sqlite3 *db, long long since_ms, agent_use_fn fn, void *ud,
     bind_text(st, 2, LOGDB_AGENT_USER);
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        struct agent_use u = {
+        struct queue_item u = {
             col(st, 0),
             col(st, 1),
-            sqlite3_column_int64(st, 2),
+            col(st, 2),
             sqlite3_column_int64(st, 3),
-            col(st, 4),
-            sqlite3_column_int(st, 5),
+            sqlite3_column_int64(st, 4),
+            col(st, 5),
+            0,
         };
         if (fn(&u, ud)) {
             rc = SQLITE_DONE;
@@ -419,6 +421,22 @@ int logdb_agent_uses(sqlite3 *db, long long since_ms, agent_use_fn fn, void *ud,
     }
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : fail(db, err, "read agent uses");
+}
+
+int logdb_user_sigs(sqlite3 *db, user_sig_fn fn, void *ud, struct buf *err)
+{
+    static const char sql[] = "SELECT DISTINCT i.coarse, i.fine"
+                              " FROM invocations i JOIN captures c ON c.id = i.capture_id"
+                              " WHERE c.agent = ?1 AND COALESCE(c.exit_code, 0) = 0";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare user signatures");
+    bind_text(st, 1, LOGDB_AGENT_USER);
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+        fn(col(st, 0), col(st, 1), ud);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "read user signatures");
 }
 
 void digest_picks_add(struct digest_picks *p, const char *id, const char *fine, const char *example,

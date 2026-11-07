@@ -854,22 +854,6 @@ static const char *block_flag(const char *block, const char *coarse, const struc
     return NULL;
 }
 
-/* The flags a fine signature lists: "tshark::-Y,-r" -> -Y, -r. */
-static void signature_flags(const char *fine, struct strlist *out)
-{
-    const char *colon = fine ? strchr(fine, ':') : NULL;
-    colon = colon ? strchr(colon + 1, ':') : NULL;
-    if (!colon)
-        return;
-    for (const char *p = colon + 1; *p;) {
-        size_t n = strcspn(p, ",");
-        char *flag = xstrndup(p, n);
-        strlist_push(out, flag);
-        free(flag);
-        p += n + (p[n] == ',');
-    }
-}
-
 void flag_note_free(struct flag_note *note)
 {
     free(note->flag);
@@ -885,7 +869,7 @@ int entry_flag_note(const char *body, const char *fine, struct flag_note *note)
     memset(note, 0, sizeof *note);
     if (section)
         section_blocks(section, &blocks);
-    signature_flags(fine, &want);
+    sig_flags(fine, &want);
     char *coarse = fine ? entry_sig_coarse(fine) : NULL;
     for (int pass = want.n ? 0 : 1; pass < 2 && !note->flag; pass++) {
         for (size_t k = 0; k < blocks.n && !note->flag; k++) {

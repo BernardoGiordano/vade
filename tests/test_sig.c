@@ -295,9 +295,68 @@ static void test_unwrap(void)
     CHECK_INT(u.next, 0);
 }
 
+static void test_everyday(void)
+{
+    static const struct {
+        const char *coarse, *fine;
+        int want;
+    } cases[] = {
+        {"cd", "cd", 1}, /* every shell builtin */
+        {"echo", "echo::-n", 1},
+        {"ls", "ls::-a,-l", 1}, /* any flags */
+        {"git:status", "git:status:-s", 1},
+        {"cat", "cat", 1},
+        {"cp", "cp", 1}, /* no flags, or only the listed ones */
+        {"cp", "cp::-r", 1},
+        {"git:log", "git:log:--oneline,-n", 1},
+        {"head", "head::-n", 1},
+        {"sed", "sed::-n", 1},
+        {"make", "make", 1},
+        {"cp", "cp::--reflink", 0}, /* a flag outside the row */
+        {"git:log", "git:log:--follow", 0},
+        {"git:log", "git:log:--follow,--oneline", 0},
+        {"git:rebase", "git:rebase:-i", 0},
+        {"make", "make::-j", 0},
+        {"find", "find::-delete,-empty,-type", 0},
+        {"tar", "tar::-f,-x,-z", 0}, /* no row at all */
+        {"tshark", "tshark::-Y,-r", 0},
+        {"git:bisect-start", "git:bisect-start", 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++)
+        CHECK_INT(sig_everyday(cases[k].coarse, cases[k].fine), cases[k].want);
+}
+
+static void test_flags(void)
+{
+    static const struct {
+        const char *fine;
+        const char *want;
+    } cases[] = {
+        {"tshark::-Y,-r", "-Y -r "},
+        {"git:merge:--no-ff", "--no-ff "},
+        {"docker:compose-up:--build,-d", "--build -d "},
+        {"git:status", ""},
+        {"ls", ""},
+        {NULL, ""},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct strlist flags = STRLIST_INIT;
+        struct buf got = BUF_INIT;
+        sig_flags(cases[k].fine, &flags);
+        buf_puts(&got, "");
+        for (size_t m = 0; m < flags.n; m++)
+            buf_printf(&got, "%s ", flags.v[m]);
+        CHECK_STR(got.ptr, cases[k].want);
+        strlist_free(&flags);
+        buf_free(&got);
+    }
+}
+
 void suite_sig(void)
 {
     RUN(test_derive);
+    RUN(test_everyday);
+    RUN(test_flags);
     RUN(test_word_flags);
     RUN(test_embedded);
     RUN(test_flag);
