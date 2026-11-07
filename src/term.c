@@ -434,6 +434,22 @@ void term_table_add(struct term_table *tb, const char *const *row)
         strlist_push(&tb->cells, row[c] ? row[c] : "");
 }
 
+void term_table_title(struct term_table *tb, const char *title)
+{
+    VEC_PUSH(tb->titles, tb->ntitles, tb->captitles, tb->cells.n / tb->cols);
+    strlist_push(&tb->cells, title);
+    for (size_t c = 1; c < tb->cols; c++)
+        strlist_push(&tb->cells, "");
+}
+
+static int is_title(const struct term_table *tb, size_t row)
+{
+    for (size_t k = 0; k < tb->ntitles; k++)
+        if (tb->titles[k] == row)
+            return 1;
+    return 0;
+}
+
 /* Append the first characters of s that fit in w columns, with "..." when it is cut. */
 static void cut(const char *s, int w, struct buf *out)
 {
@@ -459,7 +475,7 @@ void term_table_print(struct term *t, const struct term_table *tb)
     size_t rows = tb->cells.n / tb->cols;
     int w[TERM_COLS] = {0};
     for (size_t r = 0; r < rows; r++)
-        for (size_t c = 0; c + 1 < tb->cols; c++) {
+        for (size_t c = 0; c + 1 < tb->cols && !is_title(tb, r); c++) {
             const char *cell = tb->cells.v[r * tb->cols + c];
             int cw = visible(cell, strlen(cell));
             if (cw > w[c])
@@ -469,6 +485,14 @@ void term_table_print(struct term *t, const struct term_table *tb)
     for (size_t r = 0; r < rows; r++) {
         int head = tb->head && r == 0, col = tb->indent;
         buf_reset(&line);
+        if (is_title(tb, r)) {
+            if (r > 0)
+                buf_putc(&line, '\n');
+            put_styled(t, C_BOLD, tb->cells.v[r * tb->cols], &line);
+            buf_putc(&line, '\n');
+            fputs(line.ptr, t->f);
+            continue;
+        }
         if (t->color && head)
             buf_puts(&line, C_DIM);
         for (int k = 0; k < tb->indent; k++)
@@ -503,4 +527,5 @@ void term_table_print(struct term *t, const struct term_table *tb)
 void term_table_free(struct term_table *tb)
 {
     strlist_free(&tb->cells);
+    free(tb->titles);
 }

@@ -69,7 +69,8 @@ int term_confirm(struct term *t, FILE *in, const char *question);
 
 /*
  * Columns padded to their widest cell, two spaces apart. The last column is
- * never padded, and a terminal cuts it to fit.
+ * never padded, and a terminal cuts it to fit. Titles split the rows into
+ * sections that share one set of columns.
  */
 
 #define TERM_COLS 6
@@ -81,10 +82,16 @@ struct term_table {
     unsigned right;     /* bit k right-aligns column k */
     int cap[TERM_COLS]; /* the widest column k pads to; 0 for no cap */
     struct strlist cells;
+    size_t *titles; /* the rows that hold a title */
+    size_t ntitles, captitles;
 };
 
 void term_table_init(struct term_table *tb, size_t cols);
 void term_table_add(struct term_table *tb, const char *const *row);
+
+/* A title over the rows after it: flush left, after a blank line unless it comes first. */
+void term_table_title(struct term_table *tb, const char *title);
+
 void term_table_print(struct term *t, const struct term_table *tb);
 void term_table_free(struct term_table *tb);
 

@@ -1720,6 +1720,21 @@ static void test_completion_command(void)
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.out, "");
     result_free(&r);
+
+    /* vade help completes the commands it can describe, hidden ones left out. */
+    r = CLI(NULL, "__complete", "commands");
+    CHECK(strncmp(r.out, "--full\n--raw\nwhy\n", 17) == 0);
+    CHECK(strstr(r.out, "\nhelp\n") != NULL);
+    CHECK(strstr(r.out, "\nmcp\n") != NULL);
+    CHECK(strstr(r.out, "__") == NULL);
+    result_free(&r);
+    r = CLI(NULL, "completion", "zsh");
+    CHECK(strstr(r.out, "help)\n    printf '%s\\n' --all\n") != NULL);
+    CHECK(strstr(r.out, " __complete commands\n") != NULL);
+    CHECK(strstr(r.out, "--full)\n") != NULL);
+    CHECK(strstr(r.out, "hook)\n    printf '%s\\n' claude-code shell --no-agent --exit-code --cwd "
+                        "--session\n") != NULL);
+    result_free(&r);
     test_home_end();
 }
 
@@ -1744,6 +1759,227 @@ static void test_shell_init_digest(void)
     test_home_end();
 }
 
+static void test_help(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+
+    /* Plumbing waits for --all. */
+    r = CLI(NULL, "help");
+    CHECK(strstr(r.out, "\nbuild the knowledge base:\n  init [<git-url>]") != NULL);
+    CHECK(strstr(r.out, "  write [<signature>...]  draft entries") != NULL);
+    CHECK(strstr(r.out, "\nenvironment:\n  VADE_HOME") != NULL);
+    CHECK(strstr(r.out, "plumbing:") == NULL);
+    CHECK(strstr(r.out, "\n  capture ") == NULL);
+    CHECK(strstr(r.out, "vade help --all adds plumbing.\n") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "help", "--all");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "\nplumbing:\n  capture ") != NULL);
+    CHECK(strstr(r.out, "\n  hook claude-code ") != NULL);
+    CHECK(strstr(r.out, "__") == NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "write", "--help");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "usage: vade write [-n N | --all] [--session ID] [--project] [--dry-run] "
+                     "[<signature>...]\n"
+                     "\n"
+                     "draft entries for the queue, a session or signatures\n"
+                     "\n"
+                     "  -n N          store up to N entries (default 1)\n"
+                     "  --all         draft for the whole queue\n"
+                     "  --session ID  draft for what one agent session ran\n"
+                     "  --project     store drafts in the project knowledge base\n"
+                     "  --dry-run     show what the queue would draft, and call no model\n");
+    CHECK_STR(r.err, "");
+    result_free(&r);
+    r = CLI(NULL, "index", "-h");
+    CHECK_STR(r.out, "usage: vade index\n\nrebuild index.tsv after editing entries by hand\n");
+    result_free(&r);
+
+    /* Every command a person can name answers --help, the same as vade help names it. */
+    for (size_t k = 0; cli_command(k); k++) {
+        const struct cli_command *c = cli_command(k);
+        if (!c->name || c->group == CLI_HIDDEN || strcmp(c->name, "--") == 0)
+            continue;
+        struct buf want = BUF_INIT;
+        buf_printf(&want, "usage: vade %.*s\n", (int)strcspn(c->usage, "\n"), c->usage);
+        r = cli(NULL, (const char *const[]){"vade", c->name, "--help", NULL});
+        struct result named = cli(NULL, (const char *const[]){"vade", "help", c->name, NULL});
+        if (r.rc != 0 || strncmp(r.out, want.ptr, want.len) != 0 || strcmp(r.err, "") != 0)
+            test_fail(__FILE__, __LINE__, "%s --help: rc %d out '%s' err '%s'", c->name, r.rc,
+                      r.out, r.err);
+        CHECK_STR(named.out, r.out);
+        result_free(&r);
+        result_free(&named);
+        buf_free(&want);
+    }
+
+    /* -h and --help spell help, and hand it the command. */
+    r = CLI(NULL, "-h", "sync");
+    CHECK_STR(r.out, "usage: vade sync\n\ncommit what changed, pull, and push to your remote\n");
+    result_free(&r);
+    r = CLI(NULL, "--help", "--all");
+    CHECK(strstr(r.out, "\nplumbing:\n") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "--help", "nope");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade help [<command>]\n       vade help --all\n");
+    result_free(&r);
+    r = CLI(NULL, "help", "__complete");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "No entry matches 'help __complete'.\n");
+    result_free(&r);
+    r = CLI(NULL, "help", "--all", "write");
+    CHECK_INT(r.rc, 2);
+    result_free(&r);
+
+    /* Only right after the command: later, --help belongs to the command line. */
+    r = CLI(NULL, "sig", "git", "--help");
+    CHECK_INT(r.rc, 0);
+    CHECK(strncmp(r.out, "git --help\n", 11) == 0);
+    result_free(&r);
+
+    /* After --, --help is the query. */
+    r = CLI(NULL, "--", "--help");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "No entry matches '--help'.\n");
+    result_free(&r);
+    r = CLI(NULL, "--full");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade --full <query>\n");
+    result_free(&r);
+    r = CLI(NULL, "");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade <query>\n");
+    result_free(&r);
+    test_home_end();
+}
+
+/*
+ * The argv one usage form of c gives, with flag f set and every other option
+ * left out. Fails the test for an option the form shows and c does not list.
+ * Returns 1 when the form shows f.
+ */
+static int form_argv(const struct cli_command *c, const char *form, size_t n,
+                     const struct cli_flag *f, struct strlist *argv)
+{
+    int shown = 0;
+    size_t k = strcspn(form, " \n");
+    strlist_push(argv, "vade");
+    strlist_push(argv, c->name);
+    if (k > n || strncmp(form, c->name, k) != 0 || c->name[k])
+        test_fail(__FILE__, __LINE__, "%s: form '%.*s' names another command", c->name, (int)n,
+                  form);
+    while (k < n) {
+        if (form[k] == ' ') {
+            k++;
+            continue;
+        }
+        int group = form[k] == '[';
+        const char *end = group ? memchr(form + k, ']', n - k) : NULL;
+        size_t len = group && end ? (size_t)(end - form - k) + 1 : strcspn(form + k, " ");
+        if (len > n - k)
+            len = n - k;
+        char *el = xstrndup(form + k + group, len - 2 * (size_t)group);
+        k += len;
+        if (el[0] == '<' || el[0] == '\'') {
+            if (!group)
+                strlist_push(argv, "x");
+            free(el);
+            continue;
+        }
+        if (el[0] != '-') {
+            el[strcspn(el, "|")] = '\0';
+            strlist_push(argv, el);
+            free(el);
+            continue;
+        }
+
+        /* Options, one an alternative: -n N | --all. */
+        for (char *alt = el; alt;) {
+            char *bar = strstr(alt, " | ");
+            if (bar)
+                *bar = '\0';
+            char *arg = strchr(alt, ' ');
+            if (arg)
+                *arg++ = '\0';
+            const struct cli_flag *g = NULL;
+            for (size_t j = 0; j < CLI_FLAGS && c->flags[j].name; j++)
+                if (strcmp(c->flags[j].name, alt) == 0)
+                    g = &c->flags[j];
+            if (!g || (arg ? !g->arg || strcmp(arg, g->arg) != 0 : g->arg != NULL))
+                test_fail(__FILE__, __LINE__, "%s: '%s%s%s' is not in its flags", c->name, alt,
+                          arg ? " " : "", arg ? arg : "");
+            if (f && g == f) {
+                shown = 1;
+                strlist_push(argv, f->name);
+                if (f->arg)
+                    strlist_push(argv, strcmp(f->arg, "N") == 0 ? "1" : "x");
+            } else if (!group) {
+                strlist_push(argv, alt);
+            }
+            alt = bar ? bar + 3 : NULL;
+        }
+        free(el);
+    }
+    return shown;
+}
+
+/* Every listed option is shown in a usage form, and its command accepts that form. */
+static void test_command_table(void)
+{
+    test_home_begin();
+    struct buf cfg = BUF_INIT;
+    buf_printf(&cfg, "claude = \"%s/no-claude\"\n", getenv("VADE_HOME"));
+    test_file("config.toml", cfg.ptr);
+    setenv("CLAUDE_CONFIG_DIR", "cc", 1);
+    setenv("VADE_DISABLE", "1", 1);
+
+    for (size_t k = 0; cli_command(k); k++) {
+        const struct cli_command *c = cli_command(k);
+        if (c->group != CLI_HIDDEN && (!c->usage || !c->summary))
+            test_fail(__FILE__, __LINE__, "%s: no usage or summary", c->name ? c->name : "query");
+        if (!c->name || !c->usage)
+            continue;
+        for (const char *p = c->usage; *p;) {
+            size_t n = strcspn(p, "\n");
+            struct strlist argv = STRLIST_INIT;
+            form_argv(c, p, n, NULL, &argv);
+            strlist_free(&argv);
+            p += n + (p[n] == '\n');
+        }
+        for (size_t j = 0; j < CLI_FLAGS && c->flags[j].name; j++) {
+            const struct cli_flag *f = &c->flags[j];
+            int shown = 0;
+            for (const char *p = c->usage; *p;) {
+                size_t n = strcspn(p, "\n");
+                struct strlist argv = STRLIST_INIT;
+                if (form_argv(c, p, n, f, &argv) && !shown) {
+                    shown = 1;
+                    VEC_PUSH(argv.v, argv.n, argv.cap, NULL);
+                    struct result r = cli("sample-value\n", (const char *const *)argv.v);
+                    if ((r.rc == 2 && strcmp(c->name, "hook") != 0) || strstr(r.err, "usage:") ||
+                        strstr(r.err, "argument '"))
+                        test_fail(__FILE__, __LINE__, "%s %s: rc %d err '%s'", c->name, f->name,
+                                  r.rc, r.err);
+                    result_free(&r);
+                }
+                strlist_free(&argv);
+                p += n + (p[n] == '\n');
+            }
+            if (!shown)
+                test_fail(__FILE__, __LINE__, "%s %s: in no usage form", c->name, f->name);
+        }
+    }
+    unsetenv("VADE_DISABLE");
+    unsetenv("CLAUDE_CONFIG_DIR");
+    buf_free(&cfg);
+    test_home_end();
+}
+
 void suite_cli(void)
 {
     RUN(test_redact_command);
@@ -1753,6 +1989,8 @@ void suite_cli(void)
     RUN(test_write_and_why);
     RUN(test_ignored);
     RUN(test_help_version);
+    RUN(test_help);
+    RUN(test_command_table);
     RUN(test_sig);
     RUN(test_capture_and_new);
     RUN(test_examples);
