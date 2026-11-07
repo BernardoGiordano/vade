@@ -13,7 +13,7 @@ static const struct {
     {"digest", "--once", NULL},
     {"quiz", "-n", NULL},
     {"init", "--project", NULL},
-    {"write", "-n --all --session --project", "sigs"},
+    {"write", "-n --all --session --project --dry-run", "sigs"},
     {"add", "--project", NULL},
     {"index", "", NULL},
     {"sync", "", NULL},

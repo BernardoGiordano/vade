@@ -1272,6 +1272,53 @@ static void test_write_passes_a_bad_draft(void)
     test_home_end();
 }
 
+static void test_write_dry_run(void)
+{
+    const char *home = test_home_begin();
+    struct buf cfg = BUF_INIT;
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    chmod(test_file("model", "#!/bin/sh\necho called >> \"$VADE_HOME/calls\"\necho NONE\n"), 0755);
+    buf_printf(&cfg, "model = \"exec:'%s/model'\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    buf_free(&cfg);
+
+    r = CLI(NULL, "write", "--dry-run");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "Nothing to write: the queue is empty.\n");
+    result_free(&r);
+
+    for (int k = 0; k < 2; k++) {
+        r = CLI("{\"command\": \"jq .a\", \"session_id\": \"s1\"}", "capture");
+        result_free(&r);
+    }
+    r = CLI("{\"command\": \"rsync -a x y\", \"session_id\": \"s2\"}", "capture");
+    result_free(&r);
+
+    /* The rows a run would draft, ranked as vade new ranks them, and no model call. */
+    r = CLI(NULL, "write", "--dry-run");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "COUNT") != NULL && strstr(r.out, "REASON") != NULL);
+    CHECK(strstr(r.out, "new command  jq") != NULL);
+    CHECK(strstr(r.out, "rsync") == NULL);
+    CHECK_STR(r.err, "");
+    result_free(&r);
+    r = CLI(NULL, "write", "--all", "--dry-run");
+    CHECK(strstr(r.out, "jq") != NULL && strstr(r.out, "rsync::-a") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "write", "--dry-run", "--session", "s2");
+    CHECK(strstr(r.out, "rsync::-a") != NULL && strstr(r.out, "jq") == NULL);
+    result_free(&r);
+    CHECK(access("calls", F_OK) != 0);
+
+    r = CLI(NULL, "write", "--dry-run", "jq");
+    CHECK_INT(r.rc, 2);
+    CHECK(strstr(r.err, "--dry-run shows what the queue would draft") != NULL);
+    result_free(&r);
+    CHECK(access("calls", F_OK) != 0);
+    test_home_end();
+}
+
 /* A capture one hour ago, in the digest's window. */
 static void capture_recent(const char *agent, const char *command, int code)
 {
@@ -1719,6 +1766,7 @@ void suite_cli(void)
     RUN(test_add_never_replaces);
     RUN(test_write_session_routes);
     RUN(test_write_passes_a_bad_draft);
+    RUN(test_write_dry_run);
     RUN(test_digest_command);
     RUN(test_quiz_command);
     RUN(test_lookup_marks_opened);

@@ -12,7 +12,7 @@ static void test_script(void)
         {"bash", "done < <(_vade_words \"$cmd\")"},
         {"zsh", "compdef _vade vade\n"},
         {"zsh", "compadd -- $cands"},
-        {"zsh", "write)\n    printf '%s\\n' -n --all --session --project\n"
+        {"zsh", "write)\n    printf '%s\\n' -n --all --session --project --dry-run\n"
                 "    '/opt/my vade' __complete sigs\n"},
         {"bash", "--)\n    '/opt/my vade' __complete ids\n"},
         {"bash", "shell-init)\n    printf '%s\\n' zsh bash\n"},

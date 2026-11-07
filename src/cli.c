@@ -55,8 +55,9 @@ static const char usage[] =
     "build the knowledge base:\n"
     "  init [<git-url>]          start a knowledge base in $VADE_HOME/kb, or clone yours\n"
     "  init --project            start one in .vade/kb for the current project\n"
-    "  write [-n N | --all] [--session ID] [--project] [<signature>...]\n"
-    "                            draft entries for the queue, a session, or named signatures\n"
+    "  write [-n N | --all] [--session ID] [--project] [--dry-run] [<signature>...]\n"
+    "                            draft entries for the queue, a session, or named signatures;\n"
+    "                            --dry-run shows what the queue would draft\n"
     "  add [--project] [<file>]  store an entry written elsewhere, read from stdin by default\n"
     "  index                     rebuild index.tsv after editing entries by hand\n"
     "  sync                      commit what changed, pull, and push to your remote\n"
@@ -117,6 +118,31 @@ static void add_count(const char *agent, long long count, long long last_ms, voi
     *(long long *)ud += count;
 }
 
+/* The first limit rows of a queue, or all when limit is 0, with the reason each ranks there. */
+static void queue_table(const struct worth_list *rows, size_t limit, struct term *out)
+{
+    size_t shown = limit && limit < rows->n ? limit : rows->n;
+    struct term_table tb;
+    term_table_init(&tb, 5);
+    tb.head = 1;
+    tb.right = 1;
+    tb.cap[3] = SIG_WIDTH_MAX;
+    term_table_add(&tb,
+                   (const char *const[]){"COUNT", "LAST SEEN", "REASON", "SIGNATURE", "EXAMPLE"});
+    for (size_t k = 0; k < shown; k++) {
+        char when[32], count[24];
+        struct buf ex = BUF_INIT;
+        format_time(rows->v[k].last_ms, when, sizeof when);
+        snprintf(count, sizeof count, "%lld", rows->v[k].count);
+        one_line(rows->v[k].example, EXAMPLE_MAX, &ex);
+        term_table_add(&tb, (const char *const[]){count, when, worth_reason(rows->v[k].level),
+                                                  rows->v[k].fine, buf_str(&ex)});
+        buf_free(&ex);
+    }
+    term_table_print(out, &tb);
+    term_table_free(&tb);
+}
+
 static int cmd_new(int argc, char *const argv[], struct term *out, struct term *err)
 {
     struct worth_list rows = {NULL, 0, 0};
@@ -165,28 +191,8 @@ static int cmd_new(int argc, char *const argv[], struct term *out, struct term *
                   "Nothing queued: vade has captured %lld command%s, and each has an entry, was "
                   "declined or is not worth one.",
                   captured, captured == 1 ? "" : "s");
-    if (rc == 0 && rows.n > 0) {
-        size_t shown = limit && limit < rows.n ? limit : rows.n;
-        struct term_table tb;
-        term_table_init(&tb, 5);
-        tb.head = 1;
-        tb.right = 1;
-        tb.cap[3] = SIG_WIDTH_MAX;
-        term_table_add(
-            &tb, (const char *const[]){"COUNT", "LAST SEEN", "REASON", "SIGNATURE", "EXAMPLE"});
-        for (size_t k = 0; k < shown; k++) {
-            char when[32], count[24];
-            struct buf ex = BUF_INIT;
-            format_time(rows.v[k].last_ms, when, sizeof when);
-            snprintf(count, sizeof count, "%lld", rows.v[k].count);
-            one_line(rows.v[k].example, EXAMPLE_MAX, &ex);
-            term_table_add(&tb, (const char *const[]){count, when, worth_reason(rows.v[k].level),
-                                                      rows.v[k].fine, buf_str(&ex)});
-            buf_free(&ex);
-        }
-        term_table_print(out, &tb);
-        term_table_free(&tb);
-    }
+    if (rc == 0 && rows.n > 0)
+        queue_table(&rows, limit, out);
     worth_list_free(&rows);
     buf_free(&e);
     return rc == 0 ? 0 : 1;
@@ -808,16 +814,37 @@ static int cmd_why(int argc, char *const argv[], struct term *out, struct term *
 
 /* vade write --------------------------------------------------------------- */
 
+/* The run a dry run stands for, and how far it goes. */
+static void dry_run_hint(int argc, char *const argv[], size_t want, struct term *out)
+{
+    struct buf cmd = BUF_INIT, what = BUF_INIT;
+    buf_puts(&cmd, "vade");
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--dry-run") != 0)
+            buf_printf(&cmd, " %s", argv[i]);
+    if (want)
+        buf_printf(&what, "drafts in this order until %zu %s stored", want,
+                   want == 1 ? "is" : "are");
+    else
+        buf_puts(&what, "drafts each in this order");
+    buf_printf(&what, "; %d bad drafts in a row end the run", AUTHOR_STRIKES);
+    term_hint(out, cmd.ptr, what.ptr);
+    buf_free(&cmd);
+    buf_free(&what);
+}
+
 static int cmd_write(int argc, char *const argv[], struct term *out, struct term *err)
 {
     struct strlist sigs = STRLIST_INIT;
     const char *session = NULL;
     size_t limit = 1;
-    int project = 0, all = 0;
+    int project = 0, all = 0, dry = 0;
     for (int i = 2; i < argc; i++) {
         char *end;
         if (strcmp(argv[i], "--all") == 0) {
             all = 1;
+        } else if (strcmp(argv[i], "--dry-run") == 0) {
+            dry = 1;
         } else if (strcmp(argv[i], "--project") == 0) {
             project = 1;
         } else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
@@ -837,6 +864,11 @@ static int cmd_write(int argc, char *const argv[], struct term *out, struct term
             strlist_free(&sigs);
             return 2;
         }
+    }
+    if (dry && sigs.n) {
+        term_say(err, "--dry-run shows what the queue would draft; name no signatures");
+        strlist_free(&sigs);
+        return 2;
     }
     if (all || (session && limit == 1))
         limit = 0;
@@ -863,8 +895,8 @@ static int cmd_write(int argc, char *const argv[], struct term *out, struct term
         rc = 1;
     }
     size_t want = 0;
+    struct worth_list queue = {NULL, 0, 0};
     if (rc == 0 && sigs.n == 0) {
-        struct worth_list queue = {NULL, 0, 0};
         want = limit;
         if ((session ? worth_session(db, &c.kbs, session, &queue, &e)
                      : worth_queue(db, &c.kbs, &queue, &e)) != 0) {
@@ -872,17 +904,20 @@ static int cmd_write(int argc, char *const argv[], struct term *out, struct term
             rc = 1;
         }
         worth_sigs(&queue, &sigs);
-        worth_list_free(&queue);
         if (rc == 0 && sigs.n == 0)
             term_line(out, "Nothing to write: the queue is empty.");
     }
 
-    if (rc == 0 && sigs.n > 0) {
+    if (rc == 0 && dry && sigs.n > 0) {
+        queue_table(&queue, want, out);
+        dry_run_hint(argc, argv, want, out);
+    } else if (rc == 0 && sigs.n > 0) {
         struct author a;
         ctx_author(&c, target, &a);
         a.route = route;
         rc = author_write(&a, db, &sigs, want, out, err) == 0 ? 0 : 1;
     }
+    worth_list_free(&queue);
     sqlite3_close(db);
     ctx_close(&c);
     strlist_free(&sigs);

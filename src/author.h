@@ -75,10 +75,15 @@ void author_report(const struct author_result *r, const char *label, struct term
 int author_signature(struct author *a, const struct sig_context *c, struct author_result *r,
                      struct buf *err);
 
+/* Bad drafts in a row that end a write run. The model is likely misconfigured by then. */
+#define AUTHOR_STRIKES 3
+
 /*
  * Draft sigs in order until limit of them are stored, or all when limit is 0.
- * A bad draft is reported and sinks in the queue, and the walk goes on; a
- * model that cannot answer ends it. Returns -1 when anything failed.
+ * Each draft says on err what it drafts first. A bad draft is reported and
+ * sinks in the queue, and the walk goes on until AUTHOR_STRIKES of them come
+ * in a row. A model that cannot answer ends it at once. Returns -1 when
+ * anything failed.
  */
 int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit,
                  struct term *out, struct term *err);

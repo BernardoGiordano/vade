@@ -502,6 +502,40 @@ static char *session_end(const char *session, int agent, int *rc)
     return test_slurp(path);
 }
 
+/* Session end runs the queue through author_write, so a model that answers wrongly stops it too. */
+static void test_session_end_bounds_bad_drafts(void)
+{
+    const char *home = test_home_begin();
+    struct buf cfg = BUF_INIT, kbroot = BUF_INIT, err = BUF_INIT;
+    int rc;
+    buf_printf(&kbroot, "%s/kb", home);
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    CHECK_INT(kb_git_init(kbroot.ptr, &err), 0);
+    chmod(test_file("model", "#!/bin/sh\ncat > /dev/null\necho called >> \"$VADE_HOME/calls\"\n"
+                             "echo NONE\n"),
+          0755);
+    buf_printf(&cfg, "model = \"exec:'%s/model'\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    capture_into_log("jq .a", "s1");
+    capture_into_log("rsync -a x y", "s1");
+    capture_into_log("tshark -r c", "s1");
+    capture_into_log("ffmpeg -i a b", "s1");
+    capture_into_log("openssl rand 8", "s1");
+
+    char *log = session_end("s1", 0, &rc);
+    CHECK_INT(rc, -1);
+    CHECK(strstr(log, "vade: drafting 1 of 5  ") != NULL);
+    CHECK(strstr(log, "vade: stopped after 3 bad drafts in a row") != NULL);
+    free(log);
+    char *calls = test_slurp("calls");
+    CHECK_STR(calls, "called\ncalled\ncalled\n");
+    free(calls);
+    buf_free(&cfg);
+    buf_free(&kbroot);
+    buf_free(&err);
+    test_home_end();
+}
+
 static void test_session_end(void)
 {
     const char *home = test_home_begin();
@@ -798,6 +832,7 @@ void suite_hook(void)
     RUN(test_claude_merge);
     RUN(test_agent_prompt);
     RUN(test_session_end);
+    RUN(test_session_end_bounds_bad_drafts);
     RUN(test_session_end_agent_decides);
     RUN(test_session_end_project);
 }

@@ -869,6 +869,9 @@ static void test_write_walks_past_bad_drafts(void)
 
     /* The limit counts what got stored, so the bad draft does not use it up. */
     CHECK_INT(author_write(&e.a, db, &sigs, 1, &out.t, &err.t), -1);
+    CHECK(strstr(memlog_read(&err), "vade: drafting 1 of 1  jq .a\n") != NULL);
+    CHECK(strstr(memlog_read(&err), "vade: drafting 1 of 1  rsync -a x y\n") != NULL);
+    CHECK(strstr(memlog_read(&err), "stopped") == NULL);
     CHECK(strstr(memlog_read(&out), "created    rsync/slug                    rsync::-a") != NULL);
     CHECK(strstr(memlog_read(&out), "tshark") == NULL);
     CHECK(strstr(memlog_read(&err), "vade: jq: the model's reply is not an entry") != NULL);
@@ -917,6 +920,86 @@ static void test_write_walks_past_bad_drafts(void)
     strlist_free(&sigs);
     buf_free(&b);
     env_close(&e);
+}
+
+/* Log cmd and add its signature to sigs. */
+static void log_sig(sqlite3 *db, long long ts, const char *cmd, struct strlist *sigs)
+{
+    struct analysis an;
+    analyze(cmd, &an);
+    strlist_push(sigs, an.inv[0].fine);
+    analysis_free(&an);
+    log_command(db, ts, cmd);
+}
+
+static void test_write_stops_after_strikes(void)
+{
+    static const char *const commands[] = {"jq .a",         "rsync -a x y",   "tshark -r c",
+                                           "ffmpeg -i a b", "openssl rand 8", "socat - x"};
+    static const struct {
+        const char *replies; /* g for an entry, b for a bad draft, one per model call */
+        size_t sigs;
+        size_t limit;
+        int calls;
+        int stopped;
+        const char *progress; /* the last progress line */
+    } cases[] = {
+        {"bbbbbb", 6, 1, 3, 1, "vade: drafting 1 of 1  tshark -r c\n"},
+        {"bbbbbb", 6, 0, 3, 1, "vade: drafting 1 of 4  tshark -r c\n"},
+        {"bbgbbg", 6, 0, 6, 0, "vade: drafting 2 of 2  socat - x\n"},
+        {"bbb", 3, 0, 3, 0, "vade: drafting 1 of 1  tshark -r c\n"},
+        {"gbbg", 4, 2, 4, 0, "vade: drafting 2 of 2  ffmpeg -i a b\n"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct env e;
+        struct memlog out, err;
+        struct strlist sigs = STRLIST_INIT;
+        struct buf b = BUF_INIT;
+        sqlite3 *db = NULL;
+        env_open(&e, 1);
+        CHECK_INT(logdb_open(":memory:", &db, &b), 0);
+        for (size_t n = 0; n < cases[k].sigs; n++)
+            log_sig(db, (long long)n + 1, commands[n], &sigs);
+        test_file("replies", cases[k].replies);
+        test_file("reply", "---\nid: x/slug\ntools: [x]\n---\n" FOUR_SECTIONS("G.", "C"));
+        set_model(&e, "cat > /dev/null; echo called >> calls; n=$(wc -l < calls | tr -d ' '); "
+                      "if [ \"$(cut -c$n replies)\" = g ]; then cat reply; else echo NONE; fi");
+        memlog_open(&out);
+        memlog_open(&err);
+        author_write(&e.a, db, &sigs, cases[k].limit, &out.t, &err.t);
+        const char *log = memlog_read(&err);
+        char *calls = test_slurp("calls");
+        int ncalls = 0;
+        for (const char *c = calls; c && *c; c++)
+            ncalls += *c == '\n';
+        const char *last = log, *p;
+        while ((p = strstr(last + 1, "vade: drafting ")) != NULL)
+            last = p;
+        int stopped = strstr(log, "vade: stopped after 3 bad drafts in a row") != NULL;
+        if (ncalls != cases[k].calls || stopped != cases[k].stopped ||
+            strncmp(last, cases[k].progress, strlen(cases[k].progress)) != 0)
+            test_fail(__FILE__, __LINE__, "case %zu: %d calls, stopped %d, log '%s'", k, ncalls,
+                      stopped, log);
+        free(calls);
+
+        /* A signature an entry lists costs no draft, so it says nothing is drafting. */
+        if (k == ARRAY_LEN(cases) - 1) {
+            struct strlist known = STRLIST_INIT;
+            strlist_push(&known, sigs.v[0]);
+            memlog_close(&err);
+            memlog_open(&err);
+            CHECK_INT(author_write(&e.a, db, &known, 0, &out.t, &err.t), 0);
+            CHECK(strstr(memlog_read(&out), "known      jq/slug") != NULL);
+            CHECK(strstr(memlog_read(&err), "drafting") == NULL);
+            strlist_free(&known);
+        }
+        memlog_close(&out);
+        memlog_close(&err);
+        sqlite3_close(db);
+        strlist_free(&sigs);
+        buf_free(&b);
+        env_close(&e);
+    }
 }
 
 static void test_write_bad_draft_kinds(void)
@@ -1174,6 +1257,7 @@ void suite_author(void)
     RUN(test_intake_project_stays_out_of_global);
     RUN(test_intake_write_failures);
     RUN(test_write_walks_past_bad_drafts);
+    RUN(test_write_stops_after_strikes);
     RUN(test_write_bad_draft_kinds);
     RUN(test_reply);
 }

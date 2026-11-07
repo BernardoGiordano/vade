@@ -167,9 +167,11 @@ git rebase -i --autosquash <base>
 ENTRY
 printf 'model = "exec:cat > %s/prompt; cat %s/reply"\n' "$VADE_HOME" "$VADE_HOME" \
     > "$VADE_HOME/config.toml"
-expect_eq "$("$VADE" write git:rebase:--autosquash,-i)" \
+expect_eq "$("$VADE" write git:rebase:--autosquash,-i 2>"$VADE_HOME/write.err")" \
     "created    git/rebase-autosquash         git:rebase:--autosquash,-i" \
     "write a named signature"
+expect_eq "$(cat "$VADE_HOME/write.err")" "vade: drafting 1 of 1  git rebase -i --autosquash main" \
+    "write says what it drafts"
 expect_has "$(cat "$VADE_HOME/prompt")" "Signature: git:rebase:--autosquash,-i" "prompt names it"
 expect_has "$(git -C "$VADE_HOME/kb" log --format=%s)" "vade: add git/rebase-autosquash" \
     "write commits"

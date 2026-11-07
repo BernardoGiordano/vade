@@ -10,6 +10,7 @@
 
 #define ALIASES_MAX 8
 #define ALIAS_LEN   80
+#define EXAMPLE_MAX 72
 
 const char author_create_system[] =
     "You write entries for vade, a personal handbook of shell operations. An entry\n"
@@ -921,10 +922,31 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
     return rc;
 }
 
+/*
+ * Say what drafts now. A signature an entry lists costs no draft, so it gets
+ * no line. The count is the entry this draft would be, out of the most the run
+ * can store with left signatures still to try.
+ */
+static void say_drafting(const struct author *a, const struct sig_context *c, size_t stored,
+                         size_t limit, size_t left, struct term *t)
+{
+    struct view v;
+    kbset_view(a->kbs, &v);
+    int known = lookup_sig(&v, c->fine) != NULL;
+    view_free(&v);
+    if (known || !a->model)
+        return;
+    size_t most = limit && limit - stored < left ? limit - stored : left;
+    struct buf ex = BUF_INIT;
+    one_line(c->nexamples ? c->examples[0].text : c->fine, EXAMPLE_MAX, &ex);
+    term_say(t, "drafting %zu of %zu  %s", stored + 1, stored + most, ex.ptr);
+    buf_free(&ex);
+}
+
 int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit,
                  struct term *out, struct term *err)
 {
-    int rc = 0, stop = 0;
+    int rc = 0, stop = 0, strikes = 0;
     size_t stored = 0;
     for (size_t k = 0; !stop && k < sigs->n && (!limit || stored < limit); k++) {
         struct sig_context sc;
@@ -939,9 +961,11 @@ int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size
             rc = -1;
             stop = 1;
         } else {
+            say_drafting(a, &sc, stored, limit, sigs->n - k, err);
             if (author_signature(a, &sc, &r, &e) == 0) {
                 author_report(&r, sigs->v[k], out, err);
                 stored++;
+                strikes = 0;
             } else {
                 /* The message may quote the model, and this can be a log file. */
                 entry_scrub(e.ptr, &clean);
@@ -952,6 +976,14 @@ int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size
                     stop = 1;
                 else if (logdb_draft_failed(db, sigs->v[k], &e) != 0)
                     term_say(err, "%s", e.ptr);
+                if (r.bad_draft && ++strikes == AUTHOR_STRIKES && k + 1 < sigs->n) {
+                    term_say(err,
+                             "stopped after %d bad drafts in a row; the model may be "
+                             "misconfigured",
+                             AUTHOR_STRIKES);
+                    term_hint(err, "vade doctor", "shows which model drafts entries");
+                    stop = 1;
+                }
             }
             author_result_free(&r);
             sig_context_free(&sc);
