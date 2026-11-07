@@ -12,8 +12,6 @@
  * nothing in it is committed anywhere.
  */
 
-#define LOGDB_SCHEMA_VERSION 2
-
 /* The agent name of commands typed at the user's own shell. */
 #define LOGDB_AGENT_USER "user"
 
@@ -36,7 +34,7 @@ struct queue_item {
     const char *example;
 };
 
-/* Open or create the log at path, migrating the schema. ":memory:" works. */
+/* Open or create the log at path. ":memory:" works. */
 int logdb_open(const char *path, sqlite3 **out, struct buf *err);
 
 int logdb_insert(sqlite3 *db, const struct log_row *row, const struct analysis *a, struct buf *err);

@@ -188,7 +188,14 @@ static void test_error_paths(void)
     sqlite3 *db;
     struct buf err = BUF_INIT;
     capture_open(&db, &err);
-    sqlite3_exec(db, "DROP TABLE invocations", NULL, NULL, NULL);
+
+    /* A view named invocations opens cleanly, then refuses writes and the queue's query. */
+    sqlite3_exec(db,
+                 "DROP TABLE invocations; CREATE TABLE elsewhere (fine, coarse);"
+                 " CREATE INDEX invocations_fine ON elsewhere (fine);"
+                 " CREATE INDEX invocations_coarse ON elsewhere (coarse);"
+                 " CREATE VIEW invocations AS SELECT 1 AS x",
+                 NULL, NULL, NULL);
     sqlite3_close(db);
     r = CLI("{\"command\": \"ls\"}", "capture");
     CHECK_INT(r.rc, 1);
@@ -492,7 +499,7 @@ static void test_write_and_why(void)
     result_free(&r);
     r = CLI(NULL, "write", "-n", "5");
     CHECK_INT(r.rc, 1);
-    CHECK(strstr(r.err, "vade: tar: the model's reply is not an entry") != NULL);
+    CHECK(strstr(r.err, "vade: tar::-f,-x,-z: the model's reply is not an entry") != NULL);
     result_free(&r);
 
     const struct {

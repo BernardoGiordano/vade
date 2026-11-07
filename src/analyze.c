@@ -38,6 +38,8 @@ static const char *const skip_words[] = {"!",  "do",   "done",  "elif",  "else",
 static const char *const skip_headers[] = {"case", "for", "function", "select"};
 
 static char *analyze_rec(const char *src, int depth, struct analysis *out);
+static void invocations(struct pass *p, const struct seg *s, size_t from, size_t to, int depth,
+                        struct analysis *out);
 
 static int in_list(const char *const *list, size_t n, const char *w)
 {
@@ -220,25 +222,59 @@ static void nested(struct pass *p, const struct seg *s, size_t from, size_t to, 
     buf_free(&joined);
 }
 
-static void invocations(struct pass *p, const struct seg *s, int depth, struct analysis *out)
+/* Analyze the commands the tool in argv runs from its options, as in find -exec. */
+static void embedded(struct pass *p, const struct seg *s, const char *const *argv, size_t base,
+                     size_t argc, int depth, struct analysis *out)
 {
-    size_t base = s->nassign, argc = s->n - s->nassign;
+    size_t *spans = NULL, n = 0, cap = 0, start, end;
+    if (depth + 1 >= MAX_DEPTH)
+        return;
+
+    /* An inner script rewrites its words, so argv is read in full before the first one runs. */
+    for (size_t at = 1; sig_embedded(argv, argc, at, &start, &end); at = end + 1) {
+        VEC_PUSH(spans, n, cap, base + start);
+        VEC_PUSH(spans, n, cap, base + end);
+    }
+    for (size_t k = 0; k + 1 < n; k += 2)
+        invocations(p, s, spans[k], spans[k + 1], depth + 1, out);
+    free(spans);
+}
+
+/* Move the invocation added last to position at. */
+static void list_first(struct analysis *out, size_t at)
+{
+    if (out->ninv <= at + 1)
+        return;
+    struct invocation last = out->inv[out->ninv - 1];
+    memmove(out->inv + at + 1, out->inv + at, (out->ninv - 1 - at) * sizeof last);
+    out->inv[at] = last;
+}
+
+static void invocations(struct pass *p, const struct seg *s, size_t from, size_t to, int depth,
+                        struct analysis *out)
+{
+    size_t argc = to - from;
     if (argc == 0)
         return;
     const char **argv = xreallocarray(NULL, argc, sizeof *argv);
     for (size_t k = 0; k < argc; k++)
-        argv[k] = word(p, s->w[base + k]);
+        argv[k] = word(p, s->w[from + k]);
 
     size_t k = 0;
     for (int guard = 0; k < argc && guard < MAX_UNWRAP; guard++) {
         struct unwrap u;
         sig_unwrap(argv + k, argc - k, &u);
-        if (u.self_end)
-            emit(p, s, base + k, base + k + u.self_end, out);
+        if (u.self_end) {
+            /* Inner scripts go first so the tool's own text carries their redaction. */
+            size_t at = out->ninv;
+            embedded(p, s, argv + k, from + k, u.self_end, depth, out);
+            emit(p, s, from + k, from + k + u.self_end, out);
+            list_first(out, at);
+        }
         if (u.next == 0 || k + u.next >= argc)
             break;
         if (u.script) {
-            nested(p, s, base + k + u.next, base + k + u.script_end, depth, out);
+            nested(p, s, from + k + u.next, from + k + u.script_end, depth, out);
             break;
         }
         k += u.next;
@@ -280,7 +316,7 @@ static char *analyze_rec(const char *src, int depth, struct analysis *out)
     parse(&p);
     redact_words(&p);
     for (size_t k = 0; k < p.nsegs; k++)
-        invocations(&p, &p.segs[k], depth, out);
+        invocations(&p, &p.segs[k], p.segs[k].nassign, p.segs[k].n, depth, out);
     char *result = render(&p);
 
     for (size_t k = 0; k < p.nsegs; k++)

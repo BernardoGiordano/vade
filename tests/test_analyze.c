@@ -31,7 +31,7 @@ static void test_commands(void)
          "git:status npm:test"},
         {"ssh -i k.pem box 'tcpdump -i eth0 -w - | gzip' > cap.gz",
          "ssh -i k.pem box 'tcpdump -i eth0 -w - | gzip' > cap.gz", "ssh::-i tcpdump::-i,-w gzip"},
-        {"ssh box ls -la", "ssh box ls -la", "ssh ls::-la"},
+        {"ssh box ls -la", "ssh box ls -la", "ssh ls::-a,-l"},
         {"if git diff --quiet; then echo same; fi", "if git diff --quiet; then echo same; fi",
          "git:diff:--quiet echo"},
         {"for f in a b; do gzip $f; done", "for f in a b; do gzip $f; done", "gzip"},
@@ -53,6 +53,20 @@ static void test_commands(void)
         {"( cd x; make )", "( cd x; make )", "cd make"},
         {"git log > out.txt 2>&1", "git log > out.txt 2>&1", "git:log"},
         {"mysql -uroot -psecret db", "mysql -uroot -p<redacted> db", "mysql::-p,-u"},
+        {"rtk git status && rtk ls -la", "rtk git status && rtk ls -la", "git:status ls::-a,-l"},
+        {"env FOO=1 rtk git log -5", "env FOO=1 rtk git log -5", "git:log:-n"},
+        {"rtk read a.txt --head-lines 5", "rtk read a.txt --head-lines 5", "read::--head-lines"},
+        {"rtk gain", "rtk gain", "rtk:gain"},
+        {"find . -name x -exec grep -l y {} \\;", "find . -name x -exec grep -l y {} \\;",
+         "find::-exec,-name grep::-l"},
+        {"find . -exec sudo rm -f {} +", "find . -exec sudo rm -f {} +", "find::-exec rm::-f"},
+        {"find . -exec ls {} \\; -exec wc -l {} \\;", "find . -exec ls {} \\; -exec wc -l {} \\;",
+         "find::-exec ls wc::-l"},
+        {"find . -exec sh -c 'curl -u me:pw x' _ {} \\;",
+         "find . -exec sh -c 'curl -u me:<redacted> x' _ {} \\;", "find::-exec curl::-u"},
+        {"find . -exec find . -exec find . -exec find . -exec ls \\;",
+         "find . -exec find . -exec find . -exec find . -exec ls \\;",
+         "find::-exec find::-exec find::-exec find::-exec"},
         {"", "", ""},
         {"   \n", "", ""},
     };
@@ -77,6 +91,8 @@ static void test_dropped(void)
         "git credential fill",
         "printf 'host=x' | git-credential-osxkeychain get",
         "ssh box 'vault kv get secret/x'",
+        "rtk pass show github",
+        "find . -exec pass show {} \\;",
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct analysis a;
@@ -98,6 +114,13 @@ static void test_invocation_text(void)
     CHECK_STR(a.inv[0].coarse, "make");
     CHECK_STR(a.inv[1].text, "git pull");
     CHECK_STR(a.inv[1].coarse, "git:pull");
+    analysis_free(&a);
+
+    analyze("find . -exec sh -c 'curl -u me:pw x' _ {} \\;", &a);
+    CHECK_INT(a.ninv, 2);
+    CHECK_STR(a.inv[0].coarse, "find");
+    CHECK_STR(a.inv[0].text, "find . -exec sh -c 'curl -u me:<redacted> x' _ {} \\;");
+    CHECK_STR(a.inv[1].coarse, "curl");
     analysis_free(&a);
 }
 

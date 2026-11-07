@@ -22,36 +22,98 @@ static void test_derive(void)
         {"git merge --no-ff main", "git:merge", "git:merge:--no-ff"},
         {"tshark -r cap.pcap -Y http.host", "tshark", "tshark::-Y,-r"},
         {"docker compose up -d --build", "docker:compose-up", "docker:compose-up:--build,-d"},
-        {"docker compose -f x.yml up", "docker:compose-up", "docker:compose-up:-f"},
-        {"docker -H tcp://h ps -a", "docker:ps", "docker:ps:-H,-a"},
-        {"git -C /x pull --rebase", "git:pull", "git:pull:--rebase,-C"},
         {"git stash pop", "git:stash-pop", "git:stash-pop"},
         {"git remote -v", "git:remote", "git:remote:-v"},
-        {"git --version", "git", "git::--version"},
         {"/usr/bin/git status", "git:status", "git:status"},
         {"git", "git", "git"},
         {"git Merge", "git", "git"},
         {"git -- status", "git", "git"},
-        {"aws s3 cp a b --region x", "aws:s3-cp", "aws:s3-cp:--region"},
-        {"aws --profile p s3 ls", "aws:s3-ls", "aws:s3-ls:--profile"},
         {"gcloud compute instances list", "gcloud:compute-instances-list",
          "gcloud:compute-instances-list"},
         {"gcloud run deploy svc", "gcloud:run-deploy", "gcloud:run-deploy"},
         {"cargo +nightly build --release", "cargo:build", "cargo:build:--release"},
-        {"kubectl -n prod get pods", "kubectl:get", "kubectl:get:-n"},
         {"gh pr create --fill", "gh:pr-create", "gh:pr-create:--fill"},
         {"gh api repos/x/y", "gh:api", "gh:api"},
         {"brew services start x", "brew:services-start", "brew:services-start"},
         {"npm run build", "npm:run", "npm:run"},
-        {"ls -la", "ls", "ls::-la"},
-        {"ls -l -a -l", "ls", "ls::-a,-l"},
-        {"head -n5 f", "head", "head::-n"},
-        {"head -5 f", "head", "head::-5"},
-        {"find . -print0 -maxdepth 2", "find", "find::-maxdepth,-print0"},
         {"curl --data=x --data=y", "curl", "curl::--data"},
         {"grep -- -v file", "grep", "grep"},
         {"mysql -uroot -pX -hdb", "mysql", "mysql::-h,-p,-u"},
         {"psql --host=db -Upostgres", "psql", "psql::--host,-U"},
+
+        /* Bundles split into their letters. */
+        {"ls -la", "ls", "ls::-a,-l"},
+        {"ls -al", "ls", "ls::-a,-l"},
+        {"ls -l -a -l", "ls", "ls::-a,-l"},
+        {"rm -fr x", "rm", "rm::-f,-r"},
+        {"ssh -vvv h", "ssh", "ssh::-v"},
+        {"wget -qO- u", "wget", "wget::-O,-q"},
+        {"sort -rnk2 f", "sort", "sort::-k,-n,-r"},
+        {"cut -d: -f1 f", "cut", "cut::-d,-f"},
+        {"lsof -nP -iTCP:80", "lsof", "lsof::-P,-i,-n"},
+        {"xargs -0n1", "xargs", "xargs::-0,-n"},
+        {"tar -xzf a", "tar", "tar::-f,-x,-z"},
+        {"tar xzf a", "tar", "tar::-f,-x,-z"},
+        {"tar xzf a -C b", "tar", "tar::-C,-f,-x,-z"},
+        {"tar a-b", "tar", "tar"},
+        {"tar abcdefghi", "tar", "tar"},
+        {"ps aux", "ps", "ps::-a,-u,-x"},
+        {"ps 123", "ps", "ps"},
+
+        /* Single-dash names stay whole. */
+        {"find . -print0 -maxdepth 2", "find", "find::-maxdepth,-print0"},
+        {"go test -run x -v", "go:test", "go:test:-run,-v"},
+        {"terraform plan -out=x", "terraform:plan", "terraform:plan:-out"},
+        {"gcc -Wall -O2 -o a a.c", "gcc", "gcc::-O,-Wall,-o"},
+        {"foo -version", "foo", "foo::-version"},
+        {"foo -Wno-x", "foo", "foo::-Wno-x"},
+        {"foo -print0", "foo", "foo::-print0"},
+        {"foo -std=c11", "foo", "foo::-std"},
+        {"foo -foo_bar", "foo", "foo::-foo_bar"},
+        {"foo -abcdefghi", "foo", "foo::-abcdefghi"},
+
+        /* Counts fold into the flag that also spells them. */
+        {"head -5 f", "head", "head::-n"},
+        {"head -20 f", "head", "head::-n"},
+        {"head -n5 f", "head", "head::-n"},
+        {"head -n 5 f", "head", "head::-n"},
+        {"tail -5f f", "tail", "tail::-f,-n"},
+        {"git log -5", "git:log", "git:log:-n"},
+        {"git log -10", "git:log", "git:log:-n"},
+        {"git log -10 --oneline", "git:log", "git:log:--oneline,-n"},
+        {"git format-patch -3", "git:format-patch", "git:format-patch:--max-count"},
+        {"grep -3 x f", "grep", "grep::-C"},
+        {"kill -9 1", "kill", "kill::-9"},
+        {"ssh -4 h", "ssh", "ssh::-4"},
+
+        /* Global options leave the operation unchanged. */
+        {"git -C /x status", "git:status", "git:status"},
+        {"git -C /x pull --rebase", "git:pull", "git:pull:--rebase"},
+        {"git --no-pager -c a=b --git-dir=/x log --oneline", "git:log", "git:log:--oneline"},
+        {"git -p log -p", "git:log", "git:log:-p"},
+        {"git --version", "git", "git::--version"},
+        {"git -C /x --version", "git", "git::--version"},
+        {"git -C", "git", "git"},
+        {"docker -H tcp://h ps -a", "docker:ps", "docker:ps:-a"},
+        {"docker --debug ps", "docker:ps", "docker:ps"},
+        {"docker compose -f x.yml up", "docker:compose-up", "docker:compose-up"},
+        {"apt-get -y install x", "apt-get:install", "apt-get:install:-y"},
+        {"apt-get install -y x", "apt-get:install", "apt-get:install:-y"},
+        {"aws --profile p s3 ls", "aws:s3-ls", "aws:s3-ls"},
+        {"aws s3 cp a b --region x", "aws:s3-cp", "aws:s3-cp"},
+        {"aws s3 cp a b --region=x --dryrun", "aws:s3-cp", "aws:s3-cp:--dryrun"},
+        {"kubectl -n prod get pods", "kubectl:get", "kubectl:get"},
+        {"kubectl get pods -n prod", "kubectl:get", "kubectl:get"},
+        {"kubectl get pods -An", "kubectl:get", "kubectl:get:-A"},
+        {"kubectl -nprod get pods", "kubectl:get", "kubectl:get"},
+        {"kubectl get pods -nkube-system", "kubectl:get", "kubectl:get"},
+
+        /* A command find runs is not part of find's own signature. */
+        {"find . -name x -exec grep -l y {} ; -print", "find", "find::-exec,-name,-print"},
+        {"find . -exec rm {} + -type f", "find", "find::-exec,-type"},
+        {"fd -e py -x wc -l", "fd", "fd::-e,-x"},
+
+        {"rtk gain --history", "rtk:gain", "rtk:gain:--history"},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         char storage[256];
@@ -69,6 +131,59 @@ static void test_derive(void)
     sig_derive(NULL, 0, &s);
     CHECK_STR(s.fine, "");
     sig_free(&s);
+}
+
+static void test_word_flags(void)
+{
+    static const struct {
+        const char *coarse, *word, *want;
+    } cases[] = {
+        {"tar", "-xzf", "-x -z -f"}, {"head", "-5", "-n"},       {"git:log", "-5", "-n"},
+        {"git:status", "-5", "-5"},  {"find", "-name", "-name"}, {"mysql", "-uroot", "-u"},
+        {"ls", "--all", "--all"},    {"ls", "--all=x", "--all"}, {"ls", "plain", ""},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct strlist got = STRLIST_INIT;
+        struct buf joined = BUF_INIT;
+        sig_word_flags(cases[k].coarse, cases[k].word, &got);
+        for (size_t m = 0; m < got.n; m++)
+            buf_printf(&joined, "%s%s", m ? " " : "", got.v[m]);
+        CHECK_STR(buf_str(&joined), cases[k].want);
+        buf_free(&joined);
+        strlist_free(&got);
+    }
+}
+
+static void test_embedded(void)
+{
+    static const struct {
+        const char *cmd;
+        size_t from, start, end;
+        int found;
+    } cases[] = {
+        {"find . -name x -exec grep -l y {} ; -print", 1, 5, 9, 1},
+        {"find . -name x -exec grep -l y {} ; -print", 10, 0, 0, 0},
+        {"find . -exec rm {} +", 1, 3, 5, 1},
+        {"find . -exec expr 1 + 2 ;", 1, 3, 7, 1},
+        {"find . -execdir ls", 1, 3, 4, 1},
+        {"find . -exec ; -ok ls ;", 1, 5, 6, 1},
+        {"find . -exec", 1, 0, 0, 0},
+        {"find . -exec {} ;", 1, 0, 0, 0},
+        {"fd x -x wc -l", 1, 3, 5, 1},
+        {"git status", 1, 0, 0, 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        char storage[256];
+        const char *argv[16];
+        size_t start = 0, end = 0;
+        size_t argc = split(cases[k].cmd, storage, sizeof storage, argv, 16);
+        int found = sig_embedded(argv, argc, cases[k].from, &start, &end);
+        if (found != cases[k].found || (found && (start != cases[k].start || end != cases[k].end)))
+            test_fail(__FILE__, __LINE__, "%s: got found %d start %zu end %zu", cases[k].cmd, found,
+                      start, end);
+    }
+    size_t start, end;
+    CHECK(!sig_embedded(NULL, 0, 1, &start, &end));
 }
 
 static void test_flag(void)
@@ -153,6 +268,16 @@ static void test_unwrap(void)
         {"eval echo hi", 0, 1, 1, 3},
         {"watch -n 1 kubectl get pods", 3, 3, 1, 6},
         {"git status", 2, 2, 0, 0},
+        {"rtk git status", 0, 1, 0, 0},
+        {"rtk -v git status", 0, 2, 0, 0},
+        {"rtk gain --history", 3, 3, 0, 0},
+        {"rtk -v gain", 3, 3, 0, 0},
+        {"rtk --help", 2, 2, 0, 0},
+        {"rtk", 1, 1, 0, 0},
+        {"rtk err cargo build", 0, 2, 0, 0},
+        {"rtk proxy git status", 0, 2, 0, 0},
+        {"rtk run git status", 0, 2, 0, 0},
+        {"rtk run -c x", 4, 4, 0, 0},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         char storage[256];
@@ -173,6 +298,8 @@ static void test_unwrap(void)
 void suite_sig(void)
 {
     RUN(test_derive);
+    RUN(test_word_flags);
+    RUN(test_embedded);
     RUN(test_flag);
     RUN(test_words);
     RUN(test_unwrap);

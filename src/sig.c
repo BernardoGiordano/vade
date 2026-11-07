@@ -13,7 +13,7 @@
  */
 struct spec {
     const char *path;
-    const char *valopts; /* options at this level that take a separate value */
+    const char *valopts; /* options at this level that take a value; they never count as flags */
     const char *nested;
     int depth;
 };
@@ -73,6 +73,7 @@ static const struct spec specs[] = {
     {"pnpm", " -C --dir -F --filter ", "", 1},
     {"podman", " -c --connection --url ", " container image machine network pod system volume ", 1},
     {"poetry", " -C --directory -P --project ", " cache env self source ", 1},
+    {"rtk", "", "", 1},
     {"rustup", "", " component override self target toolchain ", 1},
     {"snap", "", "", 1},
     {"svn", "", "", 1},
@@ -94,43 +95,119 @@ struct runner {
     const char *valopts;
     int npos;        /* positional words between the options and the inner command */
     int transparent; /* the runner is not an invocation of its own */
+    const char *own; /* words that make it a command of its own instead of a runner */
 };
 
+static const char rtk_own[] =
+    " cc-economics config deps discover format gain help hook hook-audit init json learn lint "
+    "llm-proxy log methods pipe pipeline plugins recall rewrite session smart tasks telemetry "
+    "trust untrust verify ";
+
 static const struct runner runners[] = {
-    {"builtin", "", 0, 1},
-    {"bundle exec", "", 0, 0},
-    {"bunx", "", 0, 1},
-    {"caffeinate", " -t -w ", 0, 1},
-    {"command", "", 0, 1},
-    {"doas", " -u -C ", 0, 1},
-    {"env", " -u -C -S --unset --chdir --split-string ", 0, 1},
-    {"exec", " -a ", 0, 1},
-    {"nice", " -n --adjustment ", 0, 1},
-    {"nohup", "", 0, 1},
-    {"npm exec", " -p --package -w --workspace ", 0, 0},
-    {"npx", " -p --package ", 0, 1},
-    {"pipenv run", "", 0, 0},
-    {"pnpm dlx", "", 0, 0},
-    {"pnpm exec", "", 0, 0},
-    {"pnpx", "", 0, 1},
-    {"poetry run", "", 0, 0},
-    {"stdbuf", " -i -o -e ", 0, 1},
-    {"sudo", " -u -g -U -C -D -h -p -r -t -T -R ", 0, 1},
-    {"time", " -f -o --format --output ", 0, 1},
-    {"timeout", " -s -k --signal --kill-after ", 1, 0},
+    {"builtin", "", 0, 1, ""},
+    {"bundle exec", "", 0, 0, ""},
+    {"bunx", "", 0, 1, ""},
+    {"caffeinate", " -t -w ", 0, 1, ""},
+    {"command", "", 0, 1, " -v -V "},
+    {"doas", " -u -C ", 0, 1, ""},
+    {"env", " -u -C -S --unset --chdir --split-string ", 0, 1, ""},
+    {"exec", " -a ", 0, 1, ""},
+    {"nice", " -n --adjustment ", 0, 1, ""},
+    {"nohup", "", 0, 1, ""},
+    {"npm exec", " -p --package -w --workspace ", 0, 0, ""},
+    {"npx", " -p --package ", 0, 1, ""},
+    {"pipenv run", "", 0, 0, ""},
+    {"pnpm dlx", "", 0, 0, ""},
+    {"pnpm exec", "", 0, 0, ""},
+    {"pnpx", "", 0, 1, ""},
+    {"poetry run", "", 0, 0, ""},
+    {"rtk", "", 0, 1, rtk_own},
+    {"rtk bypass", "", 0, 1, ""},
+    {"rtk err", "", 0, 1, ""},
+    {"rtk proxy", "", 0, 1, ""},
+    {"rtk run", " --shell ", 0, 1, " -c --command "},
+    {"rtk summary", "", 0, 1, ""},
+    {"rtk test", "", 0, 1, ""},
+    {"stdbuf", " -i -o -e ", 0, 1, ""},
+    {"sudo", " -u -g -U -C -D -h -p -r -t -T -R ", 0, 1, ""},
+    {"time", " -f -o --format --output ", 0, 1, ""},
+    {"timeout", " -s -k --signal --kill-after ", 1, 0, ""},
     {"uv run", " --with --python -p --project --directory --package --extra --group --env-file ", 0,
-     0},
-    {"uvx", " --from --with --python -p ", 0, 1},
+     0, ""},
+    {"uvx", " --from --with --python -p ", 0, 1, ""},
     {"xargs",
      " -a -d -E -I -L -n -P -s --arg-file --delimiter --eof --replace --max-lines --max-args "
      "--max-procs --max-chars ",
-     0, 0},
+     0, 0, ""},
 };
 
 /* Tools whose short options take attached values, as in mysql -uroot or psql -hdb. */
 static const char *const attached_tools[] = {
     "mariadb",   "mysql",   "mysqladmin", "mysqldump", "mysqlimport",
     "mysqlshow", "pg_dump", "pg_restore", "psql",
+};
+
+/* Tools whose single-dash words are names, not bundled letters: find -name, go test -run. */
+static const char *const dash_name_tools[] = {
+    "7z",           "ant",        "c++",    "cc",        "clang",        "clang++",
+    "clang-format", "clang-tidy", "consul", "convert",   "ffmpeg",       "ffplay",
+    "ffprobe",      "find",       "g++",    "gcc",       "gfind",        "go",
+    "gofmt",        "gs",         "hadoop", "hdfs",      "identify",     "install_name_tool",
+    "ip",           "java",       "javac",  "kotlinc",   "ld",           "lipo",
+    "magick",       "mogrify",    "mvn",    "mvnd",      "networksetup", "nmap",
+    "nomad",        "openssl",    "packer", "plutil",    "rustc",        "sox",
+    "sqlite3",      "swiftc",     "tc",     "terraform", "tofu",         "vault",
+    "xcodebuild",   "xcrun",
+};
+
+/* Single-dash words that are names for every tool. */
+static const char dash_names[] = " -debug -force -help -quiet -usage -verbose -version ";
+
+/* Tools whose first word is a bundle even without its dash: tar xzf, ps aux. */
+static const char *const bare_bundle_tools[] = {"ps", "tar"};
+
+/* The longest word read as a bundle, and the longest with a value attached: -rnA5, not -print0. */
+#define MAX_BUNDLE       8
+#define MAX_BUNDLE_VALUE 3
+
+/* Where -N is a count that another flag also spells: head -5 means head -n 5. */
+struct count {
+    const char *coarse;
+    const char *flag;
+};
+
+static const struct count counts[] = {
+    {"egrep", "-C"},   {"fgrep", "-C"},        {"git:format-patch", "--max-count"},
+    {"git:log", "-n"}, {"git:rev-list", "-n"}, {"grep", "-C"},
+    {"head", "-n"},    {"tail", "-n"},
+};
+
+/* Options at a spec's level that take no value and leave the operation unchanged. */
+struct switches {
+    const char *path;
+    const char *opts;
+};
+
+static const struct switches global_switches[] = {
+    {"docker", " -D --debug --tls --tlsverify "},
+    {"git", " -P -p --bare --no-advice --no-lazy-fetch --no-optional-locks --no-pager "
+            "--no-replace-objects --paginate "},
+};
+
+/* Tools whose top-level value options mean the same after the subcommand: kubectl get pods -n x. */
+static const char *const ambient_tools[] = {"aws", "az", "gcloud", "gh", "helm", "kubectl"};
+
+/* Options that run a command given as the words after them, up to a terminator. */
+struct embed {
+    const char *tool;
+    const char *opts;
+};
+
+static const struct embed embeds[] = {
+    {"fd", " -X -x --exec --exec-batch "},
+    {"fdfind", " -X -x --exec --exec-batch "},
+    {"find", " -exec -execdir -ok -okdir "},
+    {"gfind", " -exec -execdir -ok -okdir "},
 };
 
 static const char *const shells[] = {"bash", "dash", "fish", "ksh", "mksh", "sh", "zsh"};
@@ -250,21 +327,162 @@ static int cmp_str(const void *a, const void *b)
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+static int tool_listed(const char *const *tools, size_t n, const char *tool)
+{
+    for (size_t k = 0; k < n; k++)
+        if (strcmp(tools[k], tool) == 0)
+            return 1;
+    return 0;
+}
+
+/*
+ * How many leading letters of w are flags: all of them in -la, -qO- and -rnA5,
+ * the first in -iTCP:80, whose other letters are a value. 0 when w is a name,
+ * as in -Wno-x and -print0.
+ */
+static size_t bundle_len(const char *w)
+{
+    size_t n = 0;
+    while (isalpha((unsigned char)w[n + 1]))
+        n++;
+    char c = w[n + 1];
+    if (n == 0 || n > MAX_BUNDLE || c == '=' || c == '_')
+        return 0;
+    if (c == '\0' || (c == '-' && w[n + 2] == '\0'))
+        return n;
+    if (c == '-')
+        return 0;
+    if (isdigit((unsigned char)c))
+        return n <= MAX_BUNDLE_VALUE ? n : 0;
+    return 1;
+}
+
+/* Add the flags in a word such as -la, -5 or -5f. name is the word's flag as sig_flag reads it. */
+static void split_bundle(const char *coarse, const char *word, const char *name,
+                         struct strlist *out)
+{
+    size_t digits = strspn(word + 1, "0123456789");
+    if (digits) {
+        const char *spelled = name;
+        for (size_t k = 0; k < ARRAY_LEN(counts); k++)
+            if (strcmp(counts[k].coarse, coarse) == 0)
+                spelled = counts[k].flag;
+        strlist_add(out, spelled);
+    }
+    const char *w = word + digits;
+    size_t n = bundle_len(w);
+    if (n == 0 && digits == 0)
+        strlist_add(out, name);
+    for (size_t k = 0; k < n; k++) {
+        char flag[3] = {'-', w[k + 1], '\0'};
+        strlist_add(out, flag);
+    }
+}
+
+void sig_word_flags(const char *coarse, const char *word, struct strlist *out)
+{
+    char name[64];
+    if (!sig_flag(word, name, sizeof name))
+        return;
+    char *tool = xstrndup(coarse, strcspn(coarse, ":"));
+    if (word[1] == '-' || word_in(dash_names, word) ||
+        tool_listed(dash_name_tools, ARRAY_LEN(dash_name_tools), tool)) {
+        strlist_add(out, name);
+    } else if (tool_listed(attached_tools, ARRAY_LEN(attached_tools), tool)) {
+        name[2] = '\0';
+        strlist_add(out, name);
+    } else {
+        split_bundle(coarse, word, name, out);
+    }
+    free(tool);
+}
+
+static const struct embed *embed_find(const char *tool)
+{
+    for (size_t k = 0; k < ARRAY_LEN(embeds); k++)
+        if (strcmp(embeds[k].tool, tool) == 0)
+            return &embeds[k];
+    return NULL;
+}
+
+/* Index of the word that ends the command starting at j, or argc. */
+static size_t embed_end(const char *const *argv, size_t argc, size_t j)
+{
+    for (; j < argc; j++)
+        if (strcmp(argv[j], ";") == 0 ||
+            (strcmp(argv[j], "+") == 0 && strcmp(argv[j - 1], "{}") == 0))
+            return j;
+    return argc;
+}
+
+int sig_embedded(const char *const *argv, size_t argc, size_t from, size_t *start, size_t *end)
+{
+    const struct embed *em = argc ? embed_find(sig_basename(argv[0])) : NULL;
+    for (size_t k = from; em && k + 1 < argc; k++) {
+        if (!word_in(em->opts, argv[k]))
+            continue;
+        *start = k + 1;
+        *end = embed_end(argv, argc, k + 1);
+        if (*end > *start && strcmp(argv[*start], "{}") != 0)
+            return 1;
+        k = *end;
+    }
+    return 0;
+}
+
+/* Whether option word w at the level of sp leaves the operation unchanged. */
+static int global_option(const struct spec *sp, const char *w)
+{
+    char f[64];
+    const char attached[3] = {w[0], w[1], '\0'};
+    if (!sig_flag(w, f, sizeof f))
+        return 0;
+    if (word_in(sp->valopts, f) || word_in(sp->valopts, attached))
+        return 1;
+    for (size_t k = 0; k < ARRAY_LEN(global_switches); k++)
+        if (strcmp(global_switches[k].path, sp->path) == 0)
+            return word_in(global_switches[k].opts, f);
+    return 0;
+}
+
+/* Add word as a bundle when tool writes its first word without the dash. */
+static int add_bare_bundle(const char *tool, const char *coarse, const char *word,
+                           struct strlist *flags)
+{
+    char dashed[MAX_BUNDLE + 2];
+    size_t n = strlen(word);
+    if (!tool_listed(bare_bundle_tools, ARRAY_LEN(bare_bundle_tools), tool) || n == 0 ||
+        n > MAX_BUNDLE)
+        return 0;
+    for (size_t k = 0; k < n; k++)
+        if (!isalpha((unsigned char)word[k]))
+            return 0;
+    dashed[0] = '-';
+    memcpy(dashed + 1, word, n + 1);
+    sig_word_flags(coarse, dashed, flags);
+    return 1;
+}
+
 void sig_derive(const char *const *argv, size_t argc, struct sig *out)
 {
     static const struct spec nested = {"", "", "", 1};
     const char *tool = argc ? sig_basename(argv[0]) : "";
     struct buf sub = BUF_INIT, path = BUF_INIT;
+    unsigned char *skip = xcalloc(argc + 1, 1);
     buf_puts(&path, tool);
 
     const struct spec *sp = spec_find(path.ptr);
+    const struct spec *root = sp;
     int remaining = sp ? sp->depth : 0;
     for (size_t j = 1; sp && remaining > 0 && j < argc;) {
         const char *w = argv[j];
         if (strcmp(w, "--") == 0)
             break;
         if (is_option(w)) {
-            j += takes_value(sp->valopts, w) ? 2 : 1;
+            skip[j] = (unsigned char)global_option(sp, w);
+            j++;
+            if (takes_value(sp->valopts, w) && j < argc)
+                skip[j++] = 1;
             continue;
         }
         if (w[0] == '+' && sub.len == 0) {
@@ -290,41 +508,47 @@ void sig_derive(const char *const *argv, size_t argc, struct sig *out)
         }
     }
 
-    int attached = 0;
-    for (size_t k = 0; k < ARRAY_LEN(attached_tools) && !attached; k++)
-        attached = strcmp(tool, attached_tools[k]) == 0;
-
-    char **flags = NULL;
-    size_t nflags = 0, capflags = 0;
-    for (size_t k = 1; k < argc && strcmp(argv[k], "--") != 0; k++) {
-        char f[64];
-        if (!sig_flag(argv[k], f, sizeof f))
-            continue;
-        if (attached && f[1] != '-')
-            f[2] = '\0';
-        int dup = 0;
-        for (size_t m = 0; m < nflags && !dup; m++)
-            dup = strcmp(flags[m], f) == 0;
-        if (!dup)
-            VEC_PUSH(flags, nflags, capflags, xstrdup(f));
-    }
-    if (nflags > 1)
-        qsort(flags, nflags, sizeof *flags, cmp_str);
-
     struct buf coarse = BUF_INIT, fine = BUF_INIT;
     buf_puts(&coarse, tool);
     if (sub.len)
         buf_printf(&coarse, ":%s", sub.ptr);
-    if (nflags) {
-        buf_printf(&fine, "%s:%s:", tool, buf_str(&sub));
-        for (size_t m = 0; m < nflags; m++) {
-            buf_printf(&fine, "%s%s", m ? "," : "", flags[m]);
-            free(flags[m]);
+
+    const struct embed *em = embed_find(tool);
+    int ambient = root && tool_listed(ambient_tools, ARRAY_LEN(ambient_tools), tool);
+    struct strlist flags = STRLIST_INIT;
+    for (size_t k = 1; k < argc && strcmp(argv[k], "--") != 0; k++) {
+        if (skip[k] || (ambient && global_option(root, argv[k])))
+            continue;
+        if (k > 1 || !add_bare_bundle(tool, coarse.ptr, argv[k], &flags))
+            sig_word_flags(coarse.ptr, argv[k], &flags);
+        if (em && word_in(em->opts, argv[k]))
+            k = embed_end(argv, argc, k + 1);
+    }
+
+    /* A bundle can end in an ambient option: kubectl get pods -An. */
+    if (ambient) {
+        size_t kept = 0;
+        for (size_t m = 0; m < flags.n; m++) {
+            if (word_in(root->valopts, flags.v[m])) {
+                free(flags.v[m]);
+            } else {
+                flags.v[kept++] = flags.v[m];
+            }
         }
+        flags.n = kept;
+    }
+    if (flags.n > 1)
+        qsort(flags.v, flags.n, sizeof *flags.v, cmp_str);
+
+    if (flags.n) {
+        buf_printf(&fine, "%s:%s:", tool, buf_str(&sub));
+        for (size_t m = 0; m < flags.n; m++)
+            buf_printf(&fine, "%s%s", m ? "," : "", flags.v[m]);
     } else {
         buf_puts(&fine, coarse.ptr);
     }
-    free(flags);
+    strlist_free(&flags);
+    free(skip);
     buf_free(&sub);
     buf_free(&path);
 
@@ -344,19 +568,19 @@ void sig_free(struct sig *s)
 static const struct runner *runner_find(const char *const *argv, size_t argc, size_t *first)
 {
     const char *tool = sig_basename(argv[0]);
+    const struct runner *bare = NULL;
     for (size_t k = 0; k < ARRAY_LEN(runners); k++) {
         const char *p = runners[k].path, *sp = strchr(p, ' ');
-        if (!sp && strcmp(p, tool) == 0) {
-            *first = 1;
-            return &runners[k];
-        }
+        if (!sp && strcmp(p, tool) == 0)
+            bare = &runners[k];
         if (sp && argc > 1 && strlen(tool) == (size_t)(sp - p) &&
             strncmp(p, tool, (size_t)(sp - p)) == 0 && strcmp(sp + 1, argv[1]) == 0) {
             *first = 2;
             return &runners[k];
         }
     }
-    return NULL;
+    *first = 1;
+    return bare;
 }
 
 /* Index of the first word after options, skipping values of valopts. */
@@ -375,13 +599,11 @@ static size_t skip_options(const char *const *argv, size_t argc, size_t j, const
 
 static int unwrap_runner(const char *const *argv, size_t argc, struct unwrap *u)
 {
-    size_t j;
-    const struct runner *r = runner_find(argv, argc, &j);
+    size_t first, j;
+    const struct runner *r = runner_find(argv, argc, &first);
     if (!r)
         return 0;
-    if (strcmp(r->path, "command") == 0 && argc > 1 &&
-        (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "-V") == 0))
-        return 0;
+    j = first;
     for (;;) {
         j = skip_options(argv, argc, j, r->valopts);
         if (j < argc && strcmp(r->path, "env") == 0 && sig_is_assignment(argv[j])) {
@@ -390,6 +612,9 @@ static int unwrap_runner(const char *const *argv, size_t argc, struct unwrap *u)
         }
         break;
     }
+    for (size_t k = first; k <= j && k < argc; k++)
+        if (word_in(r->own, argv[k]))
+            return 0;
     j += (size_t)r->npos;
     if (j >= argc)
         return 0;

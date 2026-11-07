@@ -303,7 +303,7 @@ if command -v bash >/dev/null 2>&1; then
 eval "\$("$VADE" shell-init bash)"
 od -An -N1 /dev/zero >/dev/null
 SHELL
-    wait_for "od::-An,-N"
+    wait_for "od::-A,-N,-n"
 fi
 printf 'tail -n 5 /dev/null\n' | "$VADE" hook shell --exit-code 0 --cwd /tmp
 wait_for "tail::-n"
@@ -324,7 +324,7 @@ mkdir -p "$VADE_HOME"
 id: tar/extract-archive
 tools: [tar]
 aliases: [unpack an archive]
-signatures: ["tar::-xzf"]
+signatures: ["tar::-f,-x,-z"]
 verified: 2020-01-01
 ---
 ## Goal

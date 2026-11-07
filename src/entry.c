@@ -800,12 +800,25 @@ static void section_blocks(const char *section, struct strlist *out)
     buf_free(&b);
 }
 
+/* Whether word spells a flag in want for the tool in coarse: -xzf spells -f. */
+static int spells_wanted(const char *coarse, const char *word, const struct strlist *want)
+{
+    struct strlist flags = STRLIST_INIT;
+    int hit = 0;
+    sig_word_flags(coarse, word, &flags);
+    for (size_t k = 0; k < flags.n && !hit; k++)
+        hit = strlist_has(want, flags.v[k]);
+    strlist_free(&flags);
+    return hit;
+}
+
 /*
- * The first flag in block, copied to flag, and where it stands. With want,
- * only a flag it lists counts. Without want, a flag inside a backtick span
- * counts only as the span's first word.
+ * The first flag in block, as the block spells it, copied to flag, and where it
+ * stands. With want, only a word that spells a flag it lists counts. Without
+ * want, a flag inside a backtick span counts only as the span's first word.
  */
-static const char *block_flag(const char *block, const struct strlist *want, char *flag, size_t cap)
+static const char *block_flag(const char *block, const char *coarse, const struct strlist *want,
+                              char *flag, size_t cap)
 {
     int tick = 0, first = 0;
     const char *p = block;
@@ -830,7 +843,8 @@ static const char *block_flag(const char *block, const struct strlist *want, cha
         while (wn && strchr(",.;:)*_\"'!?]", w[wn - 1]))
             wn--;
         char *word = xstrndup(w, wn);
-        int found = sig_flag(word, flag, cap) && (want ? strlist_has(want, flag) : !tick || first);
+        int found = sig_flag(word, flag, cap) &&
+                    (want ? spells_wanted(coarse, word, want) : !tick || first);
         free(word);
         if (found)
             return p;
@@ -872,10 +886,12 @@ int entry_flag_note(const char *body, const char *fine, struct flag_note *note)
     if (section)
         section_blocks(section, &blocks);
     signature_flags(fine, &want);
+    char *coarse = fine ? entry_sig_coarse(fine) : NULL;
     for (int pass = want.n ? 0 : 1; pass < 2 && !note->flag; pass++) {
         for (size_t k = 0; k < blocks.n && !note->flag; k++) {
             const char *start = blocks.v[k];
-            const char *hit = block_flag(start, pass == 0 ? &want : NULL, flag, sizeof flag);
+            const char *hit =
+                block_flag(start, coarse, pass == 0 ? &want : NULL, flag, sizeof flag);
             if (!hit)
                 continue;
             for (const char *next; (next = sentence_end(start)) <= hit;)
@@ -886,6 +902,7 @@ int entry_flag_note(const char *body, const char *fine, struct flag_note *note)
     }
     strlist_free(&blocks);
     strlist_free(&want);
+    free(coarse);
     free(section);
     return note->flag ? 0 : 1;
 }

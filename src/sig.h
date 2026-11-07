@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 
+struct strlist;
+
 /*
  * Command signatures. A signature keeps the tool, its subcommand and the set
  * of flags, and discards every value:
@@ -11,6 +13,14 @@
  *   tshark -r cap.pcap -Y 'http.host'  coarse tshark         fine tshark::-Y,-r
  *   docker compose up -d --build       coarse docker:compose-up
  *                                      fine   docker:compose-up:--build,-d
+ *
+ * One operation has one signature, however it is spelled:
+ *
+ *   ls -la, ls -al, ls -l -a           fine ls::-a,-l
+ *   tar -xzf a, tar xzf a              fine tar::-f,-x,-z
+ *   git log -5, git log -n 10          fine git:log:-n
+ *   git -C /x --no-pager status        fine git:status
+ *   kubectl get pods -n prod           fine kubectl:get
  */
 
 struct sig {
@@ -41,6 +51,17 @@ struct unwrap {
 };
 
 void sig_unwrap(const char *const *argv, size_t argc, struct unwrap *u);
+
+/*
+ * The next command a tool runs from its own options, at or after word from.
+ * Its words are argv[*start..*end). Returns 0 when there are no more:
+ *
+ *   find . -exec grep -l x {} ; -print     start 3, end 7
+ */
+int sig_embedded(const char *const *argv, size_t argc, size_t from, size_t *start, size_t *end);
+
+/* Add the canonical flags one word spells for the tool in coarse: -la adds -a and -l. */
+void sig_word_flags(const char *coarse, const char *word, struct strlist *out);
 
 /* Whether tool is too basic to queue for an entry: cd, echo, export and the like. */
 int sig_trivial(const char *tool);

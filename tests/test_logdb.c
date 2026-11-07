@@ -60,7 +60,7 @@ static void test_queue_order(void)
 
     struct seen s = {BUF_INIT, 0, 0};
     CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
-    CHECK_STR(buf_str(&s.rows), "ls::-la ls ls 2 5000 [ls -la /x]\n"
+    CHECK_STR(buf_str(&s.rows), "ls::-a,-l ls ls 2 5000 [ls -la /x]\n"
                                 "git:merge:--no-ff git:merge git 2 3000 [git merge --no-ff b]\n"
                                 "git:status git:status git 2 3000 [git status]\n");
     CHECK_INT(count(db, "SELECT COUNT(*) FROM captures"), 5);
@@ -142,14 +142,11 @@ static void test_schema_version(void)
     buf_printf(&path, "%s/log.db", home);
 
     CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
+    insert(db, 1000, "git status");
     sqlite3_close(db);
     CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
-    CHECK_INT(count(db, "PRAGMA user_version"), LOGDB_SCHEMA_VERSION);
-    sqlite3_exec(db, "PRAGMA user_version = 99", NULL, NULL, NULL);
+    CHECK_INT(count(db, "SELECT COUNT(*) FROM captures"), 1);
     sqlite3_close(db);
-
-    CHECK_INT(logdb_open(path.ptr, &db, &err), -1);
-    CHECK(strstr(buf_str(&err), "schema 99") != NULL);
 
     buf_free(&path);
     buf_free(&err);
@@ -231,31 +228,6 @@ static void test_context(void)
     CHECK(c.fine == NULL);
     sqlite3_close(db);
     buf_free(&err);
-}
-
-static void test_migrate_v1(void)
-{
-    const char *home = test_home_begin();
-    struct buf path = BUF_INIT, err = BUF_INIT;
-    sqlite3 *db;
-    buf_printf(&path, "%s/log.db", home);
-    CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
-    insert(db, 1000, "git status");
-    sqlite3_exec(db,
-                 "DROP TABLE digest_picks; DROP TABLE digests; DROP TABLE opened;"
-                 " PRAGMA user_version = 1",
-                 NULL, NULL, NULL);
-    sqlite3_close(db);
-
-    CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
-    CHECK_INT(count(db, "PRAGMA user_version"), LOGDB_SCHEMA_VERSION);
-    CHECK_INT(count(db, "SELECT COUNT(*) FROM captures"), 1);
-    CHECK_INT(count(db, "SELECT COUNT(*) FROM opened"), 0);
-    CHECK_INT(count(db, "SELECT COUNT(*) FROM digest_picks"), 0);
-    sqlite3_close(db);
-    buf_free(&path);
-    buf_free(&err);
-    test_home_end();
 }
 
 static void test_opened(void)
@@ -376,7 +348,6 @@ void suite_logdb(void)
     RUN(test_null_fields);
     RUN(test_error_paths);
     RUN(test_schema_version);
-    RUN(test_migrate_v1);
     RUN(test_opened);
     RUN(test_agent_uses);
     RUN(test_digest_storage);

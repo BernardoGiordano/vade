@@ -7,7 +7,7 @@
 #error "vade needs SQLite 3.37 or newer for STRICT tables"
 #endif
 
-static const char schema_v1[] =
+static const char schema[] =
     "CREATE TABLE IF NOT EXISTS captures ("
     "  id         INTEGER PRIMARY KEY,"
     "  ts         INTEGER NOT NULL," /* Unix milliseconds */
@@ -28,9 +28,7 @@ static const char schema_v1[] =
     ") STRICT, WITHOUT ROWID;"
     "CREATE INDEX IF NOT EXISTS captures_ts ON captures(ts);"
     "CREATE INDEX IF NOT EXISTS invocations_fine ON invocations(fine);"
-    "CREATE INDEX IF NOT EXISTS invocations_coarse ON invocations(coarse);";
-
-static const char schema_v2[] =
+    "CREATE INDEX IF NOT EXISTS invocations_coarse ON invocations(coarse);"
     "CREATE TABLE IF NOT EXISTS opened ("
     "  id TEXT    PRIMARY KEY,"
     "  ts INTEGER NOT NULL" /* Unix milliseconds */
@@ -65,48 +63,6 @@ static int exec(sqlite3 *db, const char *sql, struct buf *err)
     return -1;
 }
 
-static int user_version(sqlite3 *db, int *version, struct buf *err)
-{
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL) != SQLITE_OK)
-        return fail(db, err, "read schema version");
-    int rc = sqlite3_step(st);
-    *version = rc == SQLITE_ROW ? sqlite3_column_int(st, 0) : 0;
-    sqlite3_finalize(st);
-    return rc == SQLITE_ROW ? 0 : fail(db, err, "read schema version");
-}
-
-static int migrate(sqlite3 *db, struct buf *err)
-{
-    int version;
-    if (user_version(db, &version, err) != 0)
-        return -1;
-    if (version == LOGDB_SCHEMA_VERSION)
-        return 0;
-    if (version > LOGDB_SCHEMA_VERSION) {
-        buf_printf(err, "log.db has schema %d; this vade understands up to %d", version,
-                   LOGDB_SCHEMA_VERSION);
-        return -1;
-    }
-
-    /* Re-check under the write lock: another process may have migrated meanwhile. */
-    if (exec(db, "BEGIN IMMEDIATE", err) != 0)
-        return -1;
-    if (user_version(db, &version, err) != 0)
-        goto rollback;
-    if (version < 1 && exec(db, schema_v1, err) != 0)
-        goto rollback;
-    if (version < 2 && exec(db, schema_v2, err) != 0)
-        goto rollback;
-    if (exec(db, "PRAGMA user_version = 2", err) != 0)
-        goto rollback;
-    return exec(db, "COMMIT", err);
-
-rollback:
-    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-    return -1;
-}
-
 int logdb_open(const char *path, sqlite3 **out, struct buf *err)
 {
     sqlite3 *db = NULL;
@@ -126,7 +82,7 @@ int logdb_open(const char *path, sqlite3 **out, struct buf *err)
              "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; "
              "PRAGMA foreign_keys = ON;",
              err) != 0 ||
-        migrate(db, err) != 0 ||
+        exec(db, schema, err) != 0 ||
         exec(db, "CREATE TEMP TABLE documented (sig TEXT PRIMARY KEY) WITHOUT ROWID", err) != 0) {
         sqlite3_close(db);
         return -1;
