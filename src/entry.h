@@ -108,6 +108,12 @@ void entry_variations(const char *body, struct strlist *commands, struct strlist
 /* The first line of the Commands section that uses flag, else its first line, or NULL. */
 char *entry_command(const char *body, const char *flag);
 
+/*
+ * Every command the entry shows: each command line of Commands, with lines
+ * that end in a backslash joined, then each variation's command.
+ */
+void entry_commands(const char *body, struct strlist *out);
+
 /* tool/slug, with a lowercase hyphenated slug. */
 int entry_valid_id(const char *id);
 int entry_valid_tool(const char *tool);

@@ -168,7 +168,7 @@ static void test_stages(void)
     kbset_free(&kbs);
     out = render(&f);
     CHECK(strstr(out, "\ndigest   2025-W45 was shown\n") != NULL);
-    CHECK(strstr(out, "  vade quiz  questions on entries going stale\n") != NULL);
+    CHECK(strstr(out, "  vade quiz  questions on the entries that are due\n") != NULL);
     free(out);
     CHECK_INT(logdb_open_mark(db, "git/merge-branch", NOW_MS, &e), 0);
     out = render(&f);

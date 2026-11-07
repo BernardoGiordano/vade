@@ -274,7 +274,7 @@ static const char added[] = "---\n"
                             "id: make/deploy-staging\n"
                             "tools: [make]\n"
                             "aliases: [deploy staging]\n"
-                            "signatures: [make:deploy-staging]\n"
+                            "signatures: [make]\n"
                             "scope: global\n"
                             "---\n"
                             "## Goal\nDeploy.\n"
@@ -318,7 +318,7 @@ static void test_add(void)
     buf_printf(&hook, "%s/kb/.git/hooks/pre-commit", e.home);
     chmod(hook.ptr, 0755);
     CHECK_INT(author_add(&e.a,
-                         "---\nid: make/build\ntools: [make]\nsignatures: [make]\n---\n"
+                         "---\nid: ninja/build\ntools: [ninja]\nsignatures: [ninja]\n---\n"
                          "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n",
                          &r, &err),
               0);
@@ -328,19 +328,19 @@ static void test_add(void)
     buf_free(&hook);
 
     /* Aliases: a new one is written, a known one is left alone. */
-    CHECK_INT(author_alias(&e.a, &e.kbs.global, "make/build", "build it", &r, &err), 0);
+    CHECK_INT(author_alias(&e.a, &e.kbs.global, "ninja/build", "build it", &r, &err), 0);
     CHECK(r.path != NULL);
     author_result_free(&r);
-    CHECK_INT(author_alias(&e.a, &e.kbs.global, "make/build", "build it", &r, &err), 0);
+    CHECK_INT(author_alias(&e.a, &e.kbs.global, "ninja/build", "build it", &r, &err), 0);
     CHECK(r.path == NULL);
     author_result_free(&r);
-    CHECK_INT(author_alias(&e.a, &e.kbs.global, "make/build", "a|b", &r, &err), -1);
+    CHECK_INT(author_alias(&e.a, &e.kbs.global, "ninja/build", "a|b", &r, &err), -1);
     CHECK_STR(err.ptr, "'a|b' cannot be an alias");
     author_result_free(&r);
     buf_reset(&err);
     CHECK_INT(author_alias(&e.a, &e.kbs.global, "make/gone", "x", &r, &err), -1);
     author_result_free(&r);
-    text = entry_file(&e, "make/build");
+    text = entry_file(&e, "ninja/build");
     CHECK(strstr(text, "aliases: [build it]\n") != NULL);
     free(text);
     buf_free(&err);
@@ -382,6 +382,8 @@ static void test_edit(void)
         {"git:merge:--no-ff]", "git:rebase]",
          "signature 'git:rebase' already belongs to git/rebase-onto", 1},
         {"[merge two branches]", "[a|b]", "alias 'a|b' may not contain '|', tabs or newlines", 1},
+        {"git:merge:--no-ff]", "git:merge:--no-ff, git:merge:-ff]",
+         "signature 'git:merge:-ff' matches no command; git merge -ff signs as git:merge:-f", 1},
     };
     struct env e;
     struct author_result r;
@@ -451,6 +453,16 @@ static void test_edit(void)
     free(text);
     free(now);
     free(before);
+
+    /* A signature the entry already lists stays, even one no command signs as. */
+    static const char odd[] = "---\nid: make/deploy\ntools: [make]\nsignatures: [make:deploy]\n"
+                              "---\n## Goal\nG\n## Commands\nmake deploy\n"
+                              "## Why these flags\nW\n## Gotchas\nX\n";
+    test_file("kb/make/deploy.md", odd);
+    text = edited(odd, "X\n", "X, and Y.\n");
+    CHECK_INT(author_edit(&e.a, &e.kbs.global, "make/deploy", odd, text, &r, &err), 0);
+    author_result_free(&r);
+    free(text);
     buf_free(&err);
     buf_free(&log);
     buf_free(&kb);
@@ -560,7 +572,7 @@ static void test_intake_decisions(void)
          "" FOUR_SECTIONS("List.", "tar -t"),
          0, AUTHOR_ENRICHED, "tar/create-archive", "Why List.\n\nGotcha List.", NULL},
         {"an id in use with another coarse signature gets a number",
-         "---\nid: tar/create-archive\ntools: [tar]\nsignatures: [\"tar:other\"]\n---\n"
+         "---\nid: tar/create-archive\ntools: [tar]\nsignatures: [gzip]\n---\n"
          "" FOUR_SECTIONS("Sub.", "tar other"),
          0, AUTHOR_ADDED, "tar/create-archive-2", "Sub.", NULL},
         {"nothing shared makes a new entry",
@@ -659,14 +671,14 @@ static void test_intake_fold_details(void)
 
     /* A draft's signature already on the entry does not repeat it, and a new entry drops it too. */
     CHECK_INT(author_add(&e.a,
-                         "---\nid: tar/sub\ntools: [tar]\nsignatures: [\"tar::-v\", \"tar:sub\"]\n"
+                         "---\nid: tar/sub\ntools: [tar]\nsignatures: [\"tar::-v\", gzip]\n"
                          "---\n" FOUR_SECTIONS("Sub.", "tar sub"),
                          &r, &err),
               0);
     CHECK_INT(r.outcome, AUTHOR_ADDED);
     author_result_free(&r);
     text = entry_file(&e, "tar/sub");
-    CHECK(strstr(text, "signatures: [tar:sub]\n") != NULL);
+    CHECK(strstr(text, "signatures: [gzip]\n") != NULL);
     free(text);
     buf_free(&err);
     env_close(&e);
@@ -1351,6 +1363,89 @@ static void test_redact_no_git(void)
     env_close(&e);
 }
 
+/* Hand-written signatures: read from the commands when left out, refused when no command signs so.
+ */
+static void test_hand_signatures(void)
+{
+    static const struct {
+        const char *name;
+        const char *draft;
+        const char *sigs; /* the stored line, or NULL when the draft is refused */
+        const char *err;
+    } cases[] = {
+        {"no signatures signs it from its commands",
+         "---\nid: tar/list-archive\ntools: [tar]\n---\n" FOUR_SECTIONS("List.",
+                                                                        "tar -tzf <archive>.tgz"),
+         "signatures: [tar, \"tar::-f,-t,-z\"]\n", NULL},
+        {"only its tools sign, across joined lines and variations",
+         "---\nid: tar/pack-dir\ntools: [tar]\n---\n" FOUR_SECTIONS("Pack.",
+                                                                    "```sh\n# into the parent\ncd "
+                                                                    "<dir> && tar \\\n  -czf <out> "
+                                                                    ".\n```") "## Variations\n### "
+                                                                              "`tar -xzf "
+                                                                              "<out>`\nUnpack.\n",
+         "signatures: [tar, \"tar::-c,-f,-z\", \"tar::-f,-x,-z\"]\n", NULL},
+        {"a signature no command signs as is refused",
+         "---\nid: tar/list-archive\ntools: [tar]\nsignatures: "
+         "[\"tar::-tzf\"]\n---\n" FOUR_SECTIONS("List.", "tar -tzf <archive>.tgz"),
+         NULL, "signature 'tar::-tzf' matches no command; tar -tzf signs as tar::-f,-t,-z"},
+        {"so is one added to an existing entry",
+         "---\nid: git/merge-branch\nsignatures: [\"git:merge:-squash\"]\n---\n", NULL,
+         "signature 'git:merge:-squash' matches no command; git merge -squash signs as "
+         "git:merge:-a,-h,-q,-s,-u"},
+        {"a signature another command runs is the author's choice",
+         "---\nid: gh/merge-queue\ntools: [gh]\nsignatures: [git:pull:--rebase]\n---\n"
+         "" FOUR_SECTIONS("Queue.", "gh pr merge --auto"),
+         "signatures: [git:pull:--rebase]\n", NULL},
+        {"no signatures and no command of its tools",
+         "---\nid: git/merge-queue\ntools: [git, hub]\n---\n" FOUR_SECTIONS("Queue.",
+                                                                            "gh pr merge --auto"),
+         NULL, "the entry lists no signatures, and none of its commands runs git or hub"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct env e;
+        struct author_result r;
+        struct buf err = BUF_INIT;
+        env_open(&e, 0);
+        CHECK_INT(author_add(&e.a, edit_merge, &r, &err), 0);
+        author_result_free(&r);
+        int rc = author_add(&e.a, cases[k].draft, &r, &err);
+        if (rc != (cases[k].sigs ? 0 : -1))
+            test_fail(__FILE__, __LINE__, "%s: rc %d: %s", cases[k].name, rc, buf_str(&err));
+        if (rc == 0) {
+            char *text = entry_file(&e, r.id);
+            if (!text || !strstr(text, cases[k].sigs))
+                test_fail(__FILE__, __LINE__, "%s: file:\n%s", cases[k].name, text ? text : "");
+            free(text);
+        } else {
+            CHECK(r.bad_draft);
+            CHECK_STR(buf_str(&err), cases[k].err);
+        }
+        author_result_free(&r);
+        buf_free(&err);
+        env_close(&e);
+    }
+
+    /* The report says what it signed. */
+    struct env e;
+    struct author_result r;
+    struct memlog out, err;
+    struct buf why = BUF_INIT;
+    env_open(&e, 0);
+    CHECK_INT(author_add(&e.a, cases[0].draft, &r, &why), 0);
+    CHECK_INT(r.signed_from.n, 2);
+    memlog_open(&out);
+    memlog_open(&err);
+    author_report(&r, "-", &out.t, &err.t);
+    CHECK(strstr(memlog_read(&out),
+                 "\n           signed tar and tar::-f,-t,-z from its commands\n") != NULL);
+    author_result_free(&r);
+    memlog_close(&out);
+    memlog_close(&err);
+    buf_free(&why);
+    env_close(&e);
+}
+
 void suite_author(void)
 {
     RUN(test_redact);
@@ -1367,6 +1462,7 @@ void suite_author(void)
     RUN(test_intake_routes);
     RUN(test_intake_project_stays_out_of_global);
     RUN(test_intake_write_failures);
+    RUN(test_hand_signatures);
     RUN(test_write_walks_past_bad_drafts);
     RUN(test_write_stops_after_strikes);
     RUN(test_write_bad_draft_kinds);

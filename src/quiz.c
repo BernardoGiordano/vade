@@ -8,8 +8,21 @@
 
 struct due {
     const struct view_item *item;
-    long long last_ms;
+    long long due_ms;
 };
+
+/* Days between a look at an entry and its next question. answered is 0 when it never was. */
+static long long gap_days(int answered, int streak)
+{
+    if (!answered)
+        return QUIZ_FIRST_DAYS;
+    if (streak <= 0)
+        return QUIZ_MISSED_DAYS;
+    long long days = QUIZ_FIRST_DAYS;
+    for (int k = 0; k < streak && days < QUIZ_MAX_DAYS; k++)
+        days *= 2;
+    return days < QUIZ_MAX_DAYS ? days : QUIZ_MAX_DAYS;
+}
 
 /* Local midnight of a YYYY-MM-DD date, or 0 when it is missing or malformed. */
 static long long date_ms(const char *date)
@@ -27,12 +40,41 @@ static long long date_ms(const char *date)
     return t == (time_t)-1 ? 0 : (long long)t * 1000;
 }
 
-static int by_age(const void *pa, const void *pb)
+static int by_due(const void *pa, const void *pb)
 {
     const struct due *a = pa, *b = pb;
-    if (a->last_ms != b->last_ms)
-        return a->last_ms < b->last_ms ? -1 : 1;
+    if (a->due_ms != b->due_ms)
+        return a->due_ms < b->due_ms ? -1 : 1;
     return strcmp(a->item->e->id, b->item->e->id);
+}
+
+/* When the entry it names falls due: a gap after it was last read or answered on, or verified. */
+static int due_at(sqlite3 *db, const struct view_item *it, long long now_ms, long long *due_ms,
+                  struct buf *err)
+{
+    long long last = 0, answered_ms = 0;
+    int streak = 0;
+    int opened = logdb_open_last(db, it->e->id, &last, err);
+    if (opened < 0)
+        return -1;
+    if (opened > 0) {
+        struct entry e;
+        struct buf ignored = BUF_INIT;
+        if (kb_read_entry(it->kb, it->e->id, &e, &ignored) == 0) {
+            last = date_ms(e.verified);
+            entry_free(&e);
+        } else {
+            last = now_ms;
+        }
+        buf_free(&ignored);
+    }
+    int never = logdb_quiz_last(db, it->e->id, &answered_ms, &streak, err);
+    if (never < 0)
+        return -1;
+    if (!never && answered_ms > last)
+        last = answered_ms;
+    *due_ms = last + gap_days(!never, streak) * DAY_MS;
+    return 0;
 }
 
 /* Ask about the flag the entry explains first, or else how to reach its goal. */
@@ -75,28 +117,17 @@ int quiz_build(sqlite3 *db, const struct view *v, long long now_ms, size_t limit
     int rc = 0;
     memset(out, 0, sizeof *out);
     for (size_t k = 0; k < v->n && rc == 0; k++) {
-        long long last = 0;
-        int opened = logdb_open_last(db, v->v[k].e->id, &last, err);
-        if (opened < 0) {
-            rc = -1;
-        } else if (opened > 0) {
-            struct entry e;
-            struct buf ignored = BUF_INIT;
-            if (kb_read_entry(v->v[k].kb, v->v[k].e->id, &e, &ignored) == 0) {
-                last = date_ms(e.verified);
-                entry_free(&e);
-            } else {
-                last = now_ms;
-            }
-            buf_free(&ignored);
-        }
-        if (rc == 0 && last <= now_ms - QUIZ_STALE_DAYS * DAY_MS) {
-            struct due d = {&v->v[k], last};
+        long long due = 0;
+        rc = due_at(db, &v->v[k], now_ms, &due, err);
+        if (rc == 0 && due <= now_ms) {
+            struct due d = {&v->v[k], due};
             VEC_PUSH(dues, ndues, capdues, d);
+        } else if (rc == 0 && (!out->next_ms || due < out->next_ms)) {
+            out->next_ms = due;
         }
     }
     if (rc == 0 && ndues > 1)
-        qsort(dues, ndues, sizeof *dues, by_age);
+        qsort(dues, ndues, sizeof *dues, by_due);
     for (size_t k = 0; rc == 0 && k < ndues && out->n < limit; k++) {
         struct entry e;
         struct buf ignored = BUF_INIT;
@@ -125,4 +156,16 @@ void quiz_free(struct quiz *q)
     }
     free(q->v);
     memset(q, 0, sizeof *q);
+}
+
+int quiz_grade(sqlite3 *db, const char *id, int knew, long long ts_ms, long long *next_ms,
+               struct buf *err)
+{
+    long long last = 0;
+    int streak = 0;
+    if (logdb_quiz_answer(db, id, knew, ts_ms, err) != 0 ||
+        logdb_quiz_last(db, id, &last, &streak, err) != 0)
+        return -1;
+    *next_ms = last + gap_days(1, streak) * DAY_MS;
+    return 0;
 }

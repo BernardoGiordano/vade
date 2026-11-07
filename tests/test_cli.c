@@ -6,6 +6,7 @@
 #include "entry.h"
 #include "hook.h"
 #include "kb.h"
+#include "quiz.h"
 #include "sig.h"
 
 #include <dirent.h>
@@ -1474,8 +1475,43 @@ static const char stale_entry[] = "---\n"
                                   "## Why these flags\n`-r` drops the quotes. Handy in pipes.\n\n"
                                   "## Gotchas\nNone.\n";
 
+/* The local date days from now, as vade quiz prints it. */
+static void day_from_now(int days, char *out, size_t cap)
+{
+    time_t t = time(NULL) + (time_t)days * 86400;
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(out, cap, "%Y-%m-%d", &tm);
+}
+
+/* Make every entry due again, as if the user last saw them long ago. */
+static void quiz_rewind(void)
+{
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    CHECK_INT(capture_open(&db, &e), 0);
+    CHECK_INT(
+        sqlite3_exec(db, "UPDATE opened SET ts = 0; UPDATE quiz SET ts = 0", NULL, NULL, NULL),
+        SQLITE_OK);
+    sqlite3_close(db);
+    buf_free(&e);
+}
+
 static void test_quiz_command(void)
 {
+    static const struct {
+        const char *in;
+        int days; /* until it is asked again; 0 when the answer sets nothing */
+    } grades[] = {
+        {"\ny\n", 14},   /* the first yes */
+        {"\nyes\n", 28}, /* a second doubles the gap */
+        {"\nn\n", 3},    /* a no brings it back soon */
+        {"\nY\n", 14},   /* and the streak starts over */
+        {"\nq\n", 0},    /* q at the grade stops without one */
+        {"\nmaybe\n", 0},
+    };
+    char day[16];
+    struct buf want = BUF_INIT;
     test_home_begin();
     struct result r = CLI(NULL, "quiz");
     CHECK_INT(r.rc, 1);
@@ -1491,6 +1527,10 @@ static void test_quiz_command(void)
 
     r = CLI(NULL, "init");
     result_free(&r);
+    r = CLI(NULL, "quiz");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "Nothing to ask: the knowledge base has no entries yet.\n");
+    result_free(&r);
     r = CLI(stale_entry, "add");
     CHECK_INT(r.rc, 0);
     result_free(&r);
@@ -1503,16 +1543,55 @@ static void test_quiz_command(void)
     CHECK(strstr(r.out, "drops the quotes") == NULL);
     result_free(&r);
 
+    /* Without a grade, the answer still counts as reading the entry. */
     r = CLI("\n", "quiz", "-n", "2");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "\n`-r` drops the quotes. Handy in pipes.\n") != NULL);
+    CHECK(strstr(r.out, "\n`-r` drops the quotes. Handy in pipes.\n"
+                        "Did you know it? [y/n, q to stop] \n") != NULL);
+    CHECK(strstr(r.out, "Asked again") == NULL);
     result_free(&r);
-
-    /* The answer counts as reading the entry, so it is no longer due. */
     r = CLI(NULL, "quiz");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "Nothing to ask") != NULL);
+    day_from_now(QUIZ_FIRST_DAYS, day, sizeof day);
+    buf_printf(&want, "Nothing due. The next question comes on %s.\n", day);
+    CHECK_STR(r.out, want.ptr);
     result_free(&r);
+
+    /* Each grade sets when the entry is asked again. */
+    for (size_t k = 0; k < ARRAY_LEN(grades); k++) {
+        quiz_rewind();
+        r = CLI(grades[k].in, "quiz");
+        CHECK_INT(r.rc, 0);
+        buf_reset(&want);
+        if (grades[k].days) {
+            day_from_now(grades[k].days, day, sizeof day);
+            buf_printf(&want, "[y/n, q to stop] \nAsked again on %s.\n", day);
+        }
+        if (grades[k].days ? !strstr(r.out, want.ptr) : strstr(r.out, "Asked again") != NULL)
+            test_fail(__FILE__, __LINE__, "grade %zu: %s", k, r.out);
+        result_free(&r);
+    }
+
+    /* A grade the log cannot take ends the quiz with an error. */
+    quiz_rewind();
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    CHECK_INT(capture_open(&db, &e), 0);
+    CHECK_INT(sqlite3_exec(db,
+                           "CREATE TRIGGER closed_insert BEFORE INSERT ON quiz"
+                           " BEGIN SELECT RAISE(ABORT, 'closed'); END;"
+                           "CREATE TRIGGER closed_update BEFORE UPDATE ON quiz"
+                           " BEGIN SELECT RAISE(ABORT, 'closed'); END",
+                           NULL, NULL, NULL),
+              SQLITE_OK);
+    sqlite3_close(db);
+    r = CLI("\ny\n", "quiz");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "drops the quotes") != NULL);
+    CHECK_STR(r.err, "vade: record quiz answer: closed\n");
+    result_free(&r);
+    buf_free(&e);
+    buf_free(&want);
     test_home_end();
 }
 
@@ -1528,7 +1607,7 @@ static void test_lookup_marks_opened(void)
     CHECK(strstr(r.out, "jq -r .name") != NULL);
     result_free(&r);
     r = CLI(NULL, "quiz");
-    CHECK(strstr(r.out, "Nothing to ask") != NULL);
+    CHECK(strstr(r.out, "Nothing due.") != NULL);
     result_free(&r);
     test_home_end();
 }

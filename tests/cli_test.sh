@@ -492,7 +492,7 @@ printf 'digest_file = "%s/digest.md"\n' "$VADE_HOME" > "$VADE_HOME/config.toml"
 expect_has "$(cat "$VADE_HOME/digest.md")" "tar/extract-archive" "digest_file receives it"
 rm -f "$VADE_HOME/config.toml"
 
-# Reading the digest counts as reading the entry, so the quiz waits a month for it.
+# Reading the digest counts as reading the entry, so the quiz waits a week for it.
 expect_not "$("$VADE" quiz </dev/null)" "tar/extract-archive" "a digest pick is not due"
 
 # Sync pushes to a remote, through a second home that receives it.

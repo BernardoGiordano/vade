@@ -715,6 +715,46 @@ void sig_free(struct sig *s)
     s->tool = s->coarse = s->fine = NULL;
 }
 
+int sig_reachable(const char *sig, char **spelled, char **fine)
+{
+    const char *a = strchr(sig, ':');
+    const char *b = a ? strchr(a + 1, ':') : NULL;
+    size_t subn = !a ? 0 : b ? (size_t)(b - a - 1) : strlen(a + 1);
+    char *tool = xstrndup(sig, a ? (size_t)(a - sig) : strlen(sig));
+    const struct embed *em = embed_find(tool);
+    struct strlist words = STRLIST_INIT, flags = STRLIST_INIT;
+    struct buf text = BUF_INIT;
+    strlist_push(&words, tool);
+    buf_puts(&text, tool);
+    if (subn) {
+        char *sub = xstrndup(a + 1, subn);
+        strlist_push(&words, sub);
+        buf_printf(&text, " %s", sub);
+        free(sub);
+    }
+    sig_flags(sig, &flags);
+    for (size_t k = 0; k < flags.n; k++) {
+        strlist_push(&words, flags.v[k]);
+        buf_printf(&text, " %s", flags.v[k]);
+
+        /* End the command an option such as find -exec runs, so the flags after it count. */
+        if (em && word_in(em->opts, flags.v[k]))
+            strlist_push(&words, ";");
+    }
+
+    struct sig s;
+    sig_derive((const char *const *)words.v, words.n, &s);
+    int same = strcmp(s.fine, sig) == 0;
+    *spelled = buf_detach(&text);
+    *fine = s.fine;
+    s.fine = NULL;
+    sig_free(&s);
+    strlist_free(&words);
+    strlist_free(&flags);
+    free(tool);
+    return same;
+}
+
 static const struct runner *runner_find(const char *const *argv, size_t argc, size_t *first)
 {
     const char *tool = sig_basename(argv[0]);

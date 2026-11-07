@@ -217,7 +217,7 @@ static const char *next_step(const struct status *s, const char **what)
         return "vade digest";
     }
     if (s->due) {
-        *what = "questions on entries going stale";
+        *what = "questions on the entries that are due";
         return "vade quiz";
     }
     if (s->queue.n && s->has_model) {

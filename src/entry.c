@@ -933,6 +933,42 @@ char *entry_command(const char *body, const char *flag)
     return first;
 }
 
+void entry_commands(const char *body, struct strlist *out)
+{
+    char *section = entry_section(body, "Commands");
+    struct strlist variations = STRLIST_INIT, texts = STRLIST_INIT;
+    struct buf command = BUF_INIT;
+    const char *p = section ? section : "";
+    struct line l;
+    while (next_line(&p, &l)) {
+        const char *s = l.s;
+        size_t n = l.n;
+        trim(&s, &n);
+        if (!command.len && (n == 0 || is_fence(&l) || s[0] == '#'))
+            continue;
+
+        /* A trailing backslash carries the command on to the next line. */
+        if (n && s[n - 1] == '\\') {
+            buf_put(&command, s, n - 1);
+            buf_putc(&command, ' ');
+            continue;
+        }
+        buf_put(&command, s, n);
+        strlist_add(out, buf_str(&command));
+        buf_reset(&command);
+    }
+    if (command.len)
+        strlist_add(out, buf_str(&command));
+    entry_variations(body, &variations, &texts);
+    for (size_t k = 0; k < variations.n; k++)
+        if (*variations.v[k])
+            strlist_add(out, variations.v[k]);
+    strlist_free(&variations);
+    strlist_free(&texts);
+    buf_free(&command);
+    free(section);
+}
+
 void entry_flag_notes(const char *body, const char *fine, struct strlist *out)
 {
     struct strlist blocks = STRLIST_INIT, want = STRLIST_INIT, left = STRLIST_INIT;

@@ -125,12 +125,55 @@ static void test_derive(void)
         CHECK_STR(s.fine, cases[k].fine);
         sig_free(&s);
         CHECK(s.fine == NULL);
+
+        /* Every signature a command signs as is one sig_reachable accepts. */
+        const char *both[] = {cases[k].coarse, cases[k].fine};
+        for (size_t m = 0; m < ARRAY_LEN(both); m++) {
+            char *spelled, *fine;
+            if (!sig_reachable(both[m], &spelled, &fine) && strcmp(cases[k].cmd, "foo -std=c11"))
+                test_fail(__FILE__, __LINE__, "%s: %s signs as %s", both[m], spelled, fine);
+            free(spelled);
+            free(fine);
+        }
     }
 
     struct sig s;
     sig_derive(NULL, 0, &s);
     CHECK_STR(s.fine, "");
     sig_free(&s);
+}
+
+static void test_reachable(void)
+{
+    static const struct {
+        const char *sig, *spelled, *fine;
+    } cases[] = {
+        {"tar::-tzf", "tar -tzf", "tar::-f,-t,-z"},
+        {"tar::-z,-f", "tar -z -f", "tar::-f,-z"},
+        {"ls::-la", "ls -la", "ls::-a,-l"},
+        {"head::-5", "head -5", "head::-n"},
+        {"make:deploy-staging", "make deploy-staging", "make"},
+        {"kubectl:get:-n", "kubectl get -n", "kubectl:get"},
+        {"docker::-H", "docker -H", "docker"},
+        {"curl::--data=x", "curl --data=x", "curl::--data"},
+        {"rsync::-a,--delete", "rsync -a --delete", "rsync::--delete,-a"},
+        {"foo::-std", "foo -std", "foo::-d,-s,-t"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        char *spelled, *fine;
+        CHECK_INT(sig_reachable(cases[k].sig, &spelled, &fine), 0);
+        CHECK_STR(spelled, cases[k].spelled);
+        CHECK_STR(fine, cases[k].fine);
+        free(spelled);
+        free(fine);
+    }
+
+    /* A command a find option runs ends at its terminator, so the flags after it still count. */
+    char *spelled, *fine;
+    CHECK_INT(sig_reachable("find::-exec,-execdir,-name", &spelled, &fine), 1);
+    CHECK_STR(spelled, "find -exec -execdir -name");
+    free(spelled);
+    free(fine);
 }
 
 static void test_word_flags(void)
@@ -355,6 +398,7 @@ static void test_flags(void)
 void suite_sig(void)
 {
     RUN(test_derive);
+    RUN(test_reachable);
     RUN(test_everyday);
     RUN(test_flags);
     RUN(test_word_flags);

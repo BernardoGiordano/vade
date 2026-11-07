@@ -1,6 +1,7 @@
 #include "author.h"
 
 #include "lookup.h"
+#include "sig.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -71,6 +72,7 @@ void author_result_free(struct author_result *r)
     free(r->id);
     free(r->path);
     free(r->commit_error);
+    strlist_free(&r->signed_from);
     memset(r, 0, sizeof *r);
 }
 
@@ -88,6 +90,17 @@ void author_report(const struct author_result *r, const char *label, struct term
                                            TONE_PLAIN, TONE_GOOD, TONE_GOOD, TONE_GOOD};
     term_status(out, tones[r->outcome], TERM_WORD, author_outcome_name(r->outcome), "%-*s  %s",
                 AUTHOR_ID_WIDTH, r->id ? r->id : "-", label);
+    if (r->signed_from.n) {
+        struct buf sigs = BUF_INIT;
+        for (size_t k = 0; k < r->signed_from.n; k++)
+            buf_printf(&sigs, "%s%s",
+                       !k                         ? ""
+                       : k + 1 < r->signed_from.n ? ", "
+                                                  : " and ",
+                       r->signed_from.v[k]);
+        term_detail(out, TERM_WORD + 2, "signed %s from its commands", sigs.ptr);
+        buf_free(&sigs);
+    }
     if (r->scrubbed)
         term_say(err, "redacted %d secret-looking word%s in %s", r->scrubbed,
                  r->scrubbed == 1 ? "" : "s", r->id ? r->id : "a draft");
@@ -487,6 +500,29 @@ static int restates(const struct strlist *sigs, const char *sig)
     return found;
 }
 
+/*
+ * Refuse a signature of sigs that no command signs as, unless kept lists it.
+ * A malformed one is left for entry_check to describe.
+ */
+static int sigs_reachable(const struct strlist *sigs, const struct strlist *kept, struct buf *err)
+{
+    for (size_t k = 0; k < sigs->n; k++) {
+        const char *sig = sigs->v[k];
+        if ((kept && strlist_has(kept, sig)) || !entry_valid_sig(sig))
+            continue;
+        char *spelled, *fine;
+        int ok = sig_reachable(sig, &spelled, &fine);
+        if (!ok)
+            buf_printf(err, "signature '%s' matches no command; %s signs as %s", sig, spelled,
+                       fine);
+        free(spelled);
+        free(fine);
+        if (!ok)
+            return -1;
+    }
+    return 0;
+}
+
 /* Name the base e belongs in and check e against the rules for what gets stored. */
 static struct kb *intake_prepare(struct author *a, struct entry *e, struct buf *err)
 {
@@ -736,6 +772,19 @@ done:
 
 /* A person's edit ----------------------------------------------------------- */
 
+/* Refuse a signature the edit adds that no command signs as. before is the file as it was. */
+static int edit_reachable(const char *before, const struct entry *e, struct buf *err)
+{
+    struct entry was;
+    struct buf ignored = BUF_INIT;
+    int had = entry_parse(before, &was, &ignored) == 0;
+    int rc = sigs_reachable(&e->signatures, had ? &was.signatures : NULL, err);
+    if (had)
+        entry_free(&was);
+    buf_free(&ignored);
+    return rc;
+}
+
 /* Check e as the new text of entry id in kb, which the write lock holds. */
 static int edit_fits(const struct kb *kb, const char *id, const struct entry *e, struct buf *err)
 {
@@ -769,7 +818,8 @@ int author_edit(struct author *a, const struct kb *kb, const char *id, const cha
     }
     entry_set(&e, "verified", a->today);
     entry_set(&e, "scope", k->scope);
-    if (entry_check(&e, &why) != 0 || entry_check_body(e.body, &why) != 0)
+    if (entry_check(&e, &why) != 0 || entry_check_body(e.body, &why) != 0 ||
+        edit_reachable(before, &e, &why) != 0)
         goto done;
     if (write_begin(a, &lock, &why) != 0) {
         r->bad_draft = 0;
@@ -1121,6 +1171,42 @@ static int take_note(struct author *a, const struct entry *e, struct author_resu
     return rc;
 }
 
+/*
+ * Sign a draft that lists no signatures from those of its commands that run
+ * one of its tools. Returns -1 when none does.
+ */
+static int sign_from_commands(struct entry *e, struct author_result *r, struct buf *err)
+{
+    if (e->signatures.n || !e->tools.n)
+        return 0;
+    struct strlist commands = STRLIST_INIT, sigs = STRLIST_INIT;
+    entry_commands(e->body, &commands);
+    for (size_t k = 0; k < commands.n; k++) {
+        struct analysis an;
+        analyze(commands.v[k], &an);
+        for (size_t m = 0; m < an.ninv && !an.dropped; m++) {
+            if (strlist_has(&e->tools, an.inv[m].tool)) {
+                strlist_add(&sigs, an.inv[m].coarse);
+                strlist_add(&sigs, an.inv[m].fine);
+            }
+        }
+        analysis_free(&an);
+    }
+    int rc = sigs.n ? 0 : -1;
+    if (rc == 0) {
+        entry_set_list(e, "signatures", &sigs);
+        for (size_t k = 0; k < sigs.n; k++)
+            strlist_push(&r->signed_from, sigs.v[k]);
+    } else {
+        buf_puts(err, "the entry lists no signatures, and none of its commands runs ");
+        for (size_t k = 0; k < e->tools.n; k++)
+            buf_printf(err, "%s%s", k ? " or " : "", e->tools.v[k]);
+    }
+    strlist_free(&commands);
+    strlist_free(&sigs);
+    return rc;
+}
+
 /* The adapter for entries written elsewhere: from text to the intake. */
 static int take_text(struct author *a, const char *text, const struct strlist *offered,
                      struct author_result *r, struct buf *err)
@@ -1136,7 +1222,11 @@ static int take_text(struct author *a, const char *text, const struct strlist *o
     } else {
         drop_title(&e);
         struct kb *kb = NULL;
-        if (claim_offered(&e, offered, err) != 0) {
+
+        /* Only hand-written signatures are checked; the log and the commands sign correctly. */
+        if ((!is_blank(e.body) && sign_from_commands(&e, r, err) != 0) ||
+            claim_offered(&e, offered, err) != 0 ||
+            (!offered && sigs_reachable(&e.signatures, &r->signed_from, err) != 0)) {
             r->bad_draft = 1;
             rc = -1;
         } else if (is_blank(e.body)) {

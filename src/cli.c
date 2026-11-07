@@ -1343,6 +1343,31 @@ static int quiz_wait(FILE *in)
     return quit;
 }
 
+static void format_day(long long ms, char *out, size_t cap)
+{
+    time_t t = (time_t)(ms / 1000);
+    struct tm tm;
+    if (!localtime_r(&t, &tm) || strftime(out, cap, "%Y-%m-%d", &tm) == 0)
+        snprintf(out, cap, "?");
+}
+
+/* Ask whether the user knew the answer and record it. Returns 1 when they stop, -1 on error. */
+static int quiz_ask_grade(sqlite3 *db, const char *id, FILE *in, struct term *out, struct buf *e)
+{
+    int key = term_key(out, in, "Did you know it? [y/n, q to stop] ", "ynq");
+    long long next = 0;
+    char day[16];
+    if (key == 'q')
+        return 1;
+    if (!key)
+        return 0;
+    if (quiz_grade(db, id, key == 'y', now_ms(), &next, e) != 0)
+        return -1;
+    format_day(next, day, sizeof day);
+    term_detail(out, 0, "Asked again on %s.", day);
+    return 0;
+}
+
 static int cmd_quiz(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     size_t limit = QUIZ_COUNT;
@@ -1373,10 +1398,16 @@ static int cmd_quiz(int argc, char *const argv[], FILE *in, struct term *out, st
         if (rc != 0)
             term_say(err, "%s", buf_str(&e));
     }
-    sqlite3_close(db);
-    if (rc == 0 && q.n == 0)
-        term_line(out, "Nothing to ask: you read or wrote every entry in the last %d days.",
-                  QUIZ_STALE_DAYS);
+    if (rc == 0 && q.n == 0) {
+        char day[16];
+        format_day(q.next_ms, day, sizeof day);
+        if (v.n == 0)
+            term_line(out, "Nothing to ask: the knowledge base has no entries yet.");
+        else if (q.next_ms)
+            term_line(out, "Nothing due. The next question comes on %s.", day);
+        else
+            term_line(out, "Nothing to ask: no entry has a flag or a goal to ask about.");
+    }
     for (size_t k = 0; rc == 0 && k < q.n; k++) {
         const struct quiz_card *card = &q.v[k];
         struct buf md = BUF_INIT;
@@ -1394,7 +1425,15 @@ static int cmd_quiz(int argc, char *const argv[], FILE *in, struct term *out, st
         term_raw(out, "\n");
         term_markdown(out, card->answer);
         strlist_add(&c.opened, card->id);
+        int graded = quiz_ask_grade(db, card->id, in, out, &e);
+        if (graded < 0) {
+            term_say(err, "%s", buf_str(&e));
+            rc = 1;
+        } else if (graded) {
+            break;
+        }
     }
+    sqlite3_close(db);
     quiz_free(&q);
     view_free(&v);
     ctx_close(&c);
@@ -2324,7 +2363,7 @@ static const struct cli_command commands[] = {
         .name = "quiz",
         .group = CLI_LOOKUP,
         .usage = "quiz [-n N]",
-        .summary = "questions on entries you have not read in a month",
+        .summary = "questions on the entries that are due, on a schedule your answers set",
         .flags = {{"-n", "N", "ask up to N questions (default " STR(QUIZ_COUNT) ")"}},
         .fits = word_none,
         .run = cmd_quiz,

@@ -1,5 +1,6 @@
 #include "term.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -197,6 +198,19 @@ int term_pick(struct term *t, FILE *in, size_t n)
     long k = strtol(line, &end, 10);
     end += strspn(end, " \t\r\n");
     return end == line || *end || k < 1 || (size_t)k > n ? -1 : (int)(k - 1);
+}
+
+int term_key(struct term *t, FILE *in, const char *prompt, const char *keys)
+{
+    char line[64];
+    term_ask(t, prompt);
+    /* A terminal echoes the answer and its newline; a file or a pipe does not. */
+    int got = fgets(line, sizeof line, in) != NULL;
+    if (!got || !isatty(fileno(in)))
+        fputc('\n', t->f);
+    const char *w = line + strspn(line, " \t");
+    int key = got ? tolower((unsigned char)*w) : 0;
+    return key && strchr(keys, key) ? key : 0;
 }
 
 int term_confirm(struct term *t, FILE *in, const char *question)

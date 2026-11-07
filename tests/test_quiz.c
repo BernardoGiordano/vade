@@ -157,9 +157,76 @@ static void test_odd_entries(void)
     env_close(&e);
 }
 
+/* How many cards quiz_build makes at now_ms, and when the next entry falls due. */
+static size_t due_at(struct env *e, long long now_ms, long long *next_ms)
+{
+    struct quiz q;
+    struct buf err = BUF_INIT;
+    CHECK_INT(quiz_build(e->db, &e->view, now_ms, 10, &q, &err), 0);
+    size_t n = q.n;
+    *next_ms = q.next_ms;
+    quiz_free(&q);
+    buf_free(&err);
+    return n;
+}
+
+static void test_schedule(void)
+{
+    static const struct {
+        int knew;
+        int days; /* until it falls due again */
+    } answers[] = {
+        {1, 14}, {1, 28}, {0, 3}, {1, 14}, {1, 28}, {1, 56}, {1, 112}, {1, 180}, {1, 180},
+    };
+    struct env e;
+    struct buf err = BUF_INIT;
+    long long next = 0, t = now() - DAY_MS;
+    test_home_begin();
+    add_entry("t/a", 0, "`-a` does a.", "G", "t -a");
+    env_open(&e);
+
+    /* A week after the user read it, an entry falls due. */
+    CHECK_INT(logdb_open_mark(e.db, "t/a", t, &err), 0);
+    CHECK_INT(due_at(&e, now(), &next), 0);
+    CHECK(next == t + 7 * DAY_MS);
+    CHECK_INT(due_at(&e, t + 7 * DAY_MS, &next), 1);
+    CHECK(next == 0);
+
+    /* Each answer sets the next gap, from the moment of the answer. */
+    t += 7 * DAY_MS;
+    for (size_t k = 0; k < ARRAY_LEN(answers); k++) {
+        long long gap = answers[k].days * DAY_MS;
+        CHECK_INT(quiz_grade(e.db, "t/a", answers[k].knew, t, &next, &err), 0);
+        if (next != t + gap)
+            test_fail(__FILE__, __LINE__, "answer %zu: due in %lld days", k, (next - t) / DAY_MS);
+        CHECK_INT(due_at(&e, t + gap - 1, &next), 0);
+        CHECK(next == t + gap);
+        CHECK_INT(due_at(&e, t + gap, &next), 1);
+        t += gap;
+    }
+
+    /* Reading the entry starts its gap again. */
+    CHECK_INT(quiz_grade(e.db, "t/a", 0, t, &next, &err), 0);
+    CHECK_INT(logdb_open_mark(e.db, "t/a", t + 2 * DAY_MS, &err), 0);
+    CHECK_INT(due_at(&e, t + 3 * DAY_MS, &next), 0);
+    CHECK(next == t + 5 * DAY_MS);
+
+    /* The log failing is an error. */
+    sqlite3_exec(e.db, "DROP TABLE quiz", NULL, NULL, NULL);
+    CHECK_INT(quiz_grade(e.db, "t/a", 1, t, &next, &err), -1);
+    CHECK(strstr(buf_str(&err), "quiz") != NULL);
+    buf_reset(&err);
+    struct quiz q;
+    CHECK_INT(quiz_build(e.db, &e.view, t, 3, &q, &err), -1);
+    CHECK(strstr(buf_str(&err), "quiz") != NULL);
+    buf_free(&err);
+    env_close(&e);
+}
+
 void suite_quiz(void)
 {
     RUN(test_due);
     RUN(test_card_without_flag);
     RUN(test_odd_entries);
+    RUN(test_schedule);
 }

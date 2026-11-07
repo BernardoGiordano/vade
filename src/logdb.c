@@ -33,6 +33,11 @@ static const char schema[] =
     "  id TEXT    PRIMARY KEY,"
     "  ts INTEGER NOT NULL" /* Unix milliseconds */
     ") STRICT, WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS quiz ("
+    "  id     TEXT    PRIMARY KEY,"
+    "  ts     INTEGER NOT NULL," /* Unix milliseconds of the last answer */
+    "  streak INTEGER NOT NULL"  /* yes answers in a row; 0 after a no */
+    ") STRICT, WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS digests ("
     "  week  TEXT PRIMARY KEY," /* ISO 8601, as in 2026-W45 */
     "  shown INTEGER"           /* Unix milliseconds; NULL until first shown */
@@ -637,6 +642,40 @@ int logdb_open_last(sqlite3 *db, const char *id, long long *ts_ms, struct buf *e
     sqlite3_finalize(st);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE)
         return fail(db, err, "read opened");
+    return rc == SQLITE_ROW ? 0 : 1;
+}
+
+int logdb_quiz_answer(sqlite3 *db, const char *id, int knew, long long ts_ms, struct buf *err)
+{
+    static const char sql[] = "INSERT INTO quiz (id, ts, streak) VALUES (?1, ?2, ?3)"
+                              " ON CONFLICT (id) DO UPDATE SET ts = excluded.ts,"
+                              " streak = CASE WHEN ?3 THEN streak + 1 ELSE 0 END";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare quiz answer");
+    bind_text(st, 1, id);
+    sqlite3_bind_int64(st, 2, ts_ms);
+    sqlite3_bind_int(st, 3, knew != 0);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "record quiz answer");
+}
+
+int logdb_quiz_last(sqlite3 *db, const char *id, long long *ts_ms, int *streak, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT ts, streak FROM quiz WHERE id = ?1", -1, &st, NULL) !=
+        SQLITE_OK)
+        return fail(db, err, "prepare quiz");
+    bind_text(st, 1, id);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        *ts_ms = sqlite3_column_int64(st, 0);
+        *streak = sqlite3_column_int(st, 1);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return fail(db, err, "read quiz");
     return rc == SQLITE_ROW ? 0 : 1;
 }
 

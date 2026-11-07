@@ -34,6 +34,18 @@ void sig_derive(const char *const *argv, size_t argc, struct sig *out);
 void sig_free(struct sig *s);
 
 /*
+ * Whether a command can sign as sig. sig is spelled out as a command, with
+ * its subcommand and each flag a word, and signed again; *spelled gets that
+ * command and *fine what it signs as:
+ *
+ *   tar::-f,-t,-z   tar -f -t -z         tar::-f,-t,-z   yes
+ *   tar::-tzf       tar -tzf             tar::-f,-t,-z   no
+ *   head::-5        head -5              head::-n        no
+ *   make:deploy     make deploy          make            no
+ */
+int sig_reachable(const char *sig, char **spelled, char **fine);
+
+/*
  * How a command hands control to another one. Offsets are relative to argv:
  *
  *   sudo -u bob git pull     self_end 0     next 3
