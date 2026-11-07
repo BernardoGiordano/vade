@@ -2,6 +2,7 @@
 
 #include "author.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -298,8 +299,8 @@ static void test_add(void)
     free(text);
 
     CHECK_INT(author_add(&e.a, added, &r, &err), 0);
-    CHECK_INT(r.outcome, AUTHOR_UPDATED);
-    CHECK_INT(r.committed, 0); /* the same content: nothing to commit */
+    CHECK_INT(r.outcome, AUTHOR_KNOWN);
+    CHECK_INT(r.committed, 0);
     author_result_free(&r);
 
     CHECK_INT(author_add(&e.a, "not an entry", &r, &err), -1);
@@ -404,9 +405,652 @@ static void test_prompts(void)
     buf_free(&user);
 
     static const char *const names[] = {"known",     "created", "enriched", "noted",
-                                        "duplicate", "added",   "updated",  "aliased"};
+                                        "duplicate", "added",   "aliased"};
     for (int k = AUTHOR_KNOWN; k <= AUTHOR_ALIASED; k++)
         CHECK_STR(author_outcome_name((enum author_outcome)k), names[k]);
+}
+
+/* The intake ---------------------------------------------------------------- */
+
+#define FOUR_SECTIONS(goal, command)                                                               \
+    "## Goal\n" goal "\n## Commands\n" command "\n## Why these flags\nWhy " goal "\n"              \
+    "## Gotchas\nGotcha " goal "\n"
+
+static const char tar_entry[] = "---\nid: tar/create-archive\ntools: [tar]\naliases: [make a tgz]\n"
+                                "signatures: [\"tar::-c,-f,-z\"]\n---\n" FOUR_SECTIONS(
+                                    "Hand corrected.", "tar -czf <out> <dir>");
+
+static void test_intake_decisions(void)
+{
+    static const struct {
+        const char *name;
+        const char *draft;
+        int rc;
+        enum author_outcome outcome;
+        const char *id;
+        const char *file_has; /* in the entry file for id */
+        const char *err;
+    } cases[] = {
+        {"the same draft changes nothing", tar_entry, 0, AUTHOR_KNOWN, "tar/create-archive",
+         "Hand corrected.", NULL},
+        {"a rewrite under the same signature cannot replace the entry",
+         "---\nid: tar/create-archive\ntools: [tar]\nsignatures: [\"tar::-c,-f,-z\"]\n---\n"
+         "" FOUR_SECTIONS("Rewritten.", "tar"),
+         0, AUTHOR_KNOWN, "tar/create-archive", "Hand corrected.", NULL},
+        {"another id for a listed signature does not fragment",
+         "---\nid: tar/make-tgz\ntools: [tar]\nsignatures: [\"tar::-c,-f,-z\"]\n---\n"
+         "" FOUR_SECTIONS("Other.", "tar"),
+         0, AUTHOR_KNOWN, "tar/create-archive", "Hand corrected.", NULL},
+        {"the same coarse signature joins the entry as a variation",
+         "---\nid: tar/create-gzip-verbose\ntools: [tar, gzip]\naliases: [verbose tgz]\n"
+         "signatures: [\"tar::-c,-f,-v,-z\"]\n---\n" FOUR_SECTIONS("Show files.", "tar -cvzf a b"),
+         0, AUTHOR_ENRICHED, "tar/create-archive", "### tar -cvzf a b\nShow files.\n", NULL},
+        {"a variation keeps the draft's reasons and gotchas",
+         "---\nid: tar/other\ntools: [tar]\nsignatures: [\"tar::-t\"]\n---\n"
+         "" FOUR_SECTIONS("List.", "tar -t"),
+         0, AUTHOR_ENRICHED, "tar/create-archive", "Why List.\n\nGotcha List.", NULL},
+        {"an id in use with another coarse signature gets a number",
+         "---\nid: tar/create-archive\ntools: [tar]\nsignatures: [\"tar:other\"]\n---\n"
+         "" FOUR_SECTIONS("Sub.", "tar other"),
+         0, AUTHOR_ADDED, "tar/create-archive-2", "Sub.", NULL},
+        {"nothing shared makes a new entry",
+         "---\nid: jq/pick\ntools: [jq]\nsignatures: [jq]\n---\n" FOUR_SECTIONS("Pick.", "jq .a"),
+         0, AUTHOR_ADDED, "jq/pick", "scope: global", NULL},
+        {"no body adds the signature and no prose",
+         "---\nid: tar/create-archive\nsignatures: [\"tar::-c,-f,-v,-z\"]\n---\n", 0, AUTHOR_NOTED,
+         "tar/create-archive", "tar::-c,-f,-v,-z", NULL},
+        {"no body with listed signatures changes nothing",
+         "---\nid: tar/create-archive\nsignatures: [\"tar::-c,-f,-z\"]\n---\n", 0, AUTHOR_KNOWN,
+         "tar/create-archive", "Hand corrected.", NULL},
+        {"no body needs an existing id", "---\nid: tar/missing\nsignatures: [tar]\n---\n", -1,
+         AUTHOR_KNOWN, NULL, NULL, "'tar/missing' names no existing entry"},
+        {"no body needs signatures", "---\nid: tar/create-archive\n---\n", -1, AUTHOR_KNOWN, NULL,
+         NULL, "tar/create-archive adds no signatures"},
+        {"no body needs well-formed signatures",
+         "---\nid: tar/create-archive\nsignatures: [\"not a sig\"]\n---\n", -1, AUTHOR_KNOWN, NULL,
+         NULL, "signature 'not a sig' is malformed"},
+        {"a title line before the first section is dropped",
+         "---\nid: jq/titled\ntools: [jq]\nsignatures: [jq]\n---\n# Title\n"
+         "" FOUR_SECTIONS("Titled.", "jq .a"),
+         0, AUTHOR_ADDED, "jq/titled", "Titled.", NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct env e;
+        struct author_result r;
+        struct buf err = BUF_INIT;
+        env_open(&e, 1);
+        CHECK_INT(author_add(&e.a, tar_entry, &r, &err), 0);
+        CHECK_INT(r.outcome, AUTHOR_ADDED);
+        author_result_free(&r);
+
+        int rc = author_add(&e.a, cases[k].draft, &r, &err);
+        if (rc != cases[k].rc)
+            test_fail(__FILE__, __LINE__, "%s: rc %d: %s", cases[k].name, rc, buf_str(&err));
+        if (rc == 0) {
+            if (r.outcome != cases[k].outcome)
+                test_fail(__FILE__, __LINE__, "%s: outcome %s", cases[k].name,
+                          author_outcome_name(r.outcome));
+            CHECK_STR(r.id, cases[k].id);
+            CHECK(r.path != NULL);
+            char *text = entry_file(&e, cases[k].id);
+            if (!text || !strstr(text, cases[k].file_has))
+                test_fail(__FILE__, __LINE__, "%s: file:\n%s", cases[k].name, text ? text : "");
+            free(text);
+        } else {
+            CHECK(r.bad_draft);
+            if (!strstr(buf_str(&err), cases[k].err))
+                test_fail(__FILE__, __LINE__, "%s: err: %s", cases[k].name, buf_str(&err));
+        }
+        author_result_free(&r);
+
+        /* No draft ever replaces what the entry already says. */
+        char *kept = entry_file(&e, "tar/create-archive");
+        CHECK(kept && strstr(kept, "Hand corrected.") != NULL);
+        free(kept);
+        buf_free(&err);
+        env_close(&e);
+    }
+}
+
+static void test_intake_fold_details(void)
+{
+    struct env e;
+    struct author_result r;
+    struct buf err = BUF_INIT;
+    env_open(&e, 1);
+    CHECK_INT(author_add(&e.a, tar_entry, &r, &err), 0);
+    author_result_free(&r);
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: tar/other\ntools: [tar, gzip, 'no good']\n"
+                         "aliases: [verbose tgz, make a tgz]\nsignatures: [\"tar::-v\"]\n---\n"
+                         "" FOUR_SECTIONS("Show.", "tar -v"),
+                         &r, &err),
+              -1);
+    CHECK(r.bad_draft);
+    author_result_free(&r);
+    buf_reset(&err);
+
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: tar/other\ntools: [tar, gzip]\n"
+                         "aliases: [verbose tgz, make a tgz]\nsignatures: [\"tar::-v\", "
+                         "\"tar::-c,-f,-z\"]\n---\n" FOUR_SECTIONS(
+                             "Show.", "tar -v") "## Variations\n### tar -vv\nMore.\n",
+                         &r, &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_ENRICHED);
+    CHECK_INT(r.committed, 1);
+    author_result_free(&r);
+    char *text = entry_file(&e, "tar/create-archive");
+    CHECK(strstr(text, "tools: [tar, gzip]\n") != NULL);
+    CHECK(strstr(text, "aliases: [make a tgz, verbose tgz]\n") != NULL);
+    CHECK(strstr(text, "signatures: [\"tar::-c,-f,-z\", tar::-v]\n") != NULL);
+    CHECK(strstr(text, "### tar -vv\nMore.") != NULL);
+    free(text);
+
+    /* A draft's signature already on the entry does not repeat it, and a new entry drops it too. */
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: tar/sub\ntools: [tar]\nsignatures: [\"tar::-v\", \"tar:sub\"]\n"
+                         "---\n" FOUR_SECTIONS("Sub.", "tar sub"),
+                         &r, &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_ADDED);
+    author_result_free(&r);
+    text = entry_file(&e, "tar/sub");
+    CHECK(strstr(text, "signatures: [tar:sub]\n") != NULL);
+    free(text);
+    buf_free(&err);
+    env_close(&e);
+}
+
+/* A second writer changes the base while the first holds a stale copy of it. */
+static void test_intake_sees_other_writers(void)
+{
+    struct env e;
+    struct author_result r;
+    struct kbset other;
+    struct buf err = BUF_INIT;
+    env_open(&e, 1);
+    CHECK_INT(kbset_open(&other, e.home, &err), 0);
+    struct author second = e.a;
+    second.kbs = &other;
+    second.target = &other.global;
+    CHECK_INT(author_add(&second, tar_entry, &r, &err), 0);
+    author_result_free(&r);
+    CHECK_INT(e.kbs.global.n, 0);
+
+    /* The model drafts for a signature the stale copy has never seen. */
+    CHECK_INT(sig_run(&e, "tar::-c,-f,-z", "tar", "tar", drafted, &r, &err), 0);
+    CHECK_INT(r.outcome, AUTHOR_KNOWN);
+    CHECK_STR(r.id, "tar/create-archive");
+    author_result_free(&r);
+    CHECK_INT(e.kbs.global.n, 1);
+
+    /* Now with a sibling: the stale copy would create; the intake folds. */
+    kbset_free(&other);
+    CHECK_INT(kbset_open(&other, e.home, &err), 0);
+    struct kbset stale;
+    CHECK_INT(kbset_open(&stale, e.home, &err), 0);
+    second.kbs = &stale;
+    second.target = &stale.global;
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: jq/pick\ntools: [jq]\nsignatures: [\"jq::-r\"]\n---\n"
+                         "" FOUR_SECTIONS("Pick.", "jq -r .a"),
+                         &r, &err),
+              0);
+    author_result_free(&r);
+    CHECK_INT(stale.global.n, 1);
+    CHECK_INT(author_add(&second,
+                         "---\nid: jq/compact\ntools: [jq]\nsignatures: [\"jq::-c\"]\n---\n"
+                         "" FOUR_SECTIONS("Compact.", "jq -c .a"),
+                         &r, &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_ENRICHED);
+    CHECK_STR(r.id, "jq/pick");
+    author_result_free(&r);
+
+    /* A model's enrichment lost the race to the same signature: nothing repeats. */
+    kbset_free(&stale);
+    CHECK_INT(kbset_open(&stale, e.home, &err), 0);
+    second.kbs = &stale;
+    second.target = &stale.global;
+    second.model = &e.model;
+    struct sig_context c;
+    test_file("reply", "### jq -S .a\nSorts keys.\n");
+    author_context_from("jq::-S", "jq", "jq", "jq -S .a", &c);
+    CHECK_INT(author_signature(&second, &c, &r, &err), 0);
+    CHECK_INT(r.outcome, AUTHOR_ENRICHED);
+    author_result_free(&r);
+    CHECK_INT(author_signature(&e.a, &c, &r, &err), 0);
+    CHECK_INT(r.outcome, AUTHOR_KNOWN);
+    author_result_free(&r);
+    sig_context_free(&c);
+
+    kbset_free(&stale);
+    kbset_free(&other);
+    buf_free(&err);
+    env_close(&e);
+}
+
+static void test_intake_routes(void)
+{
+    static const struct {
+        const char *scope_line;
+        int route;
+        const char *where;
+        const char *scope;
+    } cases[] = {
+        {"scope: global\n", 1, "kb/", "scope: global"},
+        {"scope: project\n", 1, "app/.vade/kb/", "scope: app"},
+        {"", 1, "app/.vade/kb/", "scope: app"},
+        {"scope: project\n", 0, "kb/", "scope: global"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct env e;
+        struct author_result r;
+        struct buf err = BUF_INIT, text = BUF_INIT, cwd = BUF_INIT, path = BUF_INIT;
+        env_open(&e, 1);
+        test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\n");
+        kbset_free(&e.kbs);
+        buf_printf(&cwd, "%s/app", e.home);
+        CHECK_INT(kbset_open(&e.kbs, cwd.ptr, &err), 0);
+        e.a.target = &e.kbs.global;
+        e.a.route = cases[k].route;
+        e.a.review_project = 1;
+        buf_printf(&text,
+                   "---\nid: jq/pick\ntools: [jq]\nsignatures: [jq]\n%s---\n"
+                   "" FOUR_SECTIONS("Pick.", "jq .a"),
+                   cases[k].scope_line);
+        CHECK_INT(author_add(&e.a, text.ptr, &r, &err), 0);
+        CHECK_INT(r.outcome, AUTHOR_ADDED);
+        author_result_free(&r);
+        buf_printf(&path, "%s/%sjq/pick.md", e.home, cases[k].where);
+        char *file = test_slurp(path.ptr);
+        CHECK(file && strstr(file, cases[k].scope) != NULL);
+        free(file);
+
+        buf_free(&err);
+        buf_free(&text);
+        buf_free(&cwd);
+        buf_free(&path);
+        env_close(&e);
+    }
+}
+
+static void test_intake_project_stays_out_of_global(void)
+{
+    struct env e;
+    struct author_result r;
+    struct buf err = BUF_INIT, cwd = BUF_INIT, p = BUF_INIT;
+    env_open(&e, 1);
+    CHECK_INT(author_add(&e.a, tar_entry, &r, &err), 0);
+    author_result_free(&r);
+    test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\n");
+    kbset_free(&e.kbs);
+    buf_printf(&cwd, "%s/app", e.home);
+    CHECK_INT(kbset_open(&e.kbs, cwd.ptr, &err), 0);
+    e.a.target = &e.kbs.global;
+    e.a.route = 1;
+    e.a.review_project = 1;
+
+    /* A project draft shares a coarse signature with a global entry, and files on its own. */
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: tar/release-bundle\ntools: [tar]\nscope: project\n"
+                         "signatures: [\"tar::-c,-f\"]\n---\n" FOUR_SECTIONS("Bundle.", "tar -cf"),
+                         &r, &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_ADDED);
+    CHECK_INT(r.committed, 0);
+    author_result_free(&r);
+    char *global = entry_file(&e, "tar/create-archive");
+    CHECK(strstr(global, "Bundle.") == NULL);
+    free(global);
+
+    /* A body-less draft finds its entry in whichever base holds it. */
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: tar/create-archive\nsignatures: [\"tar::-c,-f,-j\"]\n---\n", &r,
+                         &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_NOTED);
+    author_result_free(&r);
+    global = entry_file(&e, "tar/create-archive");
+    CHECK(strstr(global, "tar::-c,-f,-j") != NULL);
+    free(global);
+
+    /* The model is told it may choose, and its choice routes the same way. */
+    test_file("reply", "---\nid: rsync/mirror\ntools: [rsync]\nscope: global\n---\n"
+                       "" FOUR_SECTIONS("Mirror.", "rsync -a"));
+    CHECK_INT(sig_run(&e, "rsync::-a", "rsync", "rsync",
+                      "---\nid: rsync/mirror\ntools: [rsync]\nscope: global\n---\n"
+                      "" FOUR_SECTIONS("Mirror.", "rsync -a"),
+                      &r, &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_CREATED);
+    author_result_free(&r);
+    char *mirror = entry_file(&e, "rsync/mirror");
+    CHECK(mirror != NULL);
+    free(mirror);
+    buf_printf(&p, "%s/prompt", e.home);
+    char *prompt = test_slurp(p.ptr);
+    CHECK(strstr(prompt, "its own handbook") != NULL);
+    free(prompt);
+
+    buf_free(&err);
+    buf_free(&cwd);
+    buf_free(&p);
+    env_close(&e);
+}
+
+/* Nothing gets written when the base or the lock cannot be reached. */
+static void test_intake_write_failures(void)
+{
+    struct env e;
+    struct author_result r;
+    struct buf err = BUF_INIT;
+    env_open(&e, 0);
+    CHECK_INT(author_add(&e.a, tar_entry, &r, &err), 0);
+    author_result_free(&r);
+    const char *drafts[] = {
+        "---\nid: jq/pick\ntools: [jq]\nsignatures: [jq]\n---\n" FOUR_SECTIONS("Pick.", "jq .a"),
+        "---\nid: tar/create-archive\nsignatures: [\"tar::-v\"]\n---\n",
+    };
+
+    /* An index that does not parse. */
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\nonly one column\n");
+    for (size_t k = 0; k < ARRAY_LEN(drafts); k++) {
+        buf_reset(&err);
+        CHECK_INT(author_add(&e.a, drafts[k], &r, &err), -1);
+        CHECK_INT(r.bad_draft, 0);
+        author_result_free(&r);
+    }
+    buf_reset(&err);
+    CHECK_INT(author_alias(&e.a, &e.kbs.global, "tar/create-archive", "new", &r, &err), -1);
+    author_result_free(&r);
+    struct buf index = BUF_INIT;
+    kb_index_text(&e.kbs.global, &index);
+    test_file("kb/index.tsv", index.ptr);
+    buf_free(&index);
+
+    /* A lock that cannot be taken. */
+    char *home = xstrdup(e.home);
+    setenv("VADE_HOME", "/dev/null/vade", 1);
+    for (size_t k = 0; k < ARRAY_LEN(drafts); k++) {
+        buf_reset(&err);
+        CHECK_INT(author_add(&e.a, drafts[k], &r, &err), -1);
+        CHECK(strstr(err.ptr, "home directory") != NULL);
+        author_result_free(&r);
+    }
+    buf_reset(&err);
+    CHECK_INT(sig_run(&e, "tar::-t", "tar", "tar", "NO VARIATION", &r, &err), -1);
+    CHECK_INT(r.bad_draft, 0);
+    author_result_free(&r);
+    buf_reset(&err);
+    CHECK_INT(author_alias(&e.a, &e.kbs.global, "tar/create-archive", "new", &r, &err), -1);
+    author_result_free(&r);
+    setenv("VADE_HOME", home, 1);
+    free(home);
+
+    /* An entry that is gone: an alias reports it. */
+    buf_reset(&err);
+    CHECK_INT(author_alias(&e.a, &e.kbs.global, "tar/nothing", "new", &r, &err), -1);
+    author_result_free(&r);
+    buf_free(&err);
+    env_close(&e);
+}
+
+/* The adapters over many signatures ------------------------------------------ */
+
+static void log_command(sqlite3 *db, long long ts, const char *cmd)
+{
+    struct analysis an;
+    struct buf err = BUF_INIT;
+    analyze(cmd, &an);
+    struct log_row row = {ts, "test", "s1", "/tmp", an.redacted, 1, 0};
+    CHECK_INT(logdb_insert(db, &row, &an, &err), 0);
+    analysis_free(&an);
+    buf_free(&err);
+}
+
+struct memlog {
+    FILE *f;
+    char *text;
+    size_t n;
+};
+
+static void memlog_open(struct memlog *m)
+{
+    m->text = NULL;
+    m->n = 0;
+    m->f = open_memstream(&m->text, &m->n);
+}
+
+static const char *memlog_read(struct memlog *m)
+{
+    fflush(m->f);
+    return m->text ? m->text : "";
+}
+
+static void memlog_close(struct memlog *m)
+{
+    fclose(m->f);
+    free(m->text);
+}
+
+static void set_model(struct env *e, const char *command)
+{
+    free(e->model.name);
+    e->model.name = xstrdup(command);
+}
+
+static void test_write_walks_past_bad_drafts(void)
+{
+    struct env e;
+    struct memlog out, err;
+    struct strlist sigs = STRLIST_INIT;
+    struct buf b = BUF_INIT;
+    sqlite3 *db = NULL;
+    env_open(&e, 1);
+    CHECK_INT(logdb_open(":memory:", &db, &b), 0);
+    log_command(db, 1, "jq .a");
+    log_command(db, 2, "rsync -a x y");
+    log_command(db, 3, "tshark -r c");
+    strlist_push(&sigs, "jq");
+    strlist_push(&sigs, "never:seen");
+    strlist_push(&sigs, "rsync::-a");
+    strlist_push(&sigs, "tshark::-r");
+
+    /* jq gets an unusable reply; the others are drafted from one that parses. */
+    test_file("reply", "---\nid: x/slug\ntools: [x]\n---\n" FOUR_SECTIONS("G.", "C"));
+    set_model(&e, "cat > prompt; if grep -q 'Primary tool: jq' prompt; then "
+                  "echo 'nope ghp_abcdefghijklmnopqrstuvwxyz0123456789'; else cat reply; fi");
+    memlog_open(&out);
+    memlog_open(&err);
+
+    /* The limit counts what got stored, so the bad draft does not use it up. */
+    CHECK_INT(author_write(&e.a, db, &sigs, 1, out.f, err.f), -1);
+    CHECK(strstr(memlog_read(&out), "created    rsync/slug  rsync::-a") != NULL);
+    CHECK(strstr(memlog_read(&out), "tshark") == NULL);
+    CHECK(strstr(memlog_read(&err), "vade: jq: the model's reply is not an entry") != NULL);
+    CHECK(strstr(memlog_read(&err), "vade write: never:seen is not in the log") != NULL);
+    CHECK(strstr(memlog_read(&err), "ghp_abcdef") == NULL);
+
+    /* The bad draft sank, so the next walk starts elsewhere. */
+    sqlite3_stmt *st = NULL;
+    sqlite3_prepare_v2(db, "SELECT failed FROM queue_marks WHERE sig = 'jq'", -1, &st, NULL);
+    CHECK_INT(sqlite3_step(st), SQLITE_ROW);
+    CHECK_INT(sqlite3_column_int(st, 0), 1);
+    sqlite3_finalize(st);
+    memlog_close(&out);
+    memlog_close(&err);
+
+    /* A model that cannot answer stops the walk and marks nothing. */
+    set_model(&e, "echo called >> calls; exit 3");
+    memlog_open(&out);
+    memlog_open(&err);
+    strlist_free(&sigs);
+    strlist_push(&sigs, "tshark::-r");
+    strlist_push(&sigs, "jq");
+    CHECK_INT(author_write(&e.a, db, &sigs, 0, out.f, err.f), -1);
+    char *calls = test_slurp("calls");
+    CHECK_STR(calls, "called\n");
+    free(calls);
+    CHECK(strstr(memlog_read(&err), "status 3") != NULL);
+    sqlite3_prepare_v2(db, "SELECT count(*) FROM queue_marks WHERE sig = 'tshark::-r'", -1, &st,
+                       NULL);
+    CHECK_INT(sqlite3_step(st), SQLITE_ROW);
+    CHECK_INT(sqlite3_column_int(st, 0), 0);
+    sqlite3_finalize(st);
+    memlog_close(&out);
+    memlog_close(&err);
+
+    /* A log that cannot answer stops the walk too. */
+    memlog_open(&out);
+    memlog_open(&err);
+    sqlite3_exec(db, "DROP TABLE invocations", NULL, NULL, NULL);
+    CHECK_INT(author_write(&e.a, db, &sigs, 0, out.f, err.f), -1);
+    CHECK(strstr(memlog_read(&err), "vade: ") != NULL);
+    memlog_close(&out);
+    memlog_close(&err);
+
+    sqlite3_close(db);
+    strlist_free(&sigs);
+    buf_free(&b);
+    env_close(&e);
+}
+
+static void test_write_bad_draft_kinds(void)
+{
+    static const struct {
+        const char *reply;
+        const char *fine;
+        const char *coarse;
+        const char *tool;
+        int bad;
+    } cases[] = {
+        {"nope", "jq", "jq", "jq", 1},
+        {"---\ntools: [unclosed\n---\n", "jq", "jq", "jq", 1},
+        {"---\nid: j/q\n---\n## Goal\nonly\n", "jq", "jq", "jq", 1},
+        {"---\nid: j/q\n---\n", "a b", "a b", "a b", 1},
+        {"DUPLICATE jq/none", "jq", "jq", "jq", 1},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct env e;
+        struct author_result r;
+        struct buf err = BUF_INIT;
+        env_open(&e, 0);
+        CHECK_INT(
+            sig_run(&e, cases[k].fine, cases[k].coarse, cases[k].tool, cases[k].reply, &r, &err),
+            -1);
+        CHECK_INT(r.bad_draft, cases[k].bad);
+        author_result_free(&r);
+        buf_free(&err);
+        env_close(&e);
+    }
+
+    /* A bad reply to an enrichment is the draft's fault as well. */
+    struct env e;
+    struct author_result r;
+    struct buf err = BUF_INIT;
+    env_open(&e, 0);
+    CHECK_INT(author_add(&e.a, tar_entry, &r, &err), 0);
+    author_result_free(&r);
+    CHECK_INT(sig_run(&e, "tar::-t", "tar", "tar", "maybe", &r, &err), -1);
+    CHECK_INT(r.bad_draft, 1);
+    author_result_free(&r);
+    buf_reset(&err);
+
+    /* A model that fails is not. */
+    set_model(&e, "exit 3");
+    CHECK_INT(sig_run(&e, "tar::-t", "tar", "tar", "", &r, &err), -1);
+    CHECK_INT(r.bad_draft, 0);
+    author_result_free(&r);
+    buf_reset(&err);
+    CHECK_INT(sig_run(&e, "jq", "jq", "jq", "", &r, &err), -1);
+    CHECK_INT(r.bad_draft, 0);
+    author_result_free(&r);
+    buf_free(&err);
+    env_close(&e);
+}
+
+static void test_reply(void)
+{
+    static const char good[] =
+        "Here you go.\n---\nid: rsync/mirror\ntools: [rsync]\nsignatures: [\"rsync::-a\"]\n---\n"
+        "" FOUR_SECTIONS("Mirror.", "rsync -a a b");
+    static const char bad[] =
+        "---\nid: rsync/mirror\ntools: [rsync]\nsignatures: [\"rsync::-a\"]\n---\n## Goal\nOnly.\n";
+    static const char strays[] =
+        "---\nid: rsync/mirror\ntools: [rsync]\nsignatures: [\"rsync::-a\", \"made:up\"]\n---\n"
+        "" FOUR_SECTIONS("Mirror.", "rsync -a a b");
+    static const char invented[] =
+        "---\nid: make/up\ntools: [make]\nsignatures: [\"make:up\"]\n---\n"
+        "" FOUR_SECTIONS("Up.", "make up");
+    static const struct {
+        const char *name;
+        const char *reply;
+        size_t drafts;
+        const char *log_has;
+        int stored;   /* rsync/mirror exists */
+        int declined; /* cp left the queue */
+    } cases[] = {
+        {"NONE declines all", "NONE\n", 0, "declined   -  rsync::-a", 0, 1},
+        {"NONE with a comma is prose", "  NONE, nothing here.\n", 0, "", 0, 0},
+        {"NONE then a reason on its own line", "NONE\nNothing worth keeping.\n", 0, "declined", 0,
+         1},
+        {"prose is no decision", "I cannot find that session.\n", 0, "", 0, 0},
+        {"a word starting with NONE is no decision", "NONEXISTENT session\n", 0, "", 0, 0},
+        {"an entry declines what it left out", good, 1, "declined   -  cp", 1, 1},
+        {"a bad draft keeps everything queued", bad, 1, "rejected a draft", 0, 0},
+        {"signatures nobody ran are dropped", strays, 1, "added      rsync/mirror", 1, 1},
+        {"a draft for nothing that ran is rejected", invented, 1, "covers none of the signatures",
+         0, 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct env e;
+        struct memlog log;
+        struct strlist offered = STRLIST_INIT;
+        struct buf b = BUF_INIT;
+        sqlite3 *db = NULL;
+        env_open(&e, 1);
+        CHECK_INT(logdb_open(":memory:", &db, &b), 0);
+        log_command(db, 1, "rsync -a x y");
+        log_command(db, 2, "cp a b");
+        strlist_push(&offered, "rsync::-a");
+        strlist_push(&offered, "cp");
+        memlog_open(&log);
+        size_t drafts = author_reply(&e.a, db, cases[k].reply, &offered, log.f);
+        if (drafts != cases[k].drafts)
+            test_fail(__FILE__, __LINE__, "%s: %zu drafts", cases[k].name, drafts);
+        const char *text = memlog_read(&log);
+        if (!strstr(text, cases[k].log_has))
+            test_fail(__FILE__, __LINE__, "%s: log:\n%s", cases[k].name, text);
+        char *entry = entry_file(&e, "rsync/mirror");
+        CHECK_INT(entry != NULL, cases[k].stored);
+        if (entry && cases[k].stored)
+            CHECK(strstr(entry, "made:up") == NULL);
+        free(entry);
+        memlog_close(&log);
+
+        sqlite3_stmt *st = NULL;
+        sqlite3_prepare_v2(db, "SELECT count(*) FROM queue_marks WHERE sig = 'cp'", -1, &st, NULL);
+        CHECK_INT(sqlite3_step(st), SQLITE_ROW);
+        if (sqlite3_column_int(st, 0) != cases[k].declined)
+            test_fail(__FILE__, __LINE__, "%s: declined %d", cases[k].name,
+                      sqlite3_column_int(st, 0));
+        sqlite3_finalize(st);
+
+        /* A log that cannot record the decision reports it. */
+        if (k == 0) {
+            memlog_open(&log);
+            sqlite3_exec(db, "DROP TABLE queue_marks", NULL, NULL, NULL);
+            author_reply(&e.a, db, "NONE\n", &offered, log.f);
+            CHECK(strstr(memlog_read(&log), "prepare decline") != NULL);
+            memlog_close(&log);
+        }
+        sqlite3_close(db);
+        strlist_free(&offered);
+        buf_free(&b);
+        env_close(&e);
+    }
 }
 
 void suite_author(void)
@@ -416,4 +1060,13 @@ void suite_author(void)
     RUN(test_duplicate_and_collision);
     RUN(test_add);
     RUN(test_prompts);
+    RUN(test_intake_decisions);
+    RUN(test_intake_fold_details);
+    RUN(test_intake_sees_other_writers);
+    RUN(test_intake_routes);
+    RUN(test_intake_project_stays_out_of_global);
+    RUN(test_intake_write_failures);
+    RUN(test_write_walks_past_bad_drafts);
+    RUN(test_write_bad_draft_kinds);
+    RUN(test_reply);
 }

@@ -60,6 +60,11 @@ const char author_enrich_system[] =
     "\n"
     "Never include secrets: write placeholders such as <token> or <host>.\n";
 
+const char author_scope_note[] =
+    "This repository has its own handbook. Add the line scope: project to the\n"
+    "frontmatter of an entry that is only true in this repository, and scope: global\n"
+    "to one that holds anywhere.\n";
+
 void author_result_free(struct author_result *r)
 {
     free(r->id);
@@ -71,8 +76,18 @@ void author_result_free(struct author_result *r)
 const char *author_outcome_name(enum author_outcome o)
 {
     static const char *const names[] = {"known",     "created", "enriched", "noted",
-                                        "duplicate", "added",   "updated",  "aliased"};
+                                        "duplicate", "added",   "aliased"};
     return names[o];
+}
+
+void author_report(const struct author_result *r, const char *label, FILE *out, FILE *err)
+{
+    fprintf(out, "%-9s  %s  %s\n", author_outcome_name(r->outcome), r->id ? r->id : "-", label);
+    if (r->scrubbed)
+        fprintf(err, "vade: redacted %d secret-looking word%s in %s\n", r->scrubbed,
+                r->scrubbed == 1 ? "" : "s", r->id ? r->id : "a draft");
+    if (r->commit_error)
+        fprintf(err, "vade: %s is written but not committed: %s\n", r->id, r->commit_error);
 }
 
 void author_context_from(const char *fine, const char *coarse, const char *tool, const char *text,
@@ -143,20 +158,31 @@ void author_create_prompt(const struct sig_context *c, const struct view *v, str
         buf_putc(user, '\n');
     }
 
+    struct strlist tool = STRLIST_INIT;
+    strlist_push(&tool, c->tool);
     buf_printf(user, "\nExisting entries for %s:\n", c->tool);
-    int any = 0;
+    if (author_list_entries(v, &tool, user) == 0)
+        buf_puts(user, "(none)\n");
+    strlist_free(&tool);
+}
+
+size_t author_list_entries(const struct view *v, const struct strlist *tools, struct buf *out)
+{
+    size_t listed = 0;
     for (size_t k = 0; k < v->n; k++) {
         const struct entry *e = v->v[k].e;
-        if (!strlist_has(&e->tools, c->tool))
+        int match = 0;
+        for (size_t m = 0; m < tools->n && !match; m++)
+            match = strlist_has(&e->tools, tools->v[m]);
+        if (!match)
             continue;
-        buf_printf(user, "- %s:", e->id);
+        buf_printf(out, "- %s:", e->id);
         for (size_t m = 0; m < e->aliases.n; m++)
-            buf_printf(user, "%s %s", m ? ";" : "", e->aliases.v[m]);
-        buf_putc(user, '\n');
-        any = 1;
+            buf_printf(out, "%s %s", m ? ";" : "", e->aliases.v[m]);
+        buf_putc(out, '\n');
+        listed++;
     }
-    if (!any)
-        buf_puts(user, "(none)\n");
+    return listed;
 }
 
 void author_enrich_prompt(const struct sig_context *c, const char *entry, struct buf *user)
@@ -239,6 +265,32 @@ static struct kb *owner(struct author *a, const struct kb *kb)
     return kb == &a->kbs->project ? &a->kbs->project : &a->kbs->global;
 }
 
+/* The base a finished draft belongs in. Unsure knowledge stays in the project, where review holds
+ * it. */
+static struct kb *route(const struct author *a, const struct entry *e)
+{
+    struct kbset *s = a->kbs;
+    if (!a->route)
+        return a->target;
+    if (!s->has_project)
+        return &s->global;
+    return s->has_global && e->scope && strcmp(e->scope, "global") == 0 ? &s->global : &s->project;
+}
+
+/* Take the write lock and read both bases again, to see what others wrote during a draft. */
+static int write_begin(struct author *a, int *lock, struct buf *err)
+{
+    struct kbset *s = a->kbs;
+    if (kb_lock(lock, err) != 0)
+        return -1;
+    if ((s->has_global && kb_reload(&s->global, err) != 0) ||
+        (s->has_project && kb_reload(&s->project, err) != 0)) {
+        kb_unlock(*lock);
+        return -1;
+    }
+    return 0;
+}
+
 static int store(struct author *a, struct kb *kb, const struct entry *e, const char *msg,
                  struct author_result *r, struct buf *err)
 {
@@ -248,6 +300,7 @@ static int store(struct author *a, struct kb *kb, const struct entry *e, const c
         rc = kb_reindex(kb, &warn, err);
     if (rc == 0) {
         free(r->id);
+        free(r->path);
         r->id = xstrdup(e->id);
         kb_entry_path(kb, e->id, &path);
         r->path = buf_detach(&path);
@@ -265,6 +318,17 @@ static int store(struct author *a, struct kb *kb, const struct entry *e, const c
     return rc;
 }
 
+static void result_known(const struct kb *kb, const char *id, struct author_result *r)
+{
+    struct buf path = BUF_INIT;
+    r->outcome = AUTHOR_KNOWN;
+    free(r->id);
+    free(r->path);
+    r->id = xstrdup(id);
+    kb_entry_path(kb, id, &path);
+    r->path = buf_detach(&path);
+}
+
 /* Add sig to an entry's signatures and mark it verified today. */
 static void add_signature(struct author *a, struct entry *e, const char *sig)
 {
@@ -277,22 +341,227 @@ static void add_signature(struct author *a, struct entry *e, const char *sig)
     strlist_free(&sigs);
 }
 
+static int alias_fits(const char *alias)
+{
+    return *alias && strlen(alias) <= ALIAS_LEN && !strpbrk(alias, "|\t\n");
+}
+
+/* A draft's aliases and tools join e, which keeps its own first. */
+static void adopt_names(struct entry *e, const struct entry *draft)
+{
+    struct strlist aliases = STRLIST_INIT, tools = STRLIST_INIT;
+    for (size_t k = 0; k < e->aliases.n; k++)
+        strlist_push(&aliases, e->aliases.v[k]);
+    for (size_t k = 0; k < draft->aliases.n && aliases.n < ALIASES_MAX; k++)
+        if (alias_fits(draft->aliases.v[k]))
+            strlist_add(&aliases, draft->aliases.v[k]);
+    for (size_t k = 0; k < e->tools.n; k++)
+        strlist_push(&tools, e->tools.v[k]);
+    for (size_t k = 0; k < draft->tools.n; k++)
+        if (entry_valid_tool(draft->tools.v[k]))
+            strlist_add(&tools, draft->tools.v[k]);
+    entry_set_list(e, "aliases", &aliases);
+    entry_set_list(e, "tools", &tools);
+    strlist_free(&aliases);
+    strlist_free(&tools);
+}
+
+/*
+ * Join sigs to the entry id in kb, with draft's names when there is a draft and
+ * variation as new prose when there is one. With every signature listed already,
+ * nothing changes. The caller holds the lock.
+ */
+static int fold(struct author *a, struct kb *kb, const char *id, const struct strlist *sigs,
+                const struct entry *draft, const char *variation, enum author_outcome outcome,
+                struct author_result *r, struct buf *err)
+{
+    struct entry e;
+    struct buf msg = BUF_INIT;
+    if (kb_read_entry(kb, id, &e, err) != 0)
+        return -1;
+    int fresh = 0, rc = 0;
+    for (size_t k = 0; k < sigs->n; k++)
+        fresh += !strlist_has(&e.signatures, sigs->v[k]);
+    if (!fresh) {
+        result_known(kb, id, r);
+    } else {
+        for (size_t k = 0; k < sigs->n; k++)
+            add_signature(a, &e, sigs->v[k]);
+        if (draft)
+            adopt_names(&e, draft);
+        if (variation) {
+            entry_add_variation(&e, variation);
+            buf_printf(&msg, "vade: enrich %s with %s", id, sigs->v[0]);
+        } else {
+            buf_printf(&msg, "vade: note %s in %s", sigs->v[0], id);
+        }
+        r->outcome = outcome;
+        rc = store(a, kb, &e, msg.ptr, r, err);
+    }
+    entry_free(&e);
+    buf_free(&msg);
+    return rc;
+}
+
+static int fold_locked(struct author *a, struct kb *kb, const char *id, const struct strlist *sigs,
+                       const struct entry *draft, const char *variation,
+                       enum author_outcome outcome, struct author_result *r, struct buf *err)
+{
+    int lock;
+    if (write_begin(a, &lock, err) != 0)
+        return -1;
+    int rc = fold(a, kb, id, sigs, draft, variation, outcome, r, err);
+    kb_unlock(lock);
+    return rc;
+}
+
+/* A whole draft rewritten as one variation, so a fold loses none of its prose. */
+static void draft_variation(const struct entry *e, struct buf *out)
+{
+    static const char *const sections[] = {"Goal", "Why these flags", "Gotchas", "Variations"};
+    char *command = entry_command(e->body, NULL);
+    buf_printf(out, "### %s", command ? command : e->id);
+    free(command);
+    for (size_t k = 0; k < ARRAY_LEN(sections); k++) {
+        char *text = entry_section(e->body, sections[k]);
+        if (text)
+            buf_printf(out, "\n%s%s", k ? "\n" : "", text);
+        free(text);
+    }
+    buf_putc(out, '\n');
+}
+
+/* The first entry in kb that lists sig, or with coarse set, that shares its coarse signature. */
+static const struct entry *entry_listing(const struct kb *kb, const char *sig, int coarse)
+{
+    char *want = coarse ? entry_sig_coarse(sig) : xstrdup(sig);
+    const struct entry *found = NULL;
+    for (size_t k = 0; k < kb->n && !found; k++) {
+        const struct strlist *sigs = &kb->ents[k].signatures;
+        for (size_t m = 0; m < sigs->n && !found; m++) {
+            char *have = coarse ? entry_sig_coarse(sigs->v[m]) : xstrdup(sigs->v[m]);
+            if (strcmp(have, want) == 0)
+                found = &kb->ents[k];
+            free(have);
+        }
+    }
+    free(want);
+    return found;
+}
+
+/* Give e an id no entry in kb uses yet. */
+static void unique_id(const struct kb *kb, struct entry *e)
+{
+    struct buf id = BUF_INIT, path = BUF_INIT;
+    char *base = xstrdup(e->id);
+    for (int k = 2;; k++) {
+        buf_reset(&path);
+        kb_entry_path(kb, e->id, &path);
+        if (!kb_get(kb, e->id) && access(path.ptr, F_OK) != 0)
+            break;
+        buf_reset(&id);
+        buf_printf(&id, "%s-%d", base, k);
+        entry_set(e, "id", id.ptr);
+    }
+    free(base);
+    buf_free(&id);
+    buf_free(&path);
+}
+
+/* The intake ---------------------------------------------------------------- */
+
+/* A coarse signature only restates the fine one beside it in the same draft. */
+static int restates(const struct strlist *sigs, const char *sig)
+{
+    int found = 0;
+    for (size_t k = 0; k < sigs->n && !found; k++) {
+        char *coarse = entry_sig_coarse(sigs->v[k]);
+        found = strcmp(sigs->v[k], sig) != 0 && strcmp(coarse, sig) == 0;
+        free(coarse);
+    }
+    return found;
+}
+
+/* Name the base e belongs in and check e against the rules for what gets stored. */
+static struct kb *intake_prepare(struct author *a, struct entry *e, struct buf *err)
+{
+    struct kb *kb = route(a, e);
+    if (!e->verified)
+        entry_set(e, "verified", a->today);
+    entry_set(e, "scope", kb->scope);
+    return entry_check(e, err) != 0 || entry_check_body(e->body, err) != 0 ? NULL : kb;
+}
+
+/* Decide what a finished, scrubbed draft does to kb, and do it. */
+static int intake(struct author *a, struct kb *kb, struct entry *e, enum author_outcome created,
+                  struct author_result *r, struct buf *err)
+{
+    int lock;
+    if (write_begin(a, &lock, err) != 0)
+        return -1;
+    struct strlist unlisted = STRLIST_INIT, fresh = STRLIST_INIT;
+    struct buf msg = BUF_INIT;
+    char *known = NULL, *near = NULL;
+    for (size_t k = 0; k < e->signatures.n; k++) {
+        const char *sig = e->signatures.v[k];
+        const struct entry *has = entry_listing(kb, sig, 0);
+        if (has) {
+            known = known ? known : xstrdup(has->id);
+            continue;
+        }
+        strlist_push(&unlisted, sig);
+        if (!restates(&e->signatures, sig))
+            strlist_push(&fresh, sig);
+    }
+    for (size_t k = 0; k < fresh.n && !near; k++) {
+        const struct entry *has = entry_listing(kb, fresh.v[k], 1);
+        near = has ? xstrdup(has->id) : NULL;
+    }
+
+    int rc = 0;
+    if (fresh.n == 0) {
+        result_known(kb, known, r);
+    } else if (near) {
+        struct buf text = BUF_INIT;
+        draft_variation(e, &text);
+        rc = fold(a, kb, near, &fresh, e, text.ptr, AUTHOR_ENRICHED, r, err);
+        buf_free(&text);
+    } else {
+        entry_set_list(e, "signatures", &unlisted);
+        unique_id(kb, e);
+        buf_printf(&msg, "vade: add %s", e->id);
+        r->outcome = created;
+        rc = store(a, kb, e, msg.ptr, r, err);
+    }
+    kb_unlock(lock);
+    strlist_free(&unlisted);
+    strlist_free(&fresh);
+    buf_free(&msg);
+    free(known);
+    free(near);
+    return rc;
+}
+
+/* The model adapter --------------------------------------------------------- */
+
 static int enrich(struct author *a, struct kb *kb, const char *id, const struct sig_context *c,
                   struct author_result *r, struct buf *err)
 {
     struct entry e;
-    struct buf text = BUF_INIT, user = BUF_INIT, reply = BUF_INIT, clean = BUF_INIT, msg = BUF_INIT;
+    struct buf text = BUF_INIT, user = BUF_INIT, reply = BUF_INIT, clean = BUF_INIT;
+    struct strlist sigs = STRLIST_INIT;
     char *body = NULL;
     if (kb_read_entry(kb, id, &e, err) != 0)
         return -1;
     entry_text(&e, &text);
+    entry_free(&e);
     author_enrich_prompt(c, text.ptr, &user);
+    strlist_push(&sigs, c->fine);
     int rc = model_complete(a->model, author_enrich_system, user.ptr, &reply, err);
     if (rc == 0) {
         body = unwrap(reply.ptr);
         if (strncmp(body, "NO VARIATION", 12) == 0) {
-            r->outcome = AUTHOR_NOTED;
-            buf_printf(&msg, "vade: note %s in %s", c->fine, id);
+            rc = fold_locked(a, kb, id, &sigs, NULL, NULL, AUTHOR_NOTED, r, err);
         } else {
             const char *h = line_starting(body, "### ");
             const char *nl = h ? strchr(h, '\n') : NULL;
@@ -301,26 +570,20 @@ static int enrich(struct author *a, struct kb *kb, const char *id, const struct 
                 t++;
             if (!t || !*t) {
                 buf_puts(err, "the model's reply is neither NO VARIATION nor a ### variation");
+                r->bad_draft = 1;
                 rc = -1;
             } else {
                 r->scrubbed = entry_scrub(h, &clean);
-                entry_add_variation(&e, clean.ptr);
-                r->outcome = AUTHOR_ENRICHED;
-                buf_printf(&msg, "vade: enrich %s with %s", id, c->fine);
+                rc = fold_locked(a, kb, id, &sigs, NULL, clean.ptr, AUTHOR_ENRICHED, r, err);
             }
         }
     }
-    if (rc == 0) {
-        add_signature(a, &e, c->fine);
-        rc = store(a, kb, &e, msg.ptr, r, err);
-    }
-    entry_free(&e);
     free(body);
+    strlist_free(&sigs);
     buf_free(&text);
     buf_free(&user);
     buf_free(&reply);
     buf_free(&clean);
-    buf_free(&msg);
     return rc;
 }
 
@@ -344,18 +607,12 @@ static int note_duplicate(struct author *a, const struct view *v, const char *re
     if (!it) {
         buf_printf(err, "the model called %s a duplicate of '%s', which does not exist", c->fine,
                    id);
+        r->bad_draft = 1;
     } else {
-        struct kb *kb = owner(a, it->kb);
-        struct entry e;
-        struct buf msg = BUF_INIT;
-        if (kb_read_entry(kb, id, &e, err) == 0) {
-            add_signature(a, &e, c->fine);
-            buf_printf(&msg, "vade: note %s in %s", c->fine, id);
-            r->outcome = AUTHOR_DUPLICATE;
-            rc = store(a, kb, &e, msg.ptr, r, err);
-            entry_free(&e);
-        }
-        buf_free(&msg);
+        struct strlist sigs = STRLIST_INIT;
+        strlist_push(&sigs, c->fine);
+        rc = fold_locked(a, owner(a, it->kb), id, &sigs, NULL, NULL, AUTHOR_DUPLICATE, r, err);
+        strlist_free(&sigs);
     }
     free(id);
     return rc;
@@ -383,18 +640,15 @@ static int fix_fields(struct author *a, const struct sig_context *c, struct entr
     for (size_t k = 0; k < e->tools.n; k++)
         if (entry_valid_tool(e->tools.v[k]))
             strlist_add(&tools, e->tools.v[k]);
-    for (size_t k = 0; k < e->aliases.n && aliases.n < ALIASES_MAX; k++) {
-        const char *al = e->aliases.v[k];
-        if (strlen(al) <= ALIAS_LEN && !strpbrk(al, "|\t\n"))
-            strlist_add(&aliases, al);
-    }
+    for (size_t k = 0; k < e->aliases.n && aliases.n < ALIASES_MAX; k++)
+        if (alias_fits(e->aliases.v[k]))
+            strlist_add(&aliases, e->aliases.v[k]);
     strlist_add(&sigs, c->coarse);
     strlist_add(&sigs, c->fine);
     entry_set_list(e, "tools", &tools);
     entry_set_list(e, "aliases", &aliases);
     entry_set_list(e, "signatures", &sigs);
     entry_set(e, "verified", a->today);
-    entry_set(e, "scope", a->target->scope);
     strlist_free(&tools);
     strlist_free(&aliases);
     strlist_free(&sigs);
@@ -414,55 +668,40 @@ static int scrub_entry(struct entry *e, int *scrubbed, struct buf *err)
     return rc;
 }
 
-/* Give e an id no entry in kb uses yet. */
-static void unique_id(const struct kb *kb, struct entry *e)
-{
-    struct buf id = BUF_INIT, path = BUF_INIT;
-    char *base = xstrdup(e->id);
-    for (int k = 2;; k++) {
-        buf_reset(&path);
-        kb_entry_path(kb, e->id, &path);
-        if (!kb_get(kb, e->id) && access(path.ptr, F_OK) != 0)
-            break;
-        buf_reset(&id);
-        buf_printf(&id, "%s-%d", base, k);
-        entry_set(e, "id", id.ptr);
-    }
-    free(base);
-    buf_free(&id);
-    buf_free(&path);
-}
-
 static int create(struct author *a, const struct view *v, const struct sig_context *c,
                   struct author_result *r, struct buf *err)
 {
-    struct buf user = BUF_INIT, reply = BUF_INIT, perr = BUF_INIT, msg = BUF_INIT;
+    struct buf user = BUF_INIT, reply = BUF_INIT, perr = BUF_INIT;
     struct entry e;
     char *text = NULL;
     int parsed = 0;
     author_create_prompt(c, v, &user);
+    if (a->route && a->kbs->has_project)
+        buf_printf(&user, "\n%s", author_scope_note);
     int rc = model_complete(a->model, author_create_system, user.ptr, &reply, err);
-    if (rc == 0) {
-        text = unwrap(reply.ptr);
-        if (strncmp(text, "DUPLICATE", 9) == 0) {
-            rc = note_duplicate(a, v, text, c, r, err);
-            goto done;
-        }
-        const char *found = line_starting(text, "---");
-        char *start = found ? text + (found - text) : NULL;
-        if (start)
-            entry_drop_stray_fence(start);
-        if (!start) {
-            buf_printf(err, "the model's reply is not an entry: %.80s", text);
-            rc = -1;
-        } else if (entry_parse(start, &e, &perr) != 0) {
-            buf_printf(err, "the drafted entry does not parse: %s", perr.ptr);
-            rc = -1;
-        } else {
-            parsed = 1;
-        }
+    if (rc != 0)
+        goto done;
+
+    /* From here on the model has answered, so a failure is the draft's. */
+    r->bad_draft = 1;
+    text = unwrap(reply.ptr);
+    if (strncmp(text, "DUPLICATE", 9) == 0) {
+        r->bad_draft = 0;
+        rc = note_duplicate(a, v, text, c, r, err);
+        goto done;
     }
-    if (rc == 0) {
+    const char *found = line_starting(text, "---");
+    char *start = found ? text + (found - text) : NULL;
+    if (start)
+        entry_drop_stray_fence(start);
+    if (!start) {
+        buf_printf(err, "the model's reply is not an entry: %.80s", text);
+        rc = -1;
+    } else if (entry_parse(start, &e, &perr) != 0) {
+        buf_printf(err, "the drafted entry does not parse: %s", perr.ptr);
+        rc = -1;
+    } else {
+        parsed = 1;
         drop_title(&e);
         rc = fix_fields(a, c, &e, err);
     }
@@ -471,15 +710,14 @@ static int create(struct author *a, const struct view *v, const struct sig_conte
         parsed = 0;
         rc = -1;
     }
-    if (rc == 0 && (entry_check(&e, &perr) != 0 || entry_check_body(e.body, &perr) != 0)) {
+    struct kb *kb = NULL;
+    if (rc == 0 && (kb = intake_prepare(a, &e, &perr)) == NULL) {
         buf_printf(err, "the drafted entry is invalid: %s", perr.ptr);
         rc = -1;
     }
     if (rc == 0) {
-        unique_id(a->target, &e);
-        buf_printf(&msg, "vade: add %s", e.id);
-        r->outcome = AUTHOR_CREATED;
-        rc = store(a, a->target, &e, msg.ptr, r, err);
+        r->bad_draft = 0;
+        rc = intake(a, kb, &e, AUTHOR_CREATED, r, err);
     }
     if (parsed)
         entry_free(&e);
@@ -488,7 +726,6 @@ done:
     buf_free(&user);
     buf_free(&reply);
     buf_free(&perr);
-    buf_free(&msg);
     return rc;
 }
 
@@ -611,8 +848,7 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
     const struct view_item *near = known ? NULL : lookup_coarse(&v, c->coarse);
     int rc = 0;
     if (known) {
-        r->outcome = AUTHOR_KNOWN;
-        r->id = xstrdup(known->e->id);
+        result_known(known->kb, known->e->id, r);
     } else if (!a->model) {
         buf_puts(err, "no model is configured; set model in config.toml");
         rc = -1;
@@ -628,34 +864,192 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
     return rc;
 }
 
-int author_add(struct author *a, const char *text, struct author_result *r, struct buf *err)
+int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit, FILE *out,
+                 FILE *err)
 {
-    struct buf clean = BUF_INIT, perr = BUF_INIT, msg = BUF_INIT;
+    int rc = 0, stop = 0;
+    size_t stored = 0;
+    for (size_t k = 0; !stop && k < sigs->n && (!limit || stored < limit); k++) {
+        struct sig_context sc;
+        struct author_result r;
+        struct buf e = BUF_INIT, clean = BUF_INIT;
+        int found = logdb_context(db, sigs->v[k], &sc, &e);
+        if (found > 0) {
+            fprintf(err, "vade write: %s is not in the log\n", sigs->v[k]);
+            rc = -1;
+        } else if (found < 0) {
+            fprintf(err, "vade: %s\n", e.ptr);
+            rc = -1;
+            stop = 1;
+        } else {
+            if (author_signature(a, &sc, &r, &e) == 0) {
+                author_report(&r, sigs->v[k], out, err);
+                stored++;
+            } else {
+                /* The message may quote the model, and this can be a log file. */
+                entry_scrub(e.ptr, &clean);
+                fprintf(err, "vade: %s: %s\n", sigs->v[k], clean.ptr);
+                rc = -1;
+                buf_reset(&e);
+                if (!r.bad_draft)
+                    stop = 1;
+                else if (logdb_draft_failed(db, sigs->v[k], &e) != 0)
+                    fprintf(err, "vade: %s\n", e.ptr);
+            }
+            author_result_free(&r);
+            sig_context_free(&sc);
+        }
+        buf_free(&e);
+        buf_free(&clean);
+    }
+    return rc;
+}
+
+/* Keep the signatures of e that were offered. Returns -1 when none are left. */
+static int claim_offered(struct entry *e, const struct strlist *offered, struct buf *err)
+{
+    if (!offered)
+        return 0;
+    struct strlist kept = STRLIST_INIT;
+    for (size_t k = 0; k < e->signatures.n; k++)
+        if (strlist_has(offered, e->signatures.v[k]))
+            strlist_push(&kept, e->signatures.v[k]);
+    int rc = kept.n ? 0 : -1;
+    if (rc == 0)
+        entry_set_list(e, "signatures", &kept);
+    else
+        buf_printf(err, "%s covers none of the signatures it was asked about",
+                   e->id ? e->id : "the draft");
+    strlist_free(&kept);
+    return rc;
+}
+
+static int is_blank(const char *s)
+{
+    while (isspace((unsigned char)*s))
+        s++;
+    return !*s;
+}
+
+/* An entry with no body: its signatures join the existing entry it names. */
+static int take_note(struct author *a, const struct entry *e, struct author_result *r,
+                     struct buf *err)
+{
+    struct view v;
+    const struct view_item *it = NULL;
+    kbset_view(a->kbs, &v);
+    for (size_t k = 0; k < v.n && !it && e->id; k++)
+        if (strcmp(v.v[k].e->id, e->id) == 0)
+            it = &v.v[k];
+    int rc = -1;
+    if (!it) {
+        buf_printf(err, "'%s' names no existing entry, and a new entry needs its four sections",
+                   e->id ? e->id : "");
+        r->bad_draft = 1;
+    } else if (e->signatures.n == 0) {
+        buf_printf(err, "%s adds no signatures", e->id);
+        r->bad_draft = 1;
+    } else {
+        struct kb *kb = owner(a, it->kb);
+        rc = 0;
+        for (size_t k = 0; rc == 0 && k < e->signatures.n; k++) {
+            if (!entry_valid_sig(e->signatures.v[k])) {
+                buf_printf(err, "signature '%s' is malformed", e->signatures.v[k]);
+                r->bad_draft = 1;
+                rc = -1;
+            }
+        }
+        if (rc == 0)
+            rc = fold_locked(a, kb, e->id, &e->signatures, e, NULL, AUTHOR_NOTED, r, err);
+    }
+    view_free(&v);
+    return rc;
+}
+
+/* The adapter for entries written elsewhere: from text to the intake. */
+static int take_text(struct author *a, const char *text, const struct strlist *offered,
+                     struct author_result *r, struct buf *err)
+{
+    struct buf clean = BUF_INIT, perr = BUF_INIT;
     struct entry e;
     memset(r, 0, sizeof *r);
     r->scrubbed = entry_scrub(text, &clean);
     int rc = entry_parse(clean.ptr, &e, &perr);
-    if (rc == 0) {
-        if (!e.verified)
-            entry_set(&e, "verified", a->today);
-        entry_set(&e, "scope", a->target->scope);
-        rc = entry_check(&e, &perr) != 0 || entry_check_body(e.body, &perr) != 0 ? -1 : 0;
-        if (rc == 0) {
-            int existed = kb_get(a->target, e.id) != NULL;
-            r->outcome = existed ? AUTHOR_UPDATED : AUTHOR_ADDED;
-            buf_printf(&msg, "vade: %s %s", existed ? "update" : "add", e.id);
-            rc = store(a, a->target, &e, msg.ptr, r, err);
-        } else {
+    if (rc != 0) {
+        buf_puts(err, perr.ptr);
+        r->bad_draft = 1;
+    } else {
+        drop_title(&e);
+        struct kb *kb = NULL;
+        if (claim_offered(&e, offered, err) != 0) {
+            r->bad_draft = 1;
+            rc = -1;
+        } else if (is_blank(e.body)) {
+            rc = take_note(a, &e, r, err);
+        } else if ((kb = intake_prepare(a, &e, &perr)) == NULL) {
             buf_puts(err, perr.ptr);
+            r->bad_draft = 1;
+            rc = -1;
+        } else {
+            rc = intake(a, kb, &e, AUTHOR_ADDED, r, err);
         }
         entry_free(&e);
-    } else {
-        buf_puts(err, perr.ptr);
     }
     buf_free(&clean);
     buf_free(&perr);
-    buf_free(&msg);
     return rc;
+}
+
+int author_add(struct author *a, const char *text, struct author_result *r, struct buf *err)
+{
+    return take_text(a, text, NULL, r, err);
+}
+
+static int reply_is_none(const char *reply)
+{
+    while (isspace((unsigned char)*reply))
+        reply++;
+    return strncmp(reply, "NONE", 4) == 0 && (!reply[4] || isspace((unsigned char)reply[4]));
+}
+
+size_t author_reply(struct author *a, sqlite3 *db, const char *reply, const struct strlist *offered,
+                    FILE *log)
+{
+    struct strlist parts = STRLIST_INIT;
+    int failed = 0;
+    entry_split(reply, &parts);
+    for (size_t k = 0; k < parts.n; k++) {
+        struct author_result r;
+        struct buf e = BUF_INIT;
+        if (take_text(a, parts.v[k], offered, &r, &e) == 0) {
+            author_report(&r, r.path, log, log);
+        } else {
+            fprintf(log, "vade: rejected a draft: %s\n", e.ptr);
+            failed = 1;
+        }
+        author_result_free(&r);
+        buf_free(&e);
+    }
+    size_t drafts = parts.n;
+    strlist_free(&parts);
+    if (failed || (drafts == 0 && !reply_is_none(reply)))
+        return drafts;
+
+    struct view v;
+    kbset_view(a->kbs, &v);
+    for (size_t k = 0; k < offered->n; k++) {
+        struct buf e = BUF_INIT;
+        if (lookup_sig(&v, offered->v[k])) {
+            /* the reply documented it */
+        } else if (logdb_decline(db, offered->v[k], now_ms(), &e) == 0) {
+            fprintf(log, "%-9s  -  %s\n", "declined", offered->v[k]);
+        } else {
+            fprintf(log, "vade: %s\n", e.ptr);
+        }
+        buf_free(&e);
+    }
+    view_free(&v);
+    return drafts;
 }
 
 int author_alias(struct author *a, const struct kb *kb, const char *id, const char *alias,
@@ -664,14 +1058,19 @@ int author_alias(struct author *a, const struct kb *kb, const char *id, const ch
     struct kb *k = owner(a, kb);
     struct entry e;
     struct buf msg = BUF_INIT;
+    int lock;
     memset(r, 0, sizeof *r);
     r->outcome = AUTHOR_ALIASED;
-    if (!*alias || strlen(alias) > ALIAS_LEN || strpbrk(alias, "|\t\n")) {
+    if (!alias_fits(alias)) {
         buf_printf(err, "'%s' cannot be an alias", alias);
         return -1;
     }
-    if (kb_read_entry(k, id, &e, err) != 0)
+    if (write_begin(a, &lock, err) != 0)
         return -1;
+    if (kb_read_entry(k, id, &e, err) != 0) {
+        kb_unlock(lock);
+        return -1;
+    }
     int rc = 0;
     if (strlist_has(&e.aliases, alias)) {
         r->id = xstrdup(id);
@@ -685,6 +1084,7 @@ int author_alias(struct author *a, const struct kb *kb, const char *id, const ch
         buf_printf(&msg, "vade: alias '%s' for %s", alias, id);
         rc = store(a, k, &e, msg.ptr, r, err);
     }
+    kb_unlock(lock);
     entry_free(&e);
     buf_free(&msg);
     return rc;

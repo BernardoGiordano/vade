@@ -45,6 +45,11 @@ static const char schema[] =
     "  runs    INTEGER NOT NULL,"
     "  example TEXT    NOT NULL," /* redacted */
     "  PRIMARY KEY (week, pos)"
+    ") STRICT, WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS queue_marks ("
+    "  sig      TEXT    PRIMARY KEY,"
+    "  declined INTEGER,"                   /* Unix milliseconds; NULL while it stays queued */
+    "  failed   INTEGER NOT NULL DEFAULT 0" /* drafts that came back unusable */
     ") STRICT, WITHOUT ROWID;";
 
 static int fail(sqlite3 *db, struct buf *err, const char *what)
@@ -184,10 +189,12 @@ int logdb_queue(sqlite3 *db, const char *session, queue_fn fn, void *ud, struct 
         "  (SELECT i2.argv FROM invocations i2 JOIN captures c2 ON c2.id = i2.capture_id"
         "    WHERE i2.fine = i.fine ORDER BY c2.ts DESC, c2.id DESC LIMIT 1)"
         " FROM invocations i JOIN captures c ON c.id = i.capture_id"
+        " LEFT JOIN queue_marks m ON m.sig = i.fine"
         " WHERE i.fine NOT IN (SELECT sig FROM temp.documented)"
+        "   AND m.declined IS NULL"
         "   AND (?1 IS NULL OR c.session_id = ?1)"
         " GROUP BY i.fine"
-        " ORDER BY n DESC, last DESC, i.fine";
+        " ORDER BY COALESCE(MAX(m.failed), 0), n DESC, last DESC, i.fine";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
         return fail(db, err, "prepare queue");
@@ -214,6 +221,35 @@ int logdb_queue(sqlite3 *db, const char *session, queue_fn fn, void *ud, struct 
     }
     sqlite3_finalize(st);
     return 0;
+}
+
+int logdb_decline(sqlite3 *db, const char *sig, long long ts_ms, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "INSERT INTO queue_marks (sig, declined) VALUES (?1, ?2)"
+                           " ON CONFLICT (sig) DO UPDATE SET declined = ?2",
+                           -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare decline");
+    sqlite3_bind_text(st, 1, sig, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, ts_ms);
+    int rc = sqlite3_step(st) == SQLITE_DONE ? 0 : fail(db, err, "record decline");
+    sqlite3_finalize(st);
+    return rc;
+}
+
+int logdb_draft_failed(sqlite3 *db, const char *sig, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "INSERT INTO queue_marks (sig, failed) VALUES (?1, 1)"
+                           " ON CONFLICT (sig) DO UPDATE SET failed = failed + 1",
+                           -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare draft failure");
+    sqlite3_bind_text(st, 1, sig, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st) == SQLITE_DONE ? 0 : fail(db, err, "record draft failure");
+    sqlite3_finalize(st);
+    return rc;
 }
 
 void sig_context_add_use(struct use **v, size_t *n, size_t *cap, const char *text, long long count)

@@ -36,6 +36,9 @@ int kb_find_project(const char *dir, struct buf *root, struct buf *name);
 int kb_load(struct kb *kb, const char *root, const char *scope, int project, struct buf *err);
 void kb_free(struct kb *kb);
 
+/* Load kb again from its root. On failure kb stays as it was. */
+int kb_reload(struct kb *kb, struct buf *err);
+
 /* Parse every entry file under root, sorted by id. Bad files are described in warn and skipped. */
 int kb_scan(const char *root, struct kb *kb, struct buf *warn, struct buf *err);
 

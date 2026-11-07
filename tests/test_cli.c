@@ -8,6 +8,7 @@
 #include "sig.h"
 
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -762,8 +763,140 @@ static void test_add_stream(void)
     r = CLI(stream, "add");
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.out, "added      jq/select-field") != NULL);
-    CHECK(strstr(r.out, "added      jq/raw-output") != NULL);
+    CHECK(strstr(r.out, "enriched   jq/select-field") != NULL);
     CHECK(strstr(r.err, "vade add: entry 2: id 'Bad Id'") != NULL);
+    result_free(&r);
+    test_home_end();
+}
+
+static void test_add_never_replaces(void)
+{
+    test_home_begin();
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(merge_entry, "add");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+
+    /* Someone corrects the entry by hand, then adds the old text again. */
+    char *text = test_slurp("kb/git/merge-branch.md");
+    struct buf fixed = BUF_INIT;
+    buf_printf(&fixed, "%sA hand correction.\n", text);
+    free(text);
+    test_file("kb/git/merge-branch.md", fixed.ptr);
+    buf_free(&fixed);
+    r = CLI(merge_entry, "add");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "known      git/merge-branch") != NULL);
+    result_free(&r);
+    text = test_slurp("kb/git/merge-branch.md");
+    CHECK(strstr(text, "A hand correction.") != NULL);
+    free(text);
+    test_home_end();
+}
+
+static const char jq_reply[] = "---\nid: jq/pick\ntools: [jq]\nscope: project\n---\n"
+                               "## Goal\nPick.\n## Commands\njq .a\n"
+                               "## Why these flags\nNone.\n## Gotchas\nQuote it.\n";
+
+static void test_write_session_routes(void)
+{
+    const char *home = test_home_begin();
+    struct result r = CLI(NULL, "init", "--project");
+    result_free(&r);
+    r = CLI("{\"command\": \"jq .a\", \"session_id\": \"s1\"}", "capture");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    use_model(home);
+    test_file("reply", jq_reply);
+
+    /* With a project base and no global one, the session's drafts go to the project. */
+    r = CLI(NULL, "write");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "no knowledge base yet") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "write", "--session", "s1");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "created    jq/pick") != NULL);
+    result_free(&r);
+    CHECK(access(".vade/kb/jq/pick.md", F_OK) == 0);
+
+    /* With both, the draft's scope decides; --project overrides it. */
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI("{\"command\": \"rg foo\", \"session_id\": \"s2\"}", "capture");
+    result_free(&r);
+    test_file("reply", "---\nid: rg/find\ntools: [rg]\nscope: global\n---\n"
+                       "## Goal\nFind.\n## Commands\nrg <text>\n"
+                       "## Why these flags\nNone.\n## Gotchas\nHidden files.\n");
+    r = CLI(NULL, "write", "--session", "s2");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    CHECK(access("kb/rg/find.md", F_OK) == 0);
+    r = CLI("{\"command\": \"fd foo\", \"session_id\": \"s3\"}", "capture");
+    result_free(&r);
+    test_file("reply", "---\nid: fd/find\ntools: [fd]\nscope: global\n---\n"
+                       "## Goal\nFind.\n## Commands\nfd <text>\n"
+                       "## Why these flags\nNone.\n## Gotchas\nHidden files.\n");
+    r = CLI(NULL, "write", "--session", "s3", "--project");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    CHECK(access(".vade/kb/fd/find.md", F_OK) == 0);
+    test_home_end();
+}
+
+static void test_write_passes_a_bad_draft(void)
+{
+    const char *home = test_home_begin();
+    struct buf cfg = BUF_INIT;
+    struct result r = CLI(NULL, "init");
+    result_free(&r);
+    for (int k = 0; k < 2; k++) {
+        r = CLI("{\"command\": \"jq .a\"}", "capture");
+        result_free(&r);
+    }
+    r = CLI("{\"command\": \"rsync -a x y\"}", "capture");
+    result_free(&r);
+    test_file("reply", "---\nid: rsync/mirror\ntools: [rsync]\n---\n"
+                       "## Goal\nMirror.\n## Commands\nrsync -a <a> <b>\n"
+                       "## Why these flags\nNone.\n## Gotchas\nSlashes.\n");
+    chmod(test_file("model", "#!/bin/sh\n"
+                             "cat > \"$VADE_HOME/prompt\"\n"
+                             "echo called >> \"$VADE_HOME/calls\"\n"
+                             "if grep -q 'Primary tool: jq' \"$VADE_HOME/prompt\"; then\n"
+                             "  echo 'not an entry'\n"
+                             "else\n"
+                             "  cat \"$VADE_HOME/reply\"\n"
+                             "fi\n"),
+          0755);
+    buf_printf(&cfg, "model = \"exec:'%s/model'\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    buf_free(&cfg);
+
+    /* jq tops the queue and fails, and one run still produces one entry. */
+    r = CLI(NULL, "write");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "created    rsync/mirror") != NULL);
+    CHECK(strstr(r.err, "vade: jq: the model's reply is not an entry") != NULL);
+    result_free(&r);
+
+    /* The failure stays visible at the end of the queue, and no run keeps retrying first. */
+    test_file("other", "");
+    r = CLI("{\"command\": \"tshark -r c\"}", "capture");
+    result_free(&r);
+    test_file("reply", "---\nid: tshark/read\ntools: [tshark]\n---\n"
+                       "## Goal\nRead.\n## Commands\ntshark -r <f>\n"
+                       "## Why these flags\nNone.\n## Gotchas\nBig files.\n");
+    unlink("calls");
+    r = CLI(NULL, "write");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "created    tshark/read") != NULL);
+    result_free(&r);
+    char *calls = test_slurp("calls");
+    CHECK_STR(calls, "called\n");
+    free(calls);
+    r = CLI(NULL, "new", "--all");
+    CHECK(strstr(r.out, "jq") != NULL);
     result_free(&r);
     test_home_end();
 }
@@ -1094,6 +1227,9 @@ void suite_cli(void)
     RUN(test_shell_init_setup);
     RUN(test_mcp);
     RUN(test_add_stream);
+    RUN(test_add_never_replaces);
+    RUN(test_write_session_routes);
+    RUN(test_write_passes_a_bad_draft);
     RUN(test_digest_command);
     RUN(test_quiz_command);
     RUN(test_lookup_marks_opened);

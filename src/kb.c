@@ -265,6 +265,16 @@ int kb_load(struct kb *kb, const char *root, const char *scope, int project, str
     return rc;
 }
 
+int kb_reload(struct kb *kb, struct buf *err)
+{
+    struct kb fresh;
+    if (kb_load(&fresh, kb->root, kb->scope, kb->project, err) != 0)
+        return -1;
+    kb_free(kb);
+    *kb = fresh;
+    return 0;
+}
+
 int kb_reindex(struct kb *kb, struct buf *warn, struct buf *err)
 {
     struct buf path = BUF_INIT, text = BUF_INIT;
