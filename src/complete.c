@@ -20,7 +20,7 @@ static const struct {
     {"redact", "--value", NULL},
     {"capture", "", NULL},
     {"sig", "", NULL},
-    {"setup", "claude-code --json", NULL},
+    {"setup", "claude-code --yes --print --json", NULL},
     {"doctor", "", NULL},
     {"hook", "claude-code shell", NULL},
     {"shell-init", "zsh bash", NULL},

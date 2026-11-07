@@ -64,6 +64,9 @@ void term_ask(struct term *t, const char *prompt);
 /* Ask for one of 1 to n and read the answer from in. Returns it from 0, or -1. */
 int term_pick(struct term *t, FILE *in, size_t n);
 
+/* Ask a yes-or-no question and read the answer from in. Returns 1 for y or yes. */
+int term_confirm(struct term *t, FILE *in, const char *question);
+
 /*
  * Columns padded to their widest cell, two spaces apart. The last column is
  * never padded, and a terminal cuts it to fit.

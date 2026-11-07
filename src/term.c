@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -196,6 +197,24 @@ int term_pick(struct term *t, FILE *in, size_t n)
     long k = strtol(line, &end, 10);
     end += strspn(end, " \t\r\n");
     return end == line || *end || k < 1 || (size_t)k > n ? -1 : (int)(k - 1);
+}
+
+int term_confirm(struct term *t, FILE *in, const char *question)
+{
+    struct buf prompt = BUF_INIT;
+    char line[64];
+    buf_printf(&prompt, "%s [y/N] ", question);
+    term_ask(t, prompt.ptr);
+    buf_free(&prompt);
+    if (!fgets(line, sizeof line, in)) {
+        fputc('\n', t->f);
+        return 0;
+    }
+    const char *w = line + strspn(line, " \t");
+    size_t n = strcspn(w, " \t\r\n");
+    if (w[n + strspn(w + n, " \t\r\n")] != '\0')
+        return 0;
+    return (n == 1 && (w[0] == 'y' || w[0] == 'Y')) || (n == 3 && strncasecmp(w, "yes", 3) == 0);
 }
 
 /* Markdown ----------------------------------------------------------------- */

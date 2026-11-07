@@ -810,7 +810,7 @@ static void test_shell_init_setup(void)
     CHECK_INT(r.rc, 2);
     result_free(&r);
 
-    r = CLI(NULL, "setup", "claude-code");
+    r = CLI(NULL, "setup", "claude-code", "--print");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.out, " hook claude-code\"\n") != NULL);
     CHECK(strstr(r.out, "claude mcp add --scope user vade -- ") != NULL);
@@ -826,14 +826,197 @@ static void test_shell_init_setup(void)
         {"cursor", NULL, NULL},
         {"claude-code", "--json", "--json"},
         {"--json", NULL, NULL},
+        {"claude-code", "--yes", "--print"},
+        {"claude-code", "--print", "--json"},
     };
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         r = cli(NULL,
                 (const char *const[]){"vade", "setup", bad[k][0], bad[k][1], bad[k][2], NULL});
         CHECK_INT(r.rc, 2);
-        CHECK_STR(r.err, "usage: vade setup claude-code [--json]\n");
+        CHECK_STR(r.err, "usage: vade setup claude-code [--yes | --print | --json]\n");
         result_free(&r);
     }
+}
+
+/* What vade setup claude-code leaves in a fixture Claude Code directory. */
+static void test_setup(void)
+{
+    const char *home = test_home_begin();
+    struct buf vade = BUF_INIT, cfg = BUF_INIT, settings = BUF_INIT, want = BUF_INIT;
+    struct stat st;
+    const char *file = test_file("bin/vade", "#!/bin/sh\n");
+    chmod(file, 0755);
+    self_path(file, &vade);
+    chmod(test_file("bin/claude", "#!/bin/sh\n"
+                                  "echo \"$@\" >> \"$VADE_HOME/claude.log\"\n"
+                                  "case \"$2:$CLAUDE_FAIL\" in\n"
+                                  "remove:*) echo 'No MCP server found' >&2; exit 1 ;;\n"
+                                  "add:1) echo 'scope is read-only' >&2; exit 1 ;;\n"
+                                  "esac\n"),
+          0755);
+    buf_printf(&cfg, "claude = \"%s/bin/claude\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    buf_printf(&settings, "%s/cc/settings.json", home);
+    setenv("CLAUDE_CONFIG_DIR", test_file("cc/.keep", ""), 1);
+    *strrchr(getenv("CLAUDE_CONFIG_DIR"), '/') = '\0';
+
+    static const char before[] = "{\"model\": \"opus\", \"hooks\": {\"Stop\": [{\"hooks\": "
+                                 "[{\"type\": \"command\", \"command\": \"say done\"}]}]}}";
+    test_file("cc/settings.json", before);
+    chmod(settings.ptr, 0600);
+    const char *const ask[] = {vade.ptr, "setup", "claude-code", NULL};
+    const char *const yes[] = {vade.ptr, "setup", "claude-code", "--yes", NULL};
+
+    /* No changes nothing and runs nothing. */
+    struct result r = cli("n\n", ask);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "add     PostToolUse hook, for Bash\nadd     PostToolUseFailure hook, "
+                        "for Bash\nadd     SessionEnd hook\nkeep    1 other hook\n") != NULL);
+    CHECK(strstr(r.out, "/bin/claude mcp add --scope user vade -- ") != NULL);
+    CHECK(strstr(r.out, "/cc/settings.json and run claude? [y/N] ") != NULL);
+    CHECK_STR(r.err, "vade: setup changed nothing\n");
+    char *got = test_slurp(settings.ptr);
+    CHECK_STR(got, before);
+    free(got);
+    CHECK(access("claude.log", F_OK) != 0);
+    result_free(&r);
+
+    /* Yes merges, keeps the old file and its permissions, registers the server and checks. */
+    r = cli("y\n", ask);
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.err, "");
+    CHECK(strstr(r.out, "/cc/settings.json, keeping the old file as ") != NULL);
+    CHECK(strstr(r.out, "/cc/settings.json.vade-backup\nadded   MCP server vade, at user scope\n"));
+    CHECK(strstr(r.out, "runs this vade on PostToolUse, PostToolUseFailure, SessionEnd\n"));
+    got = test_slurp("cc/settings.json.vade-backup");
+    CHECK_STR(got, before);
+    free(got);
+    CHECK(stat(settings.ptr, &st) == 0 && (st.st_mode & 0777) == 0600);
+    got = test_slurp(settings.ptr);
+    CHECK(got && strstr(got, "{\n  \"model\": \"opus\",\n") && strstr(got, "\"say done\""));
+    free(got);
+    buf_printf(&want, "mcp remove --scope user vade\nmcp add --scope user vade -- %s mcp\n",
+               vade.ptr);
+    got = test_slurp("claude.log");
+    CHECK_STR(got, want.ptr);
+    free(got);
+    result_free(&r);
+
+    /* A second run keeps every hook and writes nothing. */
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "keep    SessionEnd hook, which runs ") != NULL);
+    CHECK(strstr(r.out, "wrote") == NULL);
+    result_free(&r);
+    r = cli("", ask);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "\nRun claude? [y/N] \n") != NULL);
+    result_free(&r);
+
+    /* A claude that fails, or is missing, leaves the command to run by hand. */
+    setenv("CLAUDE_FAIL", "1", 1);
+    r = cli(NULL, yes);
+    unsetenv("CLAUDE_FAIL");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade: claude mcp add exited with status 1: scope is read-only, so "
+                        "vade's MCP server is not registered; run '") != NULL);
+    CHECK(strstr(r.err, " mcp' yourself\n") != NULL);
+    CHECK(strstr(r.out, "ok    settings  ") != NULL);
+    result_free(&r);
+    buf_reset(&cfg);
+    buf_printf(&cfg, "claude = \"%s/bin/none\"\n", home);
+    test_file("config.toml", cfg.ptr);
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade: cannot run ") && strstr(r.err, "/bin/none, so vade's MCP server"));
+    result_free(&r);
+
+    /* A config.toml that does not parse falls back to claude from PATH. */
+    test_file("config.toml", "model = \n");
+    r = cli("n\n", ask);
+    CHECK(strstr(r.err, "vade: config.toml: ") && strstr(r.err, "; running claude from PATH\n"));
+    CHECK(strstr(r.out, "run     claude mcp remove --scope user vade\n") != NULL);
+    result_free(&r);
+    buf_reset(&cfg);
+    buf_printf(&cfg, "claude = \"%s/bin/claude\"\n", home);
+    test_file("config.toml", cfg.ptr);
+
+    /* A project file that turns hooks off fails the check. */
+    test_file(".claude/settings.local.json", "{\"disableAllHooks\": true}");
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "settings.local.json sets disableAllHooks") != NULL);
+    result_free(&r);
+    unlink(".claude/settings.local.json");
+
+    /* Settings Claude Code cannot read are left alone. */
+    test_file("cc/settings.json", "{\"hooks\": {},}");
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "/cc/settings.json is not valid JSON, which allows no comments or "
+                        "trailing commas, so setup leaves it alone\n") != NULL);
+    CHECK_STR(r.out, "");
+    got = test_slurp(settings.ptr);
+    CHECK_STR(got, "{\"hooks\": {},}");
+    free(got);
+    result_free(&r);
+    unlink(settings.ptr);
+    test_file("cc/settings.json/x", "");
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "/cc/settings.json: ") != NULL);
+    result_free(&r);
+
+    /* A settings file that is a symlink stays one, and its target changes. */
+    test_file("dots/settings.json", "{}");
+    buf_reset(&want);
+    buf_printf(&want, "%s/dots/settings.json", home);
+    buf_reset(&settings);
+    buf_printf(&settings, "%s/linked/settings.json", home);
+    test_file("linked/.keep", "");
+    CHECK_INT(symlink(want.ptr, settings.ptr), 0);
+    setenv("CLAUDE_CONFIG_DIR", "linked", 1);
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(lstat(settings.ptr, &st) == 0 && S_ISLNK(st.st_mode));
+    got = test_slurp(want.ptr);
+    CHECK(got && strstr(got, "\"SessionEnd\": [") != NULL);
+    free(got);
+    result_free(&r);
+
+    /* A new Claude Code directory and its settings are private. */
+    setenv("CLAUDE_CONFIG_DIR", "fresh/cc", 1);
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(stat("fresh/cc", &st) == 0 && (st.st_mode & 0777) == 0700);
+    CHECK(stat("fresh/cc/settings.json", &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK(strstr(r.out, "wrote   fresh/cc/settings.json\n") != NULL);
+    result_free(&r);
+    chmod("fresh", 0500);
+    setenv("CLAUDE_CONFIG_DIR", "fresh/other", 1);
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade: fresh/other: ") != NULL);
+    result_free(&r);
+    chmod("fresh", 0700);
+
+    /* With no way to find Claude Code's directory, setup says so. */
+    char *saved = xstrdup(getenv("HOME"));
+    unsetenv("CLAUDE_CONFIG_DIR");
+    unsetenv("HOME");
+    r = cli(NULL, yes);
+    setenv("HOME", saved, 1);
+    free(saved);
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "vade: neither CLAUDE_CONFIG_DIR nor HOME is set, so Claude Code's settings "
+                     "cannot be found\n");
+    result_free(&r);
+
+    buf_free(&vade);
+    buf_free(&cfg);
+    buf_free(&settings);
+    buf_free(&want);
+    test_home_end();
 }
 
 static void test_doctor(void)
@@ -1529,6 +1712,7 @@ void suite_cli(void)
     RUN(test_error_paths);
     RUN(test_hook);
     RUN(test_shell_init_setup);
+    RUN(test_setup);
     RUN(test_doctor);
     RUN(test_mcp);
     RUN(test_add_stream);

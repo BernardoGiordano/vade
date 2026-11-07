@@ -109,25 +109,22 @@ static int read_tail(const char *path, size_t cap, struct buf *out)
 
 /* Settings ----------------------------------------------------------------- */
 
-enum { EV_POST, EV_FAILURE, EV_END, EV_N };
+const char *const doctor_events[DOCTOR_EVENTS] = {"PostToolUse", "PostToolUseFailure",
+                                                  "SessionEnd"};
 
-static const char *const events[EV_N] = {"PostToolUse", "PostToolUseFailure", "SessionEnd"};
-
-/* Every hook command, with its event and its group's matcher. */
+/* Every hook, with its event, its group's matcher and its path. */
 static const char hooks_sql[] =
     "SELECT e.key, json_type(?1, g.fullkey || '.matcher'),"
-    " json_extract(?1, g.fullkey || '.matcher'), json_extract(?1, h.fullkey || '.command')"
+    " json_extract(?1, g.fullkey || '.matcher'), json_extract(?1, h.fullkey || '.type'),"
+    " json_type(?1, h.fullkey || '.command'), json_extract(?1, h.fullkey || '.command'),"
+    " h.fullkey"
     " FROM json_each(?1, '$.hooks') AS e, json_each(?1, e.fullkey) AS g,"
-    " json_each(?1, g.fullkey || '.hooks') AS h"
-    " WHERE json_extract(?1, h.fullkey || '.type') = 'command'"
-    " AND json_type(?1, h.fullkey || '.command') = 'text'";
+    " json_each(?1, g.fullkey || '.hooks') AS h";
 
 /* json_type is evaluated only on valid text, which never gives NULL. */
 static const char shape_sql[] = "SELECT CASE WHEN json_valid(?1) THEN json_type(?1) END,"
                                 " CASE WHEN json_valid(?1) THEN json_type(?1, '$.disableAllHooks')"
                                 " END";
-
-enum prog_kind { PROG_THIS, PROG_OTHER, PROG_MISSING, PROG_UNKNOWN };
 
 static const char *col(sqlite3_stmt *st, int i)
 {
@@ -136,8 +133,8 @@ static const char *col(sqlite3_stmt *st, int i)
 
 static int event_index(const char *name)
 {
-    for (int k = 0; k < EV_N; k++)
-        if (name && strcmp(name, events[k]) == 0)
+    for (int k = 0; k < DOCTOR_EVENTS; k++)
+        if (name && strcmp(name, doctor_events[k]) == 0)
             return k;
     return -1;
 }
@@ -150,9 +147,9 @@ static int is_assignment(const char *w)
 
 /*
  * The program that a "<vade> hook claude-code" command runs, past any leading
- * assignments. Returns -1 when cmd is some other command.
+ * assignments, and where it sits in cmd. Returns -1 when cmd is some other command.
  */
-static int vade_hook_program(const char *cmd, struct buf *prog, int *expands)
+static int vade_hook_program(const char *cmd, struct doctor_hook *h, int *expands)
 {
     struct lexed lx;
     const struct tok *w[3];
@@ -165,24 +162,26 @@ static int vade_hook_program(const char *cmd, struct buf *prog, int *expands)
                  ? 0
                  : -1;
     if (rc == 0) {
-        buf_puts(prog, w[0]->text);
+        h->program = xstrdup(w[0]->text);
+        h->start = w[0]->start;
+        h->end = w[0]->end;
         *expands = w[0]->expands;
     }
     lex_free(&lx);
     return rc;
 }
 
-static enum prog_kind program_kind(const char *prog, int expands, const char *vade,
-                                   struct buf *path)
+static enum doctor_runs program_runs(const char *prog, int expands, const char *vade,
+                                     struct buf *path)
 {
     if (expands) {
         buf_puts(path, prog);
-        return PROG_UNKNOWN;
+        return DOCTOR_RUNS_UNKNOWN;
     }
     self_path(prog, path);
     if (access(path->ptr, X_OK) != 0)
-        return PROG_MISSING;
-    return same_file(path->ptr, vade) ? PROG_THIS : PROG_OTHER;
+        return DOCTOR_RUNS_MISSING;
+    return same_file(path->ptr, vade) ? DOCTOR_RUNS_THIS : DOCTOR_RUNS_OTHER;
 }
 
 /* A group's matcher selects the Bash tool. type is the matcher's JSON type, NULL when absent. */
@@ -206,8 +205,59 @@ static int matches_bash(const char *type, const char *m)
     return hit;
 }
 
-/* Line and column of text's first syntax error. Returns -1 when neither check can place it. */
-static int json_error_at(sqlite3 *db, const char *text, long long *line, long long *column)
+void doctor_hooks_free(struct doctor_hooks *hs)
+{
+    for (size_t k = 0; k < hs->n; k++) {
+        free(hs->v[k].at);
+        free(hs->v[k].command);
+        free(hs->v[k].matcher);
+        free(hs->v[k].program);
+        free(hs->v[k].resolved);
+    }
+    free(hs->v);
+    memset(hs, 0, sizeof *hs);
+}
+
+int doctor_hooks_read(sqlite3 *db, const char *settings, const char *vade, struct doctor_hooks *hs,
+                      struct buf *err)
+{
+    memset(hs, 0, sizeof *hs);
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(db, hooks_sql, -1, &st, NULL);
+    if (rc == SQLITE_OK)
+        sqlite3_bind_text(st, 1, settings, -1, SQLITE_STATIC);
+    while (rc == SQLITE_OK && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        rc = SQLITE_OK;
+        const char *type = col(st, 3), *ctype = col(st, 4), *cmd = col(st, 5);
+        struct doctor_hook h;
+        int ev = event_index(col(st, 0)), expands = 0;
+        memset(&h, 0, sizeof h);
+        if (!type)
+            continue;
+        if (ev < 0 || strcmp(type, "command") != 0 || !ctype || strcmp(ctype, "text") != 0 ||
+            vade_hook_program(cmd, &h, &expands) != 0) {
+            hs->others++;
+            continue;
+        }
+        struct buf path = BUF_INIT;
+        h.event = (enum doctor_event)ev;
+        h.bash = ev == DOCTOR_END || matches_bash(col(st, 1), col(st, 2));
+        h.at = xstrdup(col(st, 6));
+        h.command = xstrdup(cmd);
+        h.matcher = xstrdup(col(st, 2) ? col(st, 2) : col(st, 1) ? col(st, 1) : "");
+        h.runs = program_runs(h.program, expands, vade, &path);
+        h.resolved = buf_detach(&path);
+        VEC_PUSH(hs->v, hs->n, hs->cap, h);
+    }
+    if (rc != SQLITE_DONE) {
+        buf_printf(err, "sqlite: %s", sqlite3_errmsg(db));
+        doctor_hooks_free(hs);
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int doctor_json_error(sqlite3 *db, const char *text, long long *line, long long *column)
 {
     sqlite3_stmt *st = NULL;
     long long pos = 0; /* characters from 1; 0 when SQLite cannot say */
@@ -254,61 +304,55 @@ static int json_error_at(sqlite3 *db, const char *text, long long *line, long lo
 
 /* Report the vade hooks in one settings file, marking the events they cover in on. */
 static void settings_hooks(struct report *r, sqlite3 *db, const char *path, const char *text,
-                           const char *vade, int on[EV_N])
+                           const char *vade, int on[DOCTOR_EVENTS])
 {
-    sqlite3_stmt *st = NULL;
-    struct buf ours = BUF_INIT, prog = BUF_INIT, resolved = BUF_INIT;
-    int found = 0, rc = sqlite3_prepare_v2(db, hooks_sql, -1, &st, NULL);
-    if (rc == SQLITE_OK)
-        sqlite3_bind_text(st, 1, text, -1, SQLITE_STATIC);
-    while (rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
-        int ev = event_index(col(st, 0)), expands = 0;
-        buf_reset(&prog);
-        buf_reset(&resolved);
-        if (ev < 0 || vade_hook_program(col(st, 3), &prog, &expands) != 0)
-            continue;
-        found++;
-        if (ev != EV_END && !matches_bash(col(st, 1), col(st, 2))) {
+    struct doctor_hooks hs;
+    struct buf ours = BUF_INIT, e = BUF_INIT;
+    if (doctor_hooks_read(db, text, vade, &hs, &e) != 0) {
+        say(r, DOCTOR_FAIL, "settings", "%s: %s", path, e.ptr);
+        buf_free(&e);
+        return;
+    }
+    for (size_t k = 0; k < hs.n; k++) {
+        const struct doctor_hook *h = &hs.v[k];
+        const char *ev = doctor_events[h->event];
+        if (!h->bash) {
             say(r, DOCTOR_WARN, "settings", "%s: the %s hook that runs vade matches '%s', not Bash",
-                path, events[ev], col(st, 2) ? col(st, 2) : col(st, 1));
+                path, ev, h->matcher);
             continue;
         }
-        switch (program_kind(prog.ptr, expands, vade, &resolved)) {
-        case PROG_THIS:
-            on[ev] = 1;
-            buf_printf(&ours, "%s%s", ours.len ? ", " : "", events[ev]);
+        switch (h->runs) {
+        case DOCTOR_RUNS_THIS:
+            on[h->event] = 1;
+            buf_printf(&ours, "%s%s", ours.len ? ", " : "", ev);
             break;
-        case PROG_OTHER:
-            on[ev] = 1;
-            say(r, DOCTOR_WARN, "settings", "%s: %s runs %s, not this vade (%s)", path, events[ev],
-                resolved.ptr, vade);
+        case DOCTOR_RUNS_OTHER:
+            on[h->event] = 1;
+            say(r, DOCTOR_WARN, "settings", "%s: %s runs %s, not this vade (%s)", path, ev,
+                h->resolved, vade);
             break;
-        case PROG_MISSING:
+        case DOCTOR_RUNS_MISSING:
             say(r, DOCTOR_FAIL, "settings", "%s: %s runs %s, which is not an executable file", path,
-                events[ev], prog.ptr);
+                ev, h->program);
             break;
-        case PROG_UNKNOWN:
-            on[ev] = 1;
+        case DOCTOR_RUNS_UNKNOWN:
+            on[h->event] = 1;
             say(r, DOCTOR_WARN, "settings", "%s: %s runs %s, which vade doctor cannot resolve",
-                path, events[ev], prog.ptr);
+                path, ev, h->program);
             break;
         }
     }
-    if (rc != SQLITE_OK)
-        say(r, DOCTOR_FAIL, "settings", "%s: %s", path, sqlite3_errmsg(db));
-    else if (ours.len)
+    if (ours.len)
         say(r, DOCTOR_OK, "settings", "%s runs this vade on %s", path, ours.ptr);
-    else if (!found)
+    else if (!hs.n)
         say(r, DOCTOR_OK, "settings", "%s has no vade hooks", path);
-    sqlite3_finalize(st);
+    doctor_hooks_free(&hs);
     buf_free(&ours);
-    buf_free(&prog);
-    buf_free(&resolved);
 }
 
 /* Check one settings file. One that does not exist says nothing. */
 static void settings_file(struct report *r, sqlite3 *db, const char *path, const char *vade,
-                          int on[EV_N])
+                          int on[DOCTOR_EVENTS])
 {
     struct buf text = BUF_INIT;
     if (read_file(path, SETTINGS_MAX, &text) != 0) {
@@ -330,7 +374,7 @@ static void settings_file(struct report *r, sqlite3 *db, const char *path, const
     sqlite3_finalize(st);
 
     long long line, column;
-    if (!type && json_error_at(db, buf_str(&text), &line, &column) == 0)
+    if (!type && doctor_json_error(db, buf_str(&text), &line, &column) == 0)
         say(r, DOCTOR_FAIL, "settings",
             "%s is not valid JSON at line %lld, column %lld, so Claude Code ignores all of it",
             path, line, column);
@@ -354,7 +398,7 @@ static void settings_file(struct report *r, sqlite3 *db, const char *path, const
 static void check_settings(struct report *r, sqlite3 *db, const struct doctor_env *env)
 {
     struct buf user = BUF_INIT, path = BUF_INIT;
-    int on[EV_N] = {0};
+    int on[DOCTOR_EVENTS] = {0};
     if (env->claude_dir) {
         buf_printf(&user, "%s/settings.json", env->claude_dir);
         settings_file(r, db, user.ptr, env->vade, on);
@@ -367,20 +411,20 @@ static void check_settings(struct report *r, sqlite3 *db, const struct doctor_en
             settings_file(r, db, path.ptr, env->vade, on);
     }
 
-    if (!on[EV_POST] && !on[EV_FAILURE] && !on[EV_END]) {
+    if (!on[DOCTOR_POST] && !on[DOCTOR_FAILURE] && !on[DOCTOR_END]) {
         say(r, DOCTOR_FAIL, "settings",
             "no settings file runs vade hook claude-code, so Claude Code's commands are not "
             "captured");
-        more(r, "run '%s setup claude-code' and merge its hooks into %s", env->vade,
+        more(r, "run '%s setup claude-code' to add vade's hooks to %s", env->vade,
              user.len ? user.ptr : "~/.claude/settings.json");
     } else {
-        if (!on[EV_POST])
+        if (!on[DOCTOR_POST])
             say(r, DOCTOR_FAIL, "settings",
                 "no PostToolUse hook runs vade, so commands that succeed are not captured");
-        if (!on[EV_FAILURE])
+        if (!on[DOCTOR_FAILURE])
             say(r, DOCTOR_WARN, "settings",
                 "no PostToolUseFailure hook runs vade, so commands that fail are not captured");
-        if (!on[EV_END])
+        if (!on[DOCTOR_END])
             say(r, DOCTOR_WARN, "settings",
                 "no SessionEnd hook runs vade, so sessions end without writing entries");
     }
@@ -618,17 +662,22 @@ done:
 
 /* Entry -------------------------------------------------------------------- */
 
-enum doctor_level doctor_run(const struct doctor_env *env, struct term *out)
+enum doctor_level doctor_settings(const struct doctor_env *env, struct term *out)
 {
     struct report r = {out, DOCTOR_OK};
-    struct buf home = BUF_INIT;
     sqlite3 *db = NULL;
     if (sqlite3_open(":memory:", &db) == SQLITE_OK)
         check_settings(&r, db, env);
     else
         say(&r, DOCTOR_FAIL, "settings", "cannot open SQLite to read JSON");
     sqlite3_close(db);
+    return r.worst;
+}
 
+enum doctor_level doctor_run(const struct doctor_env *env, struct term *out)
+{
+    struct report r = {out, doctor_settings(env, out)};
+    struct buf home = BUF_INIT;
     if (vade_home(&home) != 0) {
         say(&r, DOCTOR_FAIL, "captures", "neither VADE_HOME nor HOME is set");
     } else {

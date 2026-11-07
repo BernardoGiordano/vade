@@ -90,6 +90,22 @@ static void test_mkdir_p(void)
     test_home_end();
 }
 
+static void test_write_file(void)
+{
+    struct buf b = BUF_INIT;
+    struct stat st;
+    test_home_begin();
+    CHECK_INT(write_file("plain", "a", 1), 0);
+    CHECK(stat("plain", &st) == 0 && (st.st_mode & 0777) == 0644);
+    CHECK_INT(write_file_mode("secret", "bc", 2, 0600), 0);
+    CHECK(stat("secret", &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK_INT(read_file("secret", 16, &b), 0);
+    CHECK_STR(buf_str(&b), "bc");
+    CHECK_INT(write_file_mode("missing/dir/f", "x", 1, 0600), -1);
+    buf_free(&b);
+    test_home_end();
+}
+
 static void test_read_all(void)
 {
     struct buf b = BUF_INIT;
@@ -239,6 +255,7 @@ void suite_util(void)
     RUN(test_strings);
     RUN(test_vade_home);
     RUN(test_mkdir_p);
+    RUN(test_write_file);
     RUN(test_read_all);
     RUN(test_shell_quote);
     RUN(test_self_path);

@@ -263,7 +263,7 @@ static void test_settings_files(void)
     struct doctor_env env = {f.vade, NULL, NULL, NOW_MS, 0};
     out = run_env(&env, &lv);
     CHECK_INT(lv, DOCTOR_FAIL);
-    CHECK(strstr(out, "setup claude-code' and merge its hooks into ~/.claude/settings.json\n"));
+    CHECK(strstr(out, "setup claude-code' to add vade's hooks to ~/.claude/settings.json\n"));
     free(out);
 
     /* A settings path that is a directory cannot be read. */
@@ -271,7 +271,7 @@ static void test_settings_files(void)
     out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_FAIL);
     CHECK(strstr(out, "claude/settings.json: ") != NULL);
-    CHECK(strstr(out, "merge its hooks into ") && strstr(out, "/claude/settings.json\n"));
+    CHECK(strstr(out, "to add vade's hooks to ") && strstr(out, "/claude/settings.json\n"));
     free(out);
     test_home_end();
 }

@@ -231,6 +231,29 @@ static void test_pick(void)
     }
 }
 
+static void test_confirm(void)
+{
+    static const struct {
+        const char *answer;
+        int yes;
+    } cases[] = {
+        {"y\n", 1},          {" Yes \r\n", 1}, {"YES", 1},  {"\n", 0}, {"n\n", 0},
+        {"yes please\n", 0}, {"yep\n", 0},     {"ya\n", 0}, {"", 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct sink s;
+        FILE *in = tmpfile();
+        fputs(cases[k].answer, in);
+        rewind(in);
+        sink_open(&s, 1, 0, 0);
+        CHECK_INT(term_confirm(&s.t, in, "Write it?"), cases[k].yes);
+        char *got = sink_read(&s);
+        CHECK_STR(got, *cases[k].answer ? "Write it? [y/N] " : "Write it? [y/N] \n");
+        free(got);
+        fclose(in);
+    }
+}
+
 static void test_table(void)
 {
     struct term_table tb;
@@ -285,5 +308,6 @@ void suite_term(void)
     RUN(test_markdown);
     RUN(test_pager);
     RUN(test_pick);
+    RUN(test_confirm);
     RUN(test_table);
 }

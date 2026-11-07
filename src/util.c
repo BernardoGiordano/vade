@@ -242,6 +242,11 @@ int read_file(const char *path, size_t limit, struct buf *out)
 
 int write_file(const char *path, const char *data, size_t len)
 {
+    return write_file_mode(path, data, len, 0644);
+}
+
+int write_file_mode(const char *path, const char *data, size_t len, mode_t mode)
+{
     struct buf tmp = BUF_INIT;
     buf_printf(&tmp, "%s.tmp-XXXXXX", path);
     int fd = mkstemp(tmp.ptr);
@@ -258,7 +263,7 @@ int write_file(const char *path, const char *data, size_t len)
             rc = -1;
     }
     if (rc == 0)
-        rc = fchmod(fd, 0644);
+        rc = fchmod(fd, mode);
     int saved = errno;
     if (close(fd) != 0 && rc == 0) {
         rc = -1;

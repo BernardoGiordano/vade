@@ -2,6 +2,7 @@
 #define VADE_HOOK_H
 
 #include "capture.h"
+#include "doctor.h"
 
 #include <stdio.h>
 
@@ -61,6 +62,28 @@ void hook_shell_digest(const char *vade, struct buf *out);
  * at path vade. json prints the hooks alone, as a settings object to save to a file.
  */
 int hook_claude_setup(sqlite3 *db, const char *vade, int json, struct buf *out, struct buf *err);
+
+/* What vade setup does to the vade hook on one event. */
+enum hook_step { HOOK_KEEP, HOOK_ADD, HOOK_UPDATE };
+
+struct hook_plan {
+    enum hook_step step[DOCTOR_EVENTS];
+    char *runs[DOCTOR_EVENTS]; /* the program a kept hook runs, or an updated one ran */
+    size_t others;             /* hooks that are not vade's, left as they are */
+    char *text;                /* the merged settings; NULL when nothing changes */
+};
+
+/*
+ * Merge vade's hooks into settings, the text of a Claude Code settings file,
+ * or NULL when there is none. An event keeps a Bash hook that runs the vade at
+ * path vade, or a program only a shell can resolve. A hook that runs another
+ * program is pointed at this vade, and an event with neither gets a new group.
+ * Everything else stays as it is. Returns -1 with err set when settings is
+ * not a JSON object whose hooks Claude Code can read.
+ */
+int hook_claude_merge(sqlite3 *db, const char *settings, const char *vade, struct hook_plan *plan,
+                      struct buf *err);
+void hook_plan_free(struct hook_plan *plan);
 
 /*
  * The request for entries that the session-end Claude Code run receives.

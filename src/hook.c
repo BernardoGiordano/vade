@@ -288,8 +288,9 @@ static const char claude_hooks[] = "{\n"
                                    "}\n";
 
 static const char claude_setup[] =
-    "Add these hooks to ~/.claude/settings.json, or to a project's .claude/settings.json,\n"
-    "next to any hooks already there:\n"
+    "vade setup claude-code adds these hooks itself. To add them by hand, put them in\n"
+    "~/.claude/settings.json, or a project's .claude/settings.json, next to any hooks\n"
+    "already there:\n"
     "\n"
     "@HOOKS@"
     "\n"
@@ -310,11 +311,18 @@ static const char claude_setup[] =
     "for what it left undocumented, then drafts the rest with the configured model.\n"
     "Add --no-agent to that hook's command to skip the Claude Code run.\n";
 
+/* The command each of vade's hooks runs. */
+static void hook_command(const char *vade, struct buf *out)
+{
+    shell_quote(vade, out);
+    buf_puts(out, " hook claude-code");
+}
+
 int hook_claude_setup(sqlite3 *db, const char *vade, int json, struct buf *out, struct buf *err)
 {
     struct buf path = BUF_INIT, cmd = BUF_INIT, hooks = BUF_INIT, step = BUF_INIT;
     shell_quote(vade, &path);
-    buf_printf(&cmd, "%s hook claude-code", path.ptr);
+    hook_command(vade, &cmd);
 
     sqlite3_stmt *st = NULL;
     int rc = -1;
@@ -336,6 +344,246 @@ int hook_claude_setup(sqlite3 *db, const char *vade, int json, struct buf *out, 
     buf_free(&cmd);
     buf_free(&hooks);
     buf_free(&step);
+    return rc;
+}
+
+/* Merging into settings.json ------------------------------------------------ */
+
+/* The types of the settings and of their hooks. No row when the text is not JSON. */
+static const char merge_shape_sql[] =
+    "SELECT json_type(?1), json_type(?1, '$.hooks') WHERE json_valid(?1)";
+
+static const char merge_type_sql[] = "SELECT json_type(?1, ?2)";
+
+static const char merge_set_sql[] = "SELECT json_set(?1, ?2, ?3)";
+
+/* Append a group running ?3 to the event array at ?2, which may not exist yet. */
+#define MERGE_HOOKS "'hooks', json_array(json_object('type', 'command', 'command', ?3))"
+#define MERGE_APPEND(group)                                                                        \
+    "SELECT CASE WHEN json_type(?1, ?2) IS NULL THEN json_set(?1, ?2, json_array(" group "))"      \
+    " ELSE json_insert(?1, ?2 || '[#]', " group ") END"
+
+static const char merge_add_tool_sql[] =
+    MERGE_APPEND("json_object('matcher', 'Bash', " MERGE_HOOKS ")");
+static const char merge_add_end_sql[] = MERGE_APPEND("json_object(" MERGE_HOOKS ")");
+
+/* Run sql on doc, a and b, and replace doc with what it gives. */
+static int merge_apply(sqlite3 *db, const char *sql, struct buf *doc, const char *a, const char *b,
+                       struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, doc->ptr, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, a, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, b, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW && col(st, 0)) {
+            buf_reset(doc);
+            buf_puts(doc, col(st, 0));
+            rc = 0;
+        }
+    }
+    if (rc != 0)
+        buf_printf(err, "sqlite: %s", sqlite3_errmsg(db));
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static void indent(struct buf *out, int depth)
+{
+    buf_putc(out, '\n');
+    for (int k = 0; k < depth; k++)
+        buf_puts(out, "  ");
+}
+
+/*
+ * JSON laid out as Claude Code writes its settings. Each level indents two
+ * spaces, and an empty {} or [] stays on one line.
+ */
+static void json_layout(const char *s, struct buf *out)
+{
+    int depth = 0;
+    for (const char *p = s; *p; p++) {
+        switch (*p) {
+        case '"':
+            buf_putc(out, *p);
+            for (p++; *p && *p != '"'; p++) {
+                if (*p == '\\' && p[1])
+                    buf_putc(out, *p++);
+                buf_putc(out, *p);
+            }
+            if (*p)
+                buf_putc(out, *p);
+            else
+                p--;
+            break;
+        case '{':
+        case '[':
+            buf_putc(out, *p);
+            if (p[1] == (*p == '{' ? '}' : ']'))
+                buf_putc(out, *++p);
+            else
+                indent(out, ++depth);
+            break;
+        case '}':
+        case ']':
+            indent(out, --depth);
+            buf_putc(out, *p);
+            break;
+        case ',':
+            buf_putc(out, ',');
+            indent(out, depth);
+            break;
+        case ':':
+            buf_puts(out, ": ");
+            break;
+        case ' ':
+        case '\t':
+        case '\n':
+        case '\r':
+            break;
+        default:
+            buf_putc(out, *p);
+        }
+    }
+    buf_putc(out, '\n');
+}
+
+/* Settings that Claude Code cannot read, said the way doctor says it. */
+static int merge_shape(sqlite3 *db, const char *text, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    char *type = NULL, *hooks = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(db, merge_shape_sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, text, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            found = 1;
+            type = xstrdup(col(st, 0));
+            hooks = col(st, 1) ? xstrdup(col(st, 1)) : NULL;
+        }
+    }
+    sqlite3_finalize(st);
+
+    long long line, column;
+    int rc = -1;
+    if (!found && doctor_json_error(db, text, &line, &column) == 0)
+        buf_printf(err, "is not valid JSON at line %lld, column %lld", line, column);
+    else if (!found)
+        buf_puts(err, "is not valid JSON, which allows no comments or trailing commas");
+    else if (strcmp(type, "object") != 0)
+        buf_puts(err, "holds JSON but not an object");
+    else if (hooks && strcmp(hooks, "object") != 0)
+        buf_puts(err, "has a hooks key that is not an object");
+    else
+        rc = 0;
+    free(type);
+    free(hooks);
+    return rc;
+}
+
+/* Each event vade hooks is an array, or absent. */
+static int merge_events(sqlite3 *db, const char *text, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    struct buf at = BUF_INIT;
+    int rc = sqlite3_prepare_v2(db, merge_type_sql, -1, &st, NULL) == SQLITE_OK ? 0 : -1;
+    for (int ev = 0; rc == 0 && ev < DOCTOR_EVENTS; ev++) {
+        buf_reset(&at);
+        buf_printf(&at, "$.hooks.%s", doctor_events[ev]);
+        sqlite3_reset(st);
+        sqlite3_bind_text(st, 1, text, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, at.ptr, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) != SQLITE_ROW) {
+            rc = -1;
+        } else if (col(st, 0) && strcmp(col(st, 0), "array") != 0) {
+            buf_printf(err, "has a hooks.%s key that is not an array", doctor_events[ev]);
+            rc = 1;
+        }
+    }
+    if (rc < 0)
+        buf_printf(err, "sqlite: %s", sqlite3_errmsg(db));
+    sqlite3_finalize(st);
+    buf_free(&at);
+    return rc == 0 ? 0 : -1;
+}
+
+void hook_plan_free(struct hook_plan *plan)
+{
+    for (int ev = 0; ev < DOCTOR_EVENTS; ev++)
+        free(plan->runs[ev]);
+    free(plan->text);
+    memset(plan, 0, sizeof *plan);
+}
+
+int hook_claude_merge(sqlite3 *db, const char *settings, const char *vade, struct hook_plan *plan,
+                      struct buf *err)
+{
+    struct doctor_hooks hs;
+    struct buf doc = BUF_INIT, cmd = BUF_INIT, quoted = BUF_INIT, at = BUF_INIT;
+    memset(plan, 0, sizeof *plan);
+    buf_puts(&doc, settings ? settings : "{}");
+    if (merge_shape(db, doc.ptr, err) != 0 || merge_events(db, doc.ptr, err) != 0 ||
+        doctor_hooks_read(db, doc.ptr, vade, &hs, err) != 0) {
+        buf_free(&doc);
+        return -1;
+    }
+    plan->others = hs.others;
+    shell_quote(vade, &quoted);
+
+    int rc = 0, changed = 0;
+    for (enum doctor_event ev = DOCTOR_POST; rc == 0 && ev < DOCTOR_EVENTS; ev++) {
+        const struct doctor_hook *keep = NULL;
+        for (size_t k = 0; k < hs.n && !keep; k++)
+            if (hs.v[k].event == ev && hs.v[k].bash &&
+                (hs.v[k].runs == DOCTOR_RUNS_THIS || hs.v[k].runs == DOCTOR_RUNS_UNKNOWN))
+                keep = &hs.v[k];
+        if (keep) {
+            plan->step[ev] = HOOK_KEEP;
+            plan->runs[ev] = xstrdup(keep->program);
+            continue;
+        }
+
+        /* Point every Bash hook that runs some other program at this vade. */
+        plan->step[ev] = HOOK_ADD;
+        for (size_t k = 0; rc == 0 && k < hs.n; k++) {
+            const struct doctor_hook *h = &hs.v[k];
+            if (h->event != ev || !h->bash)
+                continue;
+            buf_reset(&cmd);
+            buf_reset(&at);
+            buf_put(&cmd, h->command, h->start);
+            buf_puts(&cmd, quoted.ptr);
+            buf_puts(&cmd, h->command + h->end);
+            buf_printf(&at, "%s.command", h->at);
+            rc = merge_apply(db, merge_set_sql, &doc, at.ptr, cmd.ptr, err);
+            if (plan->step[ev] == HOOK_ADD) {
+                plan->step[ev] = HOOK_UPDATE;
+                plan->runs[ev] = xstrdup(h->resolved);
+            }
+        }
+        if (rc == 0 && plan->step[ev] == HOOK_ADD) {
+            buf_reset(&cmd);
+            buf_reset(&at);
+            hook_command(vade, &cmd);
+            buf_printf(&at, "$.hooks.%s", doctor_events[ev]);
+            rc = merge_apply(db, ev == DOCTOR_END ? merge_add_end_sql : merge_add_tool_sql, &doc,
+                             at.ptr, cmd.ptr, err);
+        }
+        changed = 1;
+    }
+    if (rc == 0 && changed) {
+        struct buf text = BUF_INIT;
+        json_layout(doc.ptr, &text);
+        plan->text = buf_detach(&text);
+    }
+    if (rc != 0)
+        hook_plan_free(plan);
+    doctor_hooks_free(&hs);
+    buf_free(&doc);
+    buf_free(&cmd);
+    buf_free(&quoted);
+    buf_free(&at);
     return rc;
 }
 

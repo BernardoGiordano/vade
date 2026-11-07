@@ -10,12 +10,6 @@
 #define VADE_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
 #else
 #define VADE_PRINTF(fmt, args)
-/* Read the file at path. Returns -1 with errno set, or with errno EFBIG past limit bytes. */
-int read_file(const char *path, size_t limit, struct buf *out);
-
-/* Replace path with data through a temporary file and rename. Returns -1 with errno set. */
-int write_file(const char *path, const char *data, size_t len);
-
 #endif
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -88,6 +82,9 @@ int read_file(const char *path, size_t limit, struct buf *out);
 
 /* Replace path with data through a temporary file and rename. Returns -1 with errno set. */
 int write_file(const char *path, const char *data, size_t len);
+
+/* write_file, leaving the file with permissions mode instead of 0644. */
+int write_file_mode(const char *path, const char *data, size_t len, mode_t mode);
 
 /* Append "<ms> who: msg" to $VADE_HOME/errors.log. For detached work with no terminal. */
 void log_error(const char *who, const char *msg);

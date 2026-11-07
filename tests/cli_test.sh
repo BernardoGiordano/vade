@@ -387,7 +387,24 @@ SHELL
 fi
 printf 'od -c /dev/null\n' | "$VADE" hook shell --exit-code 0 --cwd /tmp
 wait_for "od::-c"
-expect_has "$("$VADE" setup claude-code)" '"PostToolUseFailure": [' "setup claude-code"
+expect_has "$("$VADE" setup claude-code --print)" '"PostToolUseFailure": [' "setup --print"
+
+# vade setup merges its hooks beside others and checks them, in a home of its own.
+SET=$VADE_HOME/setup-home
+mkdir -p "$SET/.claude" "$SET/vade"
+printf '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}}\n' \
+    >"$SET/.claude/settings.json"
+printf '#!/bin/sh\necho "$@" >>"%s/claude.log"\n' "$SET" >"$SET/claude"
+chmod +x "$SET/claude"
+printf 'claude = "%s/claude"\n' "$SET" >"$SET/vade/config.toml"
+out=$(cd "$SET" && HOME=$SET VADE_HOME=$SET/vade "$VADE" setup claude-code </dev/null 2>&1 || true)
+expect_has "$out" "vade: setup changed nothing" "setup asks before it writes"
+out=$(cd "$SET" && HOME=$SET VADE_HOME=$SET/vade "$VADE" setup claude-code --yes)
+expect_has "$out" "runs this vade on PostToolUse, PostToolUseFailure, SessionEnd" \
+    "setup checks what it wrote"
+expect_has "$(cat "$SET/.claude/settings.json")" '"command": "true"' "setup keeps other hooks"
+expect_has "$(cat "$SET/claude.log")" "mcp add --scope user vade -- " \
+    "setup registers the MCP server"
 
 # vade doctor reads back the hooks setup prints, in a home of its own.
 DOC=$VADE_HOME/doctor-home
