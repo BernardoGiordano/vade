@@ -48,6 +48,10 @@ const char *test_file(const char *rel, const char *text);
 /* Contents of path, or NULL. The caller frees it. */
 char *test_slurp(const char *path);
 
+/* The worker test_proc starts through proc_detach; main dispatches here on TEST_PROC_WORKER. */
+#define TEST_PROC_WORKER "__proc-worker"
+int test_proc_worker(char *const argv[]);
+
 void suite_util(void);
 void suite_lex(void);
 void suite_sig(void);

@@ -85,6 +85,16 @@ VADE_AGENT=cli-test VADE_SHELL=/bin/sh "$SHIM" -c 'id -u >/dev/null'
 wait_for "id::-u"
 expect_not "$("$VADE" new --all)" "uname" "VADE_DISABLE skips capture"
 
+# The worker must come from the executable itself, not from what argv[0] claims.
+/bin/bash -c 'exec -a not-a-shell "$1" -c "df -k >/dev/null"' _ "$SHIM"
+wait_for "df::-k"
+
+# A payload larger than a pipe holds still arrives whole.
+padding=$(awk 'BEGIN { for (i = 0; i < 40000; i++) printf "padding " }')
+printf '{"session_id": "big", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "du -k ."}, "tool_response": {"stdout": "%s"}}' "$padding" \
+    | "$VADE" hook claude-code
+wait_for "du::-k"
+
 # Knowledge base ----------------------------------------------------------------
 
 # Run where no project knowledge base can be found above the working directory.

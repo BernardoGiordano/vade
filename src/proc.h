@@ -19,18 +19,31 @@ struct proc {
 
 /*
  * *status is the exit code, or 128 + signal. 127 means the program could
- * not be run. Returns -1 only when vade itself failed: no fork, a timeout,
- * or output over PROC_MAX_OUTPUT.
+ * not be run. Returns -1 only when vade itself failed: no process to spare,
+ * a timeout, or output over PROC_MAX_OUTPUT.
  */
 int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *status,
              struct buf *err);
 
+/* Path of the running executable, whatever argv[0] claims. Returns -1 when unknown. */
+int proc_exe_path(struct buf *out);
+
 /*
- * Fork a detached grandchild for work the caller must not wait on. It runs
- * in its own session with /dev/null as stdin, stdout and stderr and no other
- * inherited descriptors, so a caller waiting for EOF on a pipe sees it at
- * once. Returns 0 in the grandchild, 1 in the caller and -1 when fork fails.
+ * Run this executable again with argv, as a worker nobody has to wait on or
+ * reap. It starts in a fresh process image, so nothing the caller did can
+ * affect it, and main must pass argv to proc_worker_begin. The caller waits
+ * only for the worker's first stage to exit, plus the worker's reading of any
+ * input a pipe cannot hold. Returns 0, or -1 with err set.
  */
-int proc_detach(void);
+int proc_detach(const char *const *argv, const char *input, size_t inlen, struct buf *err);
+
+/*
+ * The first thing a worker does. The first stage starts the second and exits
+ * here, so this call returns only in the second, which runs in its own session
+ * with SIGHUP, SIGINT and SIGPIPE ignored, /dev/null as stdout and stderr, and
+ * no descriptors above stderr. Fills input with what proc_detach sent, or
+ * returns -1 with err set when more than max bytes or fewer than sent arrived.
+ */
+int proc_worker_begin(char *const argv[], size_t max, struct buf *input, struct buf *err);
 
 #endif

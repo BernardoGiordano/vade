@@ -16,10 +16,16 @@ const char *shim_real_shell(void);
 /* argv for the real shell; a login-shell argv[0] such as -zsh stays a login shell. */
 char **shim_argv(int argc, char *const argv[], const char *shell);
 
-/* Log script from a detached grandchild. Returns once the intermediate child exits. */
+/* The argument that makes vade-sh a detached worker instead of a shell. */
+#define SHIM_WORKER_ARG "--vade-capture"
+
+/* Log script from a detached worker, in vade-sh run again. Errors go to log_error. */
 void shim_capture_async(const char *script);
 
-/* The work done by the detached process. Returns 0 when the capture was handled. */
+/* The main function of that worker. It captures the script proc_detach sent. */
+int shim_worker(char *const argv[]);
+
+/* The work done by the worker. Returns 0 when the capture was handled. */
 int shim_capture(const char *script);
 
 #endif

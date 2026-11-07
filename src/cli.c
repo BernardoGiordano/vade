@@ -1250,7 +1250,7 @@ static int hook_claude_work(const char *payload, int agent)
     return rc;
 }
 
-/* The detached half of vade hook shell. */
+/* The worker half of vade hook shell. */
 static int hook_shell_work(const char *line, const char *cwd, const char *session, int has_exit,
                            int code)
 {
@@ -1276,7 +1276,8 @@ static int hook_shell_work(const char *line, const char *cwd, const char *sessio
 
 /*
  * vade hook exits 0 whatever happens: Claude Code shows a hook's stderr to
- * the model on exit 2, and a shell prompt must never stall or complain.
+ * the model on exit 2, and a shell prompt must never stall or complain. It
+ * hands its input to a worker, which is vade again under CLI_HOOK_WORKER.
  */
 static int cmd_hook(int argc, char *const argv[], FILE *in, FILE *err)
 {
@@ -1309,22 +1310,28 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, FILE *err)
         return 0;
     }
 
-    struct buf input = BUF_INIT;
-    if (read_all(in, HOOK_MAX_INPUT, &input) != 0) {
+    struct buf input = BUF_INIT, e = BUF_INIT;
+    int rc = 0;
+    if (strcmp(argv[1], CLI_HOOK_WORKER) == 0) {
+        rc = proc_worker_begin(argv, HOOK_MAX_INPUT, &input, &e);
+        if (rc != 0)
+            log_error("vade hook", buf_str(&e));
+        else
+            rc = claude ? hook_claude_work(input.ptr, agent)
+                        : hook_shell_work(input.ptr, cwd, session, has_exit, code);
+    } else if (read_all(in, HOOK_MAX_INPUT, &input) != 0) {
         log_error("vade hook", "input unreadable or over 16 MiB");
     } else if (!disabled()) {
-        int d = proc_detach();
-        if (d < 0)
-            log_error("vade hook", "cannot fork a detached process");
-        if (d == 0) {
-            int rc = claude ? hook_claude_work(input.ptr, agent)
-                            : hook_shell_work(input.ptr, cwd, session, has_exit, code);
-            buf_free(&input);
-            exit(rc == 0 ? 0 : 1);
-        }
+        const char **worker = xreallocarray(NULL, (size_t)argc + 1, sizeof *worker);
+        memcpy(worker, argv, ((size_t)argc + 1) * sizeof *worker);
+        worker[1] = CLI_HOOK_WORKER;
+        if (proc_detach(worker, input.ptr, input.len, &e) != 0)
+            log_error("vade hook", buf_str(&e));
+        free(worker);
     }
     buf_free(&input);
-    return 0;
+    buf_free(&e);
+    return rc == 0 ? 0 : 1;
 }
 
 /* vade shell-init, vade setup, vade mcp --------------------------------------- */
@@ -1453,7 +1460,7 @@ int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         return cmd_completion(argc, argv, out, err);
     if (strcmp(cmd, "__complete") == 0)
         return cmd_complete(argc, argv, out);
-    if (strcmp(cmd, "hook") == 0)
+    if (strcmp(cmd, "hook") == 0 || strcmp(cmd, CLI_HOOK_WORKER) == 0)
         return cmd_hook(argc, argv, in, err);
     if (strcmp(cmd, "shell-init") == 0)
         return cmd_shell_init(argc, argv, out, err);

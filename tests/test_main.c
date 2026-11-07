@@ -1,5 +1,8 @@
 #include "test.h"
 
+#include "cli.h"
+#include "shim.h"
+
 #include <ftw.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -98,6 +101,14 @@ char *test_slurp(const char *path)
 
 int main(int argc, char *argv[])
 {
+    /* proc_detach runs this executable again for hooks and the shim, as it does vade itself. */
+    if (argc > 1 && strcmp(argv[1], CLI_HOOK_WORKER) == 0)
+        return cli_main(argc, argv, stdin, stdout, stderr);
+    if (argc > 1 && strcmp(argv[1], SHIM_WORKER_ARG) == 0)
+        return shim_worker(argv);
+    if (argc > 1 && strcmp(argv[1], TEST_PROC_WORKER) == 0)
+        return test_proc_worker(argv);
+
     filter = argc > 1 ? argv[1] : NULL;
     setenv("TZ", "UTC", 1);
     tzset();

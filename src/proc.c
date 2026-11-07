@@ -1,3 +1,6 @@
+/* glibc's spawn.h declares POSIX_SPAWN_SETSID only for GNU source. */
+#define _GNU_SOURCE
+
 #include "proc.h"
 
 #include <dirent.h>
@@ -6,10 +9,32 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+/*
+ * Nothing here calls fork. On macOS a forked child inherits SQLite's os_log
+ * handle but not the log buffer holding the handle's name, so sqlite3_open in
+ * the child can fault. Under ASan, libSystem's fork handlers can also abort on
+ * a lock the allocator holds across fork. posix_spawn runs no code in a copy of
+ * this process, so neither can happen.
+ */
+
+extern char **environ;
+
+/* How long a detached worker has to start reading before proc_detach gives up. */
+#define DETACH_FEED_MS 2000
+
+/* Set in the environment of a worker's second stage, and removed by it. */
+#define WORKER_STAGE_ENV "VADE_WORKER_STAGE"
 
 static void close_fd(int *fd)
 {
@@ -18,31 +43,44 @@ static void close_fd(int *fd)
     *fd = -1;
 }
 
-static _Noreturn void child(const struct proc *p, int in[2], int out[2], int errp[2])
+/* posix_spawn takes argv without const but does not change it. */
+static char *const *spawn_argv(const char *const *argv)
 {
-    dup2(in[0], STDIN_FILENO);
-    dup2(out[1], STDOUT_FILENO);
-    dup2(errp[1], STDERR_FILENO);
-    close(in[0]);
-    close(in[1]);
-    close(out[0]);
-    close(out[1]);
-    close(errp[0]);
-    close(errp[1]);
-    signal(SIGPIPE, SIG_DFL);
+    union {
+        const char *const *in;
+        char *const *out;
+    } u = {argv};
+    return u.out;
+}
 
-    size_t n = 0;
-    while (p->argv[n])
-        n++;
-    if (n == 0)
-        _exit(127);
-    char **argv = xreallocarray(NULL, n + 1, sizeof *argv);
-    for (size_t k = 0; k < n; k++)
-        argv[k] = xstrdup(p->argv[k]);
-    argv[n] = NULL;
-    execvp(argv[0], argv);
-    dprintf(STDERR_FILENO, "%s: %s\n", p->argv[0], strerror(errno));
-    _exit(127);
+/* Start p on the pipes. Returns 0, or the errno from posix_spawnp. */
+static int spawn_child(const struct proc *p, const int in[2], const int out[2], const int errp[2],
+                       pid_t *pid)
+{
+    const int fds[] = {in[0], in[1], out[0], out[1], errp[0], errp[1]};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, out[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, errp[1], STDERR_FILENO);
+    for (size_t k = 0; k < ARRAY_LEN(fds); k++) {
+        if (fds[k] > STDERR_FILENO)
+            posix_spawn_file_actions_addclose(&fa, fds[k]);
+    }
+
+    /* proc_run ignores SIGPIPE for itself; the child gets the default back. */
+    sigset_t dfl;
+    sigemptyset(&dfl);
+    sigaddset(&dfl, SIGPIPE);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigdefault(&attr, &dfl);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+
+    int rc = posix_spawnp(pid, p->argv[0], &fa, &attr, spawn_argv(p->argv), environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    return rc;
 }
 
 /* Read what is available on *fd into b, closing it at EOF. */
@@ -120,15 +158,18 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
     ign.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &ign, &old);
 
-    pid_t pid = fork();
-    if (pid == 0)
-        child(p, in, o, e);
+    pid_t pid = -1;
+    int spawned = spawn_child(p, in, o, e, &pid);
     close_fd(&in[0]);
     close_fd(&o[1]);
     close_fd(&e[1]);
     int rc = -1;
-    if (pid < 0) {
-        buf_printf(err, "fork: %s", strerror(errno));
+    if (spawned == EAGAIN || spawned == ENOMEM) {
+        buf_printf(err, "cannot start %s: %s", p->argv[0], strerror(spawned));
+    } else if (spawned != 0) {
+        buf_printf(errout, "%s: %s\n", p->argv[0], strerror(spawned));
+        *status = 127;
+        rc = 0;
     } else {
         fcntl(in[1], F_SETFL, O_NONBLOCK);
         rc = pump(p, &in[1], &o[0], &e[0], out, errout, err);
@@ -184,36 +225,155 @@ static void detach_self(void)
     signal(SIGHUP, SIG_IGN);
     signal(SIGINT, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
-    int fd = open("/dev/null", O_RDWR);
-    if (fd >= 0) {
-        dup2(fd, STDIN_FILENO);
-        dup2(fd, STDOUT_FILENO);
-        dup2(fd, STDERR_FILENO);
-        if (fd > STDERR_FILENO)
-            close(fd);
-    }
     close_inherited_fds();
 }
 
-int proc_detach(void)
+int proc_exe_path(struct buf *out)
 {
-    /* Buffered output must not be written twice, once by each process. */
-    fflush(NULL);
-    pid_t pid = fork();
-    if (pid < 0)
+    char path[PATH_MAX];
+#ifdef __APPLE__
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0)
         return -1;
-    if (pid == 0) {
-        /* The grandchild is reparented to init, so nobody has to reap it. */
-        pid_t g = fork();
-        if (g == 0) {
-            detach_self();
-            return 0;
+    buf_puts(out, path);
+#else
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path);
+    if (n < 0 || (size_t)n == sizeof path)
+        return -1;
+    buf_put(out, path, (size_t)n);
+#endif
+    return 0;
+}
+
+/* Write to a pipe whose reader may still be starting up, until the deadline. */
+static int feed(int fd, const void *data, size_t len, long long deadline, struct buf *err)
+{
+    const char *p = data;
+    size_t sent = 0;
+    while (sent < len) {
+        long long left = deadline - now_ms();
+        if (left <= 0) {
+            buf_printf(err, "detached worker read no input for %d ms", DETACH_FEED_MS);
+            return -1;
         }
-        _exit(g < 0 ? 1 : 0);
+        struct pollfd pfd = {fd, POLLOUT, 0};
+        if (poll(&pfd, 1, (int)left) < 0) {
+            if (errno == EINTR)
+                continue;
+            buf_printf(err, "poll: %s", strerror(errno));
+            return -1;
+        }
+        ssize_t n = pfd.revents ? write(fd, p + sent, len - sent) : 0;
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno != EINTR && errno != EAGAIN) {
+            buf_printf(err, "write to detached worker: %s", strerror(errno));
+            return -1;
+        }
     }
+    return 0;
+}
+
+int proc_detach(const char *const *argv, const char *input, size_t inlen, struct buf *err)
+{
+    struct buf exe = BUF_INIT;
+    int p[2];
+    if (proc_exe_path(&exe) != 0) {
+        buf_puts(err, "cannot find the running executable");
+        buf_free(&exe);
+        return -1;
+    }
+    if (pipe(p) != 0) {
+        buf_printf(err, "pipe: %s", strerror(errno));
+        buf_free(&exe);
+        return -1;
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (p[0] != STDIN_FILENO) {
+        posix_spawn_file_actions_adddup2(&fa, p[0], STDIN_FILENO);
+        posix_spawn_file_actions_addclose(&fa, p[0]);
+    }
+    posix_spawn_file_actions_addclose(&fa, p[1]);
+    posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, STDOUT_FILENO, STDERR_FILENO);
+
+    /* Start in a new session, so a signal to the caller's group cannot reach the worker. */
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+#ifdef POSIX_SPAWN_SETSID
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+#endif
+
+    pid_t pid = -1;
+    int spawned = posix_spawn(&pid, exe.ptr, &fa, &attr, spawn_argv(argv), environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    close(p[0]);
+    buf_free(&exe);
+    if (spawned != 0) {
+        buf_printf(err, "cannot start a detached worker: %s", strerror(spawned));
+        close(p[1]);
+        return -1;
+    }
+
+    /* A worker that died must not take the caller with it through SIGPIPE. */
+    struct sigaction ign, old;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ign, &old);
+    fcntl(p[1], F_SETFL, O_NONBLOCK);
+    uint64_t header = inlen;
+    long long deadline = now_ms() + DETACH_FEED_MS;
+    int rc = feed(p[1], &header, sizeof header, deadline, err);
+    if (rc == 0)
+        rc = feed(p[1], input, inlen, deadline, err);
+    close(p[1]);
+    sigaction(SIGPIPE, &old, NULL);
+
+    /* A caller that ignores SIGCHLD has no status to reap, so a failed waitpid is no error. */
+    if (rc != 0)
+        kill(pid, SIGKILL);
     int ws = 0;
     pid_t w;
     while ((w = waitpid(pid, &ws, 0)) < 0 && errno == EINTR)
         ;
-    return w == pid && WIFEXITED(ws) && WEXITSTATUS(ws) == 0 ? 1 : -1;
+    if (rc == 0 && w == pid && !(WIFEXITED(ws) && WEXITSTATUS(ws) == 0)) {
+        buf_puts(err, "the detached worker did not start");
+        rc = -1;
+    }
+    return rc;
+}
+
+int proc_worker_begin(char *const argv[], size_t max, struct buf *input, struct buf *err)
+{
+    /* First stage: start the second on this stdin and exit, which orphans the second. */
+    if (!getenv(WORKER_STAGE_ENV)) {
+        struct buf exe = BUF_INIT;
+        pid_t pid;
+        setenv(WORKER_STAGE_ENV, "1", 1);
+        int failed =
+            proc_exe_path(&exe) != 0 || posix_spawn(&pid, exe.ptr, NULL, NULL, argv, environ) != 0;
+        buf_free(&exe);
+        exit(failed ? 1 : 0);
+    }
+    unsetenv(WORKER_STAGE_ENV);
+    detach_self();
+
+    uint64_t want;
+    if (fread(&want, sizeof want, 1, stdin) != 1) {
+        buf_puts(err, "detached worker got no input");
+        return -1;
+    }
+    if (want > max || read_all(stdin, max, input) != 0) {
+        buf_printf(err, "detached worker input unreadable or over %zu bytes", max);
+        return -1;
+    }
+    if (input->len != want) {
+        buf_printf(err, "detached worker input cut short at %zu of %llu bytes", input->len,
+                   (unsigned long long)want);
+        return -1;
+    }
+    return 0;
 }

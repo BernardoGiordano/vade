@@ -10,6 +10,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#define SHIM_MAX_SCRIPT (1u << 24)
+
 const char *shim_script(int argc, char *const argv[])
 {
     int has_c = 0;
@@ -95,6 +97,22 @@ int shim_capture(const char *script)
 
 void shim_capture_async(const char *script)
 {
-    if (proc_detach() == 0)
-        exit(shim_capture(script) == 0 ? 0 : 1);
+    const char *const argv[] = {"vade-sh", SHIM_WORKER_ARG, NULL};
+    struct buf err = BUF_INIT;
+    if (proc_detach(argv, script, strlen(script), &err) != 0)
+        log_error("vade-sh", buf_str(&err));
+    buf_free(&err);
+}
+
+int shim_worker(char *const argv[])
+{
+    struct buf script = BUF_INIT, err = BUF_INIT;
+    int rc = proc_worker_begin(argv, SHIM_MAX_SCRIPT, &script, &err);
+    if (rc == 0)
+        rc = shim_capture(script.ptr);
+    else
+        log_error("vade-sh", buf_str(&err));
+    buf_free(&script);
+    buf_free(&err);
+    return rc == 0 ? 0 : 1;
 }
