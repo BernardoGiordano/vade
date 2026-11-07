@@ -26,11 +26,16 @@
 /* Report ------------------------------------------------------------------- */
 
 struct report {
-    FILE *out;
+    struct term *out;
     enum doctor_level worst;
 };
 
 static const char *const level_names[] = {"ok", "warn", "fail"};
+static const enum term_tone level_tones[] = {TONE_GOOD, TONE_WARN, TONE_BAD};
+
+/* Columns of a finding: its level, then the link it is about. */
+#define LEVEL_WIDTH 4
+#define LINK_WIDTH  8
 
 static void say(struct report *r, enum doctor_level lv, const char *link, const char *fmt, ...)
     VADE_PRINTF(4, 5);
@@ -39,24 +44,27 @@ static void more(struct report *r, const char *fmt, ...) VADE_PRINTF(2, 3);
 static void say(struct report *r, enum doctor_level lv, const char *link, const char *fmt, ...)
 {
     va_list ap;
+    struct buf msg = BUF_INIT;
     if (lv > r->worst)
         r->worst = lv;
-    fprintf(r->out, "%-4s  %-8s  ", level_names[lv], link);
     va_start(ap, fmt);
-    vfprintf(r->out, fmt, ap);
+    buf_vprintf(&msg, fmt, ap);
     va_end(ap);
-    fputc('\n', r->out);
+    term_status(r->out, level_tones[lv], LEVEL_WIDTH, level_names[lv], "%-*s  %s", LINK_WIDTH, link,
+                buf_str(&msg));
+    buf_free(&msg);
 }
 
 /* A line under the one said last. */
 static void more(struct report *r, const char *fmt, ...)
 {
     va_list ap;
-    fputs("                ", r->out);
+    struct buf msg = BUF_INIT;
     va_start(ap, fmt);
-    vfprintf(r->out, fmt, ap);
+    buf_vprintf(&msg, fmt, ap);
     va_end(ap);
-    fputc('\n', r->out);
+    term_detail(r->out, LEVEL_WIDTH + LINK_WIDTH + 4, "%s", buf_str(&msg));
+    buf_free(&msg);
 }
 
 static void format_time(long long ms, char *out, size_t cap)
@@ -476,7 +484,7 @@ static int outcome_of(const char *line, size_t n, const char *const *names, int 
 static int is_problem(const char *line)
 {
     return (strncmp(line, "vade:", 5) == 0 && strncmp(line, "vade: redacted ", 15) != 0) ||
-           strncmp(line, "vade write:", 11) == 0 || strstr(line, " exited with status ") != NULL;
+           strstr(line, " exited with status ") != NULL;
 }
 
 static void check_session(struct report *r, const char *home)
@@ -610,7 +618,7 @@ done:
 
 /* Entry -------------------------------------------------------------------- */
 
-enum doctor_level doctor_run(const struct doctor_env *env, FILE *out)
+enum doctor_level doctor_run(const struct doctor_env *env, struct term *out)
 {
     struct report r = {out, DOCTOR_OK};
     struct buf home = BUF_INIT;

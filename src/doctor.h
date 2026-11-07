@@ -1,7 +1,7 @@
 #ifndef VADE_DOCTOR_H
 #define VADE_DOCTOR_H
 
-#include <stdio.h>
+#include "term.h"
 
 /*
  * vade doctor walks the capture chain and says what each link shows:
@@ -27,6 +27,6 @@ struct doctor_env {
 };
 
 /* Print one line per finding to out. Returns the worst level found. */
-enum doctor_level doctor_run(const struct doctor_env *env, FILE *out);
+enum doctor_level doctor_run(const struct doctor_env *env, struct term *out);
 
 #endif

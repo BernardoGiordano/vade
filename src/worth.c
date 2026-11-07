@@ -143,6 +143,12 @@ void worth_list_free(struct worth_list *l)
     memset(l, 0, sizeof *l);
 }
 
+const char *worth_reason(enum worth_level level)
+{
+    static const char *const reasons[] = {"you run it", "new flags", "new command"};
+    return reasons[level];
+}
+
 void worth_sigs(const struct worth_list *l, struct strlist *out)
 {
     for (size_t k = 0; k < l->n; k++)

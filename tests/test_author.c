@@ -812,6 +812,7 @@ static void log_command(sqlite3 *db, long long ts, const char *cmd)
 
 struct memlog {
     FILE *f;
+    struct term t;
     char *text;
     size_t n;
 };
@@ -821,6 +822,7 @@ static void memlog_open(struct memlog *m)
     m->text = NULL;
     m->n = 0;
     m->f = open_memstream(&m->text, &m->n);
+    term_open(&m->t, m->f);
 }
 
 static const char *memlog_read(struct memlog *m)
@@ -866,11 +868,11 @@ static void test_write_walks_past_bad_drafts(void)
     memlog_open(&err);
 
     /* The limit counts what got stored, so the bad draft does not use it up. */
-    CHECK_INT(author_write(&e.a, db, &sigs, 1, out.f, err.f), -1);
-    CHECK(strstr(memlog_read(&out), "created    rsync/slug  rsync::-a") != NULL);
+    CHECK_INT(author_write(&e.a, db, &sigs, 1, &out.t, &err.t), -1);
+    CHECK(strstr(memlog_read(&out), "created    rsync/slug                    rsync::-a") != NULL);
     CHECK(strstr(memlog_read(&out), "tshark") == NULL);
     CHECK(strstr(memlog_read(&err), "vade: jq: the model's reply is not an entry") != NULL);
-    CHECK(strstr(memlog_read(&err), "vade write: never:seen is not in the log") != NULL);
+    CHECK(strstr(memlog_read(&err), "vade: never:seen is not in the log") != NULL);
     CHECK(strstr(memlog_read(&err), "ghp_abcdef") == NULL);
 
     /* The bad draft sank, so the next walk starts elsewhere. */
@@ -889,7 +891,7 @@ static void test_write_walks_past_bad_drafts(void)
     strlist_free(&sigs);
     strlist_push(&sigs, "tshark::-r");
     strlist_push(&sigs, "jq");
-    CHECK_INT(author_write(&e.a, db, &sigs, 0, out.f, err.f), -1);
+    CHECK_INT(author_write(&e.a, db, &sigs, 0, &out.t, &err.t), -1);
     char *calls = test_slurp("calls");
     CHECK_STR(calls, "called\n");
     free(calls);
@@ -906,7 +908,7 @@ static void test_write_walks_past_bad_drafts(void)
     memlog_open(&out);
     memlog_open(&err);
     sqlite3_exec(db, "DROP TABLE invocations", NULL, NULL, NULL);
-    CHECK_INT(author_write(&e.a, db, &sigs, 0, out.f, err.f), -1);
+    CHECK_INT(author_write(&e.a, db, &sigs, 0, &out.t, &err.t), -1);
     CHECK(strstr(memlog_read(&err), "vade: ") != NULL);
     memlog_close(&out);
     memlog_close(&err);
@@ -992,13 +994,15 @@ static void test_reply(void)
         int stored;   /* rsync/mirror exists */
         int declined; /* cp left the queue */
     } cases[] = {
-        {"NONE declines all", "NONE\n", 0, "declined   -  rsync::-a", 0, 1},
+        {"NONE declines all", "NONE\n", 0, "declined   -                             rsync::-a", 0,
+         1},
         {"NONE with a comma is prose", "  NONE, nothing here.\n", 0, "", 0, 0},
         {"NONE then a reason on its own line", "NONE\nNothing worth keeping.\n", 0, "declined", 0,
          1},
         {"prose is no decision", "I cannot find that session.\n", 0, "", 0, 0},
         {"a word starting with NONE is no decision", "NONEXISTENT session\n", 0, "", 0, 0},
-        {"an entry declines what it left out", good, 1, "declined   -  cp", 1, 1},
+        {"an entry declines what it left out", good, 1,
+         "declined   -                             cp", 1, 1},
         {"a bad draft keeps everything queued", bad, 1, "rejected a draft", 0, 0},
         {"signatures nobody ran are dropped", strays, 1, "added      rsync/mirror", 1, 1},
         {"a draft for nothing that ran is rejected", invented, 1, "covers none of the signatures",
@@ -1017,7 +1021,7 @@ static void test_reply(void)
         strlist_push(&offered, "rsync::-a");
         strlist_push(&offered, "cp");
         memlog_open(&log);
-        size_t drafts = author_reply(&e.a, db, cases[k].reply, &offered, log.f);
+        size_t drafts = author_reply(&e.a, db, cases[k].reply, &offered, &log.t);
         if (drafts != cases[k].drafts)
             test_fail(__FILE__, __LINE__, "%s: %zu drafts", cases[k].name, drafts);
         const char *text = memlog_read(&log);
@@ -1042,7 +1046,7 @@ static void test_reply(void)
         if (k == 0) {
             memlog_open(&log);
             sqlite3_exec(db, "DROP TABLE queue_marks", NULL, NULL, NULL);
-            author_reply(&e.a, db, "NONE\n", &offered, log.f);
+            author_reply(&e.a, db, "NONE\n", &offered, &log.t);
             CHECK(strstr(memlog_read(&log), "prepare decline") != NULL);
             memlog_close(&log);
         }

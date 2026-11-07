@@ -3,6 +3,7 @@
 #include "analyze.h"
 #include "author.h"
 #include "capture.h"
+#include "card.h"
 #include "complete.h"
 #include "config.h"
 #include "digest.h"
@@ -19,6 +20,7 @@
 #include "redact.h"
 #include "sig.h"
 #include "sync.h"
+#include "term.h"
 #include "util.h"
 #include "worth.h"
 
@@ -42,8 +44,10 @@ static const char usage[] =
     "       vade <command> [args]\n"
     "\n"
     "look things up:\n"
-    "  <query>                   print the entry for a command, signature or phrase\n"
-    "  why [--project] <command> explain a command, drafting entries for what is missing\n"
+    "  <query>                   what an entry says about a command, signature or phrase\n"
+    "  --full <query>            the whole entry; --raw prints its file as it is\n"
+    "  why [--project] <command> what a command's flags do, drafting entries for what is "
+    "missing\n"
     "  new [-n N | --all]        operations you run most and have never written up\n"
     "  digest [--once]           this week's picks; --once prints them only the first time\n"
     "  quiz [-n N]               questions on entries you have not read in a month\n"
@@ -86,7 +90,8 @@ static const char usage[] =
     "  VADE_SESSION              session id that vade-sh records\n"
     "  VADE_DISABLE=1            vade-sh and vade hook capture nothing; vade digest --once is "
     "silent\n"
-    "  NO_COLOR                  print entries without highlighting\n";
+    "  NO_COLOR                  print to a terminal without colour\n"
+    "  PAGER                     pager for text longer than the terminal (default less)\n";
 
 static const char kb_readme[] =
     "# vade knowledge base\n"
@@ -111,7 +116,7 @@ static void add_count(const char *agent, long long count, long long last_ms, voi
     *(long long *)ud += count;
 }
 
-static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_new(int argc, char *const argv[], struct term *out, struct term *err)
 {
     struct worth_list rows = {NULL, 0, 0};
     long long captured = 0;
@@ -123,12 +128,12 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             long n = strtol(argv[++i], &end, 10);
             if (*end || n <= 0) {
-                fprintf(err, "vade new: -n needs a positive number\n");
+                term_say(err, "-n needs a positive number");
                 return 2;
             }
             limit = (size_t)n;
         } else {
-            fprintf(err, "vade new: unknown argument '%s'\n", argv[i]);
+            term_say(err, "unknown argument '%s'", argv[i]);
             return 2;
         }
     }
@@ -148,34 +153,38 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
     }
     sqlite3_close(db);
     if (rc != 0)
-        fprintf(err, "vade: %s\n", buf_str(&e));
+        term_say(err, "%s", buf_str(&e));
 
     if (rc == 0 && rows.n == 0 && captured == 0)
-        fputs("Nothing queued: vade has captured no commands yet. Run 'vade doctor' to see why.\n",
-              out);
+        term_line(
+            out,
+            "Nothing queued: vade has captured no commands yet. Run 'vade doctor' to see why.");
     else if (rc == 0 && rows.n == 0)
-        fprintf(out,
-                "Nothing queued: vade has captured %lld command%s, and each has an entry, was "
-                "declined or is not worth one.\n",
-                captured, captured == 1 ? "" : "s");
+        term_line(out,
+                  "Nothing queued: vade has captured %lld command%s, and each has an entry, was "
+                  "declined or is not worth one.",
+                  captured, captured == 1 ? "" : "s");
     if (rc == 0 && rows.n > 0) {
         size_t shown = limit && limit < rows.n ? limit : rows.n;
-        int width = 9;
+        struct term_table tb;
+        term_table_init(&tb, 5);
+        tb.head = 1;
+        tb.right = 1;
+        tb.cap[3] = SIG_WIDTH_MAX;
+        term_table_add(
+            &tb, (const char *const[]){"COUNT", "LAST SEEN", "REASON", "SIGNATURE", "EXAMPLE"});
         for (size_t k = 0; k < shown; k++) {
-            size_t len = strlen(rows.v[k].fine);
-            if (len > (size_t)width)
-                width = len > SIG_WIDTH_MAX ? SIG_WIDTH_MAX : (int)len;
-        }
-        fprintf(out, "%5s  %-16s  %-*s  %s\n", "COUNT", "LAST SEEN", width, "SIGNATURE", "EXAMPLE");
-        for (size_t k = 0; k < shown; k++) {
-            char when[32];
+            char when[32], count[24];
             struct buf ex = BUF_INIT;
             format_time(rows.v[k].last_ms, when, sizeof when);
+            snprintf(count, sizeof count, "%lld", rows.v[k].count);
             one_line(rows.v[k].example, EXAMPLE_MAX, &ex);
-            fprintf(out, "%5lld  %-16s  %-*s  %s\n", rows.v[k].count, when, width, rows.v[k].fine,
-                    buf_str(&ex));
+            term_table_add(&tb, (const char *const[]){count, when, worth_reason(rows.v[k].level),
+                                                      rows.v[k].fine, buf_str(&ex)});
             buf_free(&ex);
         }
+        term_table_print(out, &tb);
+        term_table_free(&tb);
     }
     worth_list_free(&rows);
     buf_free(&e);
@@ -184,10 +193,10 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
 
 /* vade capture, vade sig --------------------------------------------------- */
 
-static int cmd_capture(int argc, FILE *in, FILE *err)
+static int cmd_capture(int argc, FILE *in, struct term *err)
 {
     if (argc != 2) {
-        fputs("usage: vade capture\n", err);
+        term_line(err, "usage: vade capture");
         return 2;
     }
     struct buf input = BUF_INIT, e = BUF_INIT;
@@ -196,13 +205,13 @@ static int cmd_capture(int argc, FILE *in, FILE *err)
     int stored = 0, rc = 1;
 
     if (read_all(in, CAPTURE_MAX_INPUT, &input) != 0) {
-        fprintf(err, "vade capture: input unreadable or over %u bytes\n", CAPTURE_MAX_INPUT);
+        term_say(err, "input unreadable or over %u bytes", CAPTURE_MAX_INPUT);
     } else if (capture_open(&db, &e) != 0 || capture_parse_json(db, input.ptr, &c, &e) != 0) {
-        fprintf(err, "vade: %s\n", buf_str(&e));
+        term_say(err, "%s", buf_str(&e));
     } else {
         rc = capture_store(db, &c, &stored, &e) == 0 ? 0 : 1;
         if (rc != 0)
-            fprintf(err, "vade: %s\n", buf_str(&e));
+            term_say(err, "%s", buf_str(&e));
         capture_free(&c);
     }
     sqlite3_close(db);
@@ -220,10 +229,10 @@ static void join_args(int argc, char *const argv[], int from, struct buf *out)
     }
 }
 
-static int cmd_sig(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_sig(int argc, char *const argv[], struct term *out, struct term *err)
 {
     if (argc < 3) {
-        fputs("usage: vade sig <command>\n", err);
+        term_line(err, "usage: vade sig <command>");
         return 2;
     }
     struct buf cmd = BUF_INIT;
@@ -231,17 +240,17 @@ static int cmd_sig(int argc, char *const argv[], FILE *out, FILE *err)
     struct analysis a;
     analyze(cmd.ptr, &a);
     if (a.dropped) {
-        fputs("dropped: the command matches the denylist and is never logged\n", out);
+        term_line(out, "dropped: the command matches the denylist and is never logged");
     } else {
-        int width = 0;
-        for (size_t k = 0; k < a.ninv; k++) {
-            size_t len = strlen(a.inv[k].fine);
-            if (len > (size_t)width)
-                width = len > SIG_WIDTH_MAX ? SIG_WIDTH_MAX : (int)len;
-        }
-        fprintf(out, "%s\n", a.redacted);
+        struct term_table tb;
+        term_table_init(&tb, 2);
+        tb.indent = 2;
+        tb.cap[0] = SIG_WIDTH_MAX;
         for (size_t k = 0; k < a.ninv; k++)
-            fprintf(out, "  %-*s  %s\n", width, a.inv[k].fine, a.inv[k].text);
+            term_table_add(&tb, (const char *const[]){a.inv[k].fine, a.inv[k].text});
+        term_line(out, "%s", a.redacted);
+        term_table_print(out, &tb);
+        term_table_free(&tb);
     }
     analysis_free(&a);
     buf_free(&cmd);
@@ -260,7 +269,7 @@ struct ctx {
     char cwd[PATH_MAX];
 };
 
-static int ctx_open(struct ctx *c, FILE *err)
+static int ctx_open(struct ctx *c, struct term *err)
 {
     struct buf e = BUF_INIT;
     memset(c, 0, sizeof *c);
@@ -274,7 +283,7 @@ static int ctx_open(struct ctx *c, FILE *err)
     if (rc == 0)
         rc = kbset_open(&c->kbs, c->cwd[0] ? c->cwd : NULL, &e);
     if (rc != 0)
-        fprintf(err, "vade: %s\n", buf_str(&e));
+        term_say(err, "%s", buf_str(&e));
     buf_free(&e);
     return rc;
 }
@@ -302,39 +311,38 @@ static void ctx_close(struct ctx *c)
     model_free(&c->model);
 }
 
-static int ctx_has_kb(const struct ctx *c, FILE *err)
+static int ctx_has_kb(const struct ctx *c, struct term *err)
 {
     if (c->kbs.has_global || c->kbs.has_project)
         return 1;
-    fputs("vade: no knowledge base yet; run 'vade init' to start one\n", err);
+    term_say(err, "no knowledge base yet; run 'vade init' to start one");
     return 0;
 }
 
 /* 0 with a model, 1 without one, -1 when the model key is malformed. */
-static int ctx_model(struct ctx *c, FILE *err)
+static int ctx_model(struct ctx *c, struct term *err)
 {
     struct buf e = BUF_INIT;
     int rc = model_init(&c->model, &c->cfg, &e);
     c->has_model = rc == 0;
     if (rc < 0)
-        fprintf(err, "vade: config.toml: %s\n", e.ptr);
+        term_say(err, "config.toml: %s", e.ptr);
     buf_free(&e);
     return rc;
 }
 
-static struct kb *ctx_target(struct ctx *c, int project, FILE *err)
+static struct kb *ctx_target(struct ctx *c, int project, struct term *err)
 {
     if (project && c->kbs.has_project)
         return &c->kbs.project;
     if (project) {
-        fputs("vade: no project knowledge base here; run 'vade init --project' at the project "
-              "root\n",
-              err);
+        term_say(err, "no project knowledge base here; run 'vade init --project' at the project "
+                      "root");
         return NULL;
     }
     if (c->kbs.has_global)
         return &c->kbs.global;
-    fputs("vade: no knowledge base yet; run 'vade init' to start one\n", err);
+    term_say(err, "no knowledge base yet; run 'vade init' to start one");
     return NULL;
 }
 
@@ -349,51 +357,65 @@ static void ctx_author(struct ctx *c, struct kb *target, struct author *a)
     a->route = 0;
 }
 
-static int use_color(FILE *f)
-{
-    const char *nc = getenv("NO_COLOR");
-    return isatty(fileno(f)) && !(nc && *nc);
-}
+/* How a read shows an entry. */
+enum show { SHOW_CARD, SHOW_FLAGS, SHOW_FULL, SHOW_RAW };
 
-static void print_entry(struct ctx *c, const struct kb *kb, const char *id, FILE *out, FILE *err)
+/* Print the entry with this id in kb as how asks, about the signature fine. */
+static int show_entry(struct ctx *c, const struct kb *kb, const char *id, enum show how,
+                      const char *fine, struct term *out, struct term *err)
 {
-    struct buf path = BUF_INIT, text = BUF_INIT, hl = BUF_INIT;
+    static const enum card_kind kinds[] = {CARD_QUERY, CARD_FLAGS, CARD_FULL};
+    struct buf path = BUF_INIT, text = BUF_INIT, md = BUF_INIT, e = BUF_INIT, hint = BUF_INIT;
+    struct entry en;
+    int rc = -1;
     kb_entry_path(kb, id, &path);
     if (read_file(path.ptr, ENTRY_MAX_SIZE, &text) != 0) {
-        fprintf(err, "vade: %s: %s; run 'vade index' if you moved it\n", path.ptr, strerror(errno));
+        term_say(err, "%s: %s; run 'vade index' if you moved it", path.ptr, strerror(errno));
+    } else if (how == SHOW_RAW) {
+        term_raw(out, text.ptr);
+        rc = 0;
+    } else if (entry_parse(text.ptr, &en, &e) != 0) {
+        term_say(err, "%s: %s", path.ptr, e.ptr);
     } else {
-        if (use_color(out)) {
-            entry_highlight(text.ptr, &hl);
-            fputs(hl.ptr, out);
-        } else {
-            fputs(text.ptr, out);
+        card_render(&en, kinds[how], fine, &md);
+        term_markdown(out, md.ptr);
+        if (how != SHOW_FULL) {
+            buf_printf(&hint, "vade --full %s", id);
+            term_hint(out, hint.ptr, "the whole entry");
         }
-        strlist_add(&c->opened, id);
+        entry_free(&en);
+        rc = 0;
     }
+    if (rc == 0)
+        strlist_add(&c->opened, id);
     buf_free(&path);
     buf_free(&text);
-    buf_free(&hl);
+    buf_free(&md);
+    buf_free(&e);
+    buf_free(&hint);
+    return rc;
 }
 
 /* Print the visible entry with this id. */
-static void print_id(struct ctx *c, const char *id, FILE *out, FILE *err)
+static void show_id(struct ctx *c, const char *id, enum show how, const char *fine,
+                    struct term *out, struct term *err)
 {
     const struct kb *kb =
         c->kbs.has_project && kb_get(&c->kbs.project, id) ? &c->kbs.project : &c->kbs.global;
-    print_entry(c, kb, id, out, err);
+    show_entry(c, kb, id, how, fine, out, err);
 }
 
 /* vade init ---------------------------------------------------------------- */
 
-static int write_new(const char *path, const char *text, FILE *err)
+static int write_new(const char *path, const char *text, struct term *err)
 {
     if (write_file(path, text, strlen(text)) == 0)
         return 0;
-    fprintf(err, "vade init: write %s: %s\n", path, strerror(errno));
+    term_say(err, "write %s: %s", path, strerror(errno));
     return -1;
 }
 
-static int init_project(const char *cwd, FILE *out, FILE *err)
+static int init_project(const char *cwd, struct term *out, struct term *err)
 {
     struct buf root = BUF_INIT, index = BUF_INIT;
     buf_printf(&root, "%s/.vade/kb", cwd);
@@ -401,15 +423,15 @@ static int init_project(const char *cwd, FILE *out, FILE *err)
     int rc = 1;
     struct stat st;
     if (stat(root.ptr, &st) == 0) {
-        fprintf(err, "vade init: %s already exists\n", root.ptr);
+        term_say(err, "%s already exists", root.ptr);
     } else if (mkdir_p(root.ptr, 0755) != 0) {
-        fprintf(err, "vade init: create %s: %s\n", root.ptr, strerror(errno));
+        term_say(err, "create %s: %s", root.ptr, strerror(errno));
     } else if (write_new(index.ptr, KB_INDEX_HEADER "\n", err) == 0) {
-        fprintf(out,
-                "Project knowledge base ready in %s.\n"
-                "vade leaves changes there uncommitted (project_review); commit them with the "
-                "project.\n",
-                root.ptr);
+        term_line(out,
+                  "Project knowledge base ready in %s.\n"
+                  "vade leaves changes there uncommitted (project_review); commit them with the "
+                  "project.",
+                  root.ptr);
         rc = 0;
     }
     buf_free(&root);
@@ -417,7 +439,7 @@ static int init_project(const char *cwd, FILE *out, FILE *err)
     return rc;
 }
 
-static int init_global(const char *url, FILE *out, FILE *err)
+static int init_global(const char *url, struct term *out, struct term *err)
 {
     struct buf home = BUF_INIT, root = BUF_INIT, path = BUF_INIT, e = BUF_INIT;
     struct kb kb;
@@ -425,24 +447,24 @@ static int init_global(const char *url, FILE *out, FILE *err)
     int rc = 1, committed = 0;
     memset(&kb, 0, sizeof kb);
     if (vade_home(&home) != 0 || kb_global_root(&root, &e) != 0) {
-        fputs("vade init: neither VADE_HOME nor HOME is set\n", err);
+        term_say(err, "neither VADE_HOME nor HOME is set");
         goto done;
     }
     if (stat(root.ptr, &st) == 0) {
-        fprintf(err, "vade init: %s already exists\n", root.ptr);
+        term_say(err, "%s already exists", root.ptr);
         goto done;
     }
     if (mkdir_p(home.ptr, 0700) != 0) {
-        fprintf(err, "vade init: create %s: %s\n", home.ptr, strerror(errno));
+        term_say(err, "create %s: %s", home.ptr, strerror(errno));
         goto done;
     }
     if (url) {
         if (kb_git_clone(url, root.ptr, &e) != 0) {
-            fprintf(err, "vade init: %s\n", e.ptr);
+            term_say(err, "%s", e.ptr);
             goto done;
         }
     } else if (mkdir_p(root.ptr, 0755) != 0 || kb_git_init(root.ptr, &e) != 0) {
-        fprintf(err, "vade init: %s\n", e.len ? e.ptr : strerror(errno));
+        term_say(err, "%s", e.len ? e.ptr : strerror(errno));
         goto done;
     } else {
         buf_printf(&path, "%s/README.md", root.ptr);
@@ -458,22 +480,22 @@ static int init_global(const char *url, FILE *out, FILE *err)
         kb.scope = xstrdup("global");
         struct buf warn = BUF_INIT;
         if (kb_reindex(&kb, &warn, &e) != 0) {
-            fprintf(err, "vade init: %s\n", e.ptr);
+            term_say(err, "%s", e.ptr);
             buf_free(&warn);
             goto done;
         }
         buf_free(&warn);
         const char *paths[] = {"index.tsv", "README.md"};
         if (kb_commit(&kb, paths, url ? 1 : 2, "vade: start a knowledge base", &committed, &e) != 0)
-            fprintf(err, "vade init: the knowledge base is ready but not committed: %s\n", e.ptr);
+            term_say(err, "the knowledge base is ready but not committed: %s", e.ptr);
     }
 
     buf_reset(&path);
     buf_printf(&path, "%s/config.toml", home.ptr);
     if (access(path.ptr, F_OK) != 0 && write_new(path.ptr, config_template, err) != 0)
         goto done;
-    fprintf(out, "Knowledge base ready in %s.\nChoose a model in %s to draft entries.\n", root.ptr,
-            path.ptr);
+    term_line(out, "Knowledge base ready in %s.\nChoose a model in %s to draft entries.", root.ptr,
+              path.ptr);
     rc = 0;
 done:
     kb_free(&kb);
@@ -484,7 +506,7 @@ done:
     return rc;
 }
 
-static int cmd_init(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_init(int argc, char *const argv[], struct term *out, struct term *err)
 {
     int project = 0;
     const char *url = NULL;
@@ -494,20 +516,19 @@ static int cmd_init(int argc, char *const argv[], FILE *out, FILE *err)
         } else if (argv[i][0] != '-' && !url) {
             url = argv[i];
         } else {
-            fprintf(err, "vade init: unexpected argument '%s'\n", argv[i]);
+            term_say(err, "unexpected argument '%s'", argv[i]);
             return 2;
         }
     }
     if (project && url) {
-        fputs("vade init: a project knowledge base lives in the project's own repository, so "
-              "--project takes no URL\n",
-              err);
+        term_say(err, "a project knowledge base lives in the project's own repository, so "
+                      "--project takes no URL");
         return 2;
     }
     if (project) {
         char cwd[PATH_MAX];
         if (!getcwd(cwd, sizeof cwd)) {
-            fprintf(err, "vade init: %s\n", strerror(errno));
+            term_say(err, "%s", strerror(errno));
             return 1;
         }
         return init_project(cwd, out, err);
@@ -517,30 +538,30 @@ static int cmd_init(int argc, char *const argv[], FILE *out, FILE *err)
 
 /* vade index --------------------------------------------------------------- */
 
-static int reindex_one(struct kb *kb, FILE *out, FILE *err)
+static int reindex_one(struct kb *kb, struct term *out, struct term *err)
 {
     struct buf warn = BUF_INIT, e = BUF_INIT;
     int rc = kb_reindex(kb, &warn, &e);
     if (warn.len) {
         for (const char *p = warn.ptr; *p;) {
             const char *nl = strchr(p, '\n');
-            fprintf(err, "vade: skipped %.*s\n", (int)(nl - p), p);
+            term_say(err, "skipped %.*s", (int)(nl - p), p);
             p = nl + 1;
         }
     }
     if (rc == 0)
-        fprintf(out, "indexed %zu entr%s in %s\n", kb->n, kb->n == 1 ? "y" : "ies", kb->root);
+        term_line(out, "indexed %zu entr%s in %s", kb->n, kb->n == 1 ? "y" : "ies", kb->root);
     else
-        fprintf(err, "vade: %s\n", e.ptr);
+        term_say(err, "%s", e.ptr);
     buf_free(&warn);
     buf_free(&e);
     return rc;
 }
 
-static int cmd_index(int argc, FILE *out, FILE *err)
+static int cmd_index(int argc, struct term *out, struct term *err)
 {
     if (argc != 2) {
-        fputs("usage: vade index\n", err);
+        term_line(err, "usage: vade index");
         return 2;
     }
     struct ctx c;
@@ -573,7 +594,8 @@ static char *alias_of(const char *q)
     return buf_detach(&b);
 }
 
-static void heal(struct ctx *c, const struct kb *kb, const char *id, const char *query, FILE *err)
+static void heal(struct ctx *c, const struct kb *kb, const char *id, const char *query,
+                 struct term *err)
 {
     struct author a;
     struct author_result r;
@@ -581,24 +603,57 @@ static void heal(struct ctx *c, const struct kb *kb, const char *id, const char 
     char *alias = alias_of(query);
     ctx_author(c, &c->kbs.global, &a);
     if (author_alias(&a, kb, id, alias, &r, &e) == 0) {
-        fprintf(err, "vade: '%s' is now an alias of %s\n", alias, id);
+        term_say(err, "'%s' is now an alias of %s", alias, id);
         if (r.commit_error)
-            fprintf(err, "vade: %s is written but not committed: %s\n", id, r.commit_error);
+            term_say(err, "%s is written but not committed: %s", id, r.commit_error);
     } else {
-        fprintf(err, "vade: %s\n", e.ptr);
+        term_say(err, "%s", e.ptr);
     }
     author_result_free(&r);
     free(alias);
     buf_free(&e);
 }
 
-static int cmd_query(int argc, char *const argv[], int from, FILE *out, FILE *err)
+/* vade and a query, quoted for a shell when it needs it. */
+static void query_command(const char *query, struct buf *out)
+{
+    buf_puts(out, "vade ");
+    if (strpbrk(query, "|&;<>()$`\\\"'*?[]#~!{}"))
+        shell_quote(query, out);
+    else
+        buf_puts(out, query);
+}
+
+/* List the hits, and on a terminal ask which to read. Returns the pick, or -1. */
+static int list_hits(const struct lookup *l, const char *query, FILE *in, struct term *out)
+{
+    struct term_table tb;
+    term_table_init(&tb, 3);
+    tb.indent = 2;
+    tb.right = 1;
+    for (size_t k = 0; k < l->n; k++) {
+        const struct entry *e = l->v[k].item.e;
+        char num[24];
+        snprintf(num, sizeof num, "%zu", k + 1);
+        term_table_add(&tb, (const char *const[]){num, e->id, e->aliases.n ? e->aliases.v[0] : ""});
+    }
+    term_line(out, "Several entries match '%s':", query);
+    term_table_print(out, &tb);
+    term_table_free(&tb);
+    if (out->tty && isatty(fileno(in)))
+        return term_pick(out, in, l->n);
+    term_hint(out, "vade <id>", "reads one");
+    return -1;
+}
+
+static int cmd_query(int argc, char *const argv[], int from, enum show how, FILE *in,
+                     struct term *out, struct term *err)
 {
     struct buf q = BUF_INIT;
     struct ctx c;
     join_args(argc, argv, from, &q);
     if (q.len == 0) {
-        fputs(usage, err);
+        term_line(err, "%s", usage);
         buf_free(&q);
         return 2;
     }
@@ -608,25 +663,27 @@ static int cmd_query(int argc, char *const argv[], int from, FILE *out, FILE *er
         struct lookup l;
         kbset_view(&c.kbs, &v);
         lookup_query(&v, q.ptr, &l);
-        struct buf note = BUF_INIT;
+        struct buf note = BUF_INIT, hint = BUF_INIT;
         lookup_note(&l, q.ptr, &note);
-        fputs(buf_str(&note), err);
+        if (note.len)
+            term_line(err, "%s", note.ptr);
         buf_free(&note);
 
         if (l.n == 0) {
-            fprintf(err, "No entry matches '%s'.\n", q.ptr);
+            if (l.suggest) {
+                query_command(l.suggest, &hint);
+                term_hint(err, hint.ptr, "looks that up");
+            }
             rc = 1;
         } else if (l.several) {
-            fprintf(out, "Several entries match '%s':\n", q.ptr);
-            for (size_t k = 0; k < l.n; k++) {
-                const struct entry *e = l.v[k].item.e;
-                fprintf(out, "  %-32s %s\n", e->id, e->aliases.n ? e->aliases.v[0] : "");
-            }
+            int k = list_hits(&l, q.ptr, in, out);
+            if (k >= 0)
+                show_entry(&c, l.v[k].item.kb, l.v[k].item.e->id, how, l.v[k].fine, out, err);
         } else {
             for (size_t k = 0; k < l.n; k++) {
                 if (k)
-                    fputc('\n', out);
-                print_entry(&c, l.v[k].item.kb, l.v[k].item.e->id, out, err);
+                    term_raw(out, "\n");
+                show_entry(&c, l.v[k].item.kb, l.v[k].item.e->id, how, l.v[k].fine, out, err);
             }
             if (l.learn) {
                 char *id = xstrdup(l.v[0].item.e->id);
@@ -634,6 +691,7 @@ static int cmd_query(int argc, char *const argv[], int from, FILE *out, FILE *er
                 free(id);
             }
         }
+        buf_free(&hint);
         lookup_free(&l);
         view_free(&v);
     }
@@ -646,7 +704,7 @@ static int cmd_query(int argc, char *const argv[], int from, FILE *out, FILE *er
 
 /* Explain one invocation. Returns 0 when an entry covers it. */
 static int why_one(struct ctx *c, struct kb *target, sqlite3 *db, const struct invocation *inv,
-                   int *printed, FILE *out, FILE *err)
+                   int *printed, struct term *out, struct term *err)
 {
     struct view v;
     kbset_view(&c->kbs, &v);
@@ -655,13 +713,14 @@ static int why_one(struct ctx *c, struct kb *target, sqlite3 *db, const struct i
     if (it || !c->has_model) {
         if (it || near) {
             if ((*printed)++)
-                fputc('\n', out);
-            print_entry(c, (it ? it : near)->kb, (it ? it : near)->e->id, out, err);
+                term_raw(out, "\n");
+            show_entry(c, (it ? it : near)->kb, (it ? it : near)->e->id, SHOW_FLAGS, inv->fine, out,
+                       err);
         }
         if (!it)
-            fprintf(err, "vade: %s has no entry%s%s%s; set model in config.toml to draft one\n",
-                    inv->fine, near ? " (" : "", near ? near->e->id : "",
-                    near ? " covers its other flags)" : "");
+            term_say(err, "%s has no entry%s%s%s; set model in config.toml to draft one", inv->fine,
+                     near ? " (" : "", near ? near->e->id : "",
+                     near ? " covers its other flags)" : "");
         view_free(&v);
         return it ? 0 : -1;
     }
@@ -674,17 +733,17 @@ static int why_one(struct ctx *c, struct kb *target, sqlite3 *db, const struct i
     if (!db || logdb_context(db, inv->fine, &sc, &e) != 0)
         author_context_from(inv->fine, inv->coarse, inv->tool, inv->text, &sc);
     buf_reset(&e);
-    fprintf(err, "vade: drafting %s with %s\n", inv->fine,
-            c->model.kind == MODEL_EXEC ? "the model command" : c->model.spec);
+    term_say(err, "drafting %s with %s", inv->fine,
+             c->model.kind == MODEL_EXEC ? "the model command" : c->model.spec);
     ctx_author(c, target, &a);
     int rc = author_signature(&a, &sc, &r, &e);
     if (rc == 0) {
         author_report(&r, inv->fine, err, err);
         if ((*printed)++)
-            fputc('\n', out);
-        print_id(c, r.id, out, err);
+            term_raw(out, "\n");
+        show_id(c, r.id, SHOW_FLAGS, inv->fine, out, err);
     } else {
-        fprintf(err, "vade: %s: %s\n", inv->fine, e.ptr);
+        term_say(err, "%s: %s", inv->fine, e.ptr);
     }
     author_result_free(&r);
     sig_context_free(&sc);
@@ -692,7 +751,7 @@ static int why_one(struct ctx *c, struct kb *target, sqlite3 *db, const struct i
     return rc;
 }
 
-static int cmd_why(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_why(int argc, char *const argv[], struct term *out, struct term *err)
 {
     int from = 2, project = 0;
     if (from < argc && strcmp(argv[from], "--project") == 0) {
@@ -702,7 +761,7 @@ static int cmd_why(int argc, char *const argv[], FILE *out, FILE *err)
     struct buf cmd = BUF_INIT;
     join_args(argc, argv, from, &cmd);
     if (cmd.len == 0) {
-        fputs("usage: vade why [--project] '<command>'\n", err);
+        term_line(err, "usage: vade why [--project] '<command>'");
         buf_free(&cmd);
         return 2;
     }
@@ -711,7 +770,7 @@ static int cmd_why(int argc, char *const argv[], FILE *out, FILE *err)
     analyze(cmd.ptr, &an);
     buf_free(&cmd);
     if (an.dropped) {
-        fputs("vade why: the command matches the denylist; vade never stores or sends it\n", err);
+        term_say(err, "the command matches the denylist; vade never stores or sends it");
         analysis_free(&an);
         return 1;
     }
@@ -736,7 +795,7 @@ static int cmd_why(int argc, char *const argv[], FILE *out, FILE *err)
             missing += why_one(&c, target, db, &an.inv[k], &printed, out, err) != 0;
         }
         if (seen.n == 0)
-            fputs("vade why: nothing in that command needs explaining\n", err);
+            term_say(err, "nothing in that command needs explaining");
         rc = missing ? 1 : 0;
         strlist_free(&seen);
     }
@@ -748,7 +807,7 @@ static int cmd_why(int argc, char *const argv[], FILE *out, FILE *err)
 
 /* vade write --------------------------------------------------------------- */
 
-static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_write(int argc, char *const argv[], struct term *out, struct term *err)
 {
     struct strlist sigs = STRLIST_INIT;
     const char *session = NULL;
@@ -765,7 +824,7 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             long n = strtol(argv[++i], &end, 10);
             if (*end || n <= 0) {
-                fputs("vade write: -n needs a positive number\n", err);
+                term_say(err, "-n needs a positive number");
                 strlist_free(&sigs);
                 return 2;
             }
@@ -773,7 +832,7 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
         } else if (argv[i][0] != '-') {
             strlist_add(&sigs, argv[i]);
         } else {
-            fprintf(err, "vade write: unknown argument '%s'\n", argv[i]);
+            term_say(err, "unknown argument '%s'", argv[i]);
             strlist_free(&sigs);
             return 2;
         }
@@ -795,11 +854,11 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
     if (rc == 0) {
         int m = ctx_model(&c, err);
         if (m == 1)
-            fputs("vade write: no model is configured; set model in config.toml\n", err);
+            term_say(err, "no model is configured; set model in config.toml");
         rc = m == 0 ? 0 : 1;
     }
     if (rc == 0 && capture_open(&db, &e) != 0) {
-        fprintf(err, "vade: %s\n", e.ptr);
+        term_say(err, "%s", e.ptr);
         rc = 1;
     }
     size_t want = 0;
@@ -808,13 +867,13 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
         want = limit;
         if ((session ? worth_session(db, &c.kbs, session, &queue, &e)
                      : worth_queue(db, &c.kbs, &queue, &e)) != 0) {
-            fprintf(err, "vade: %s\n", e.ptr);
+            term_say(err, "%s", e.ptr);
             rc = 1;
         }
         worth_sigs(&queue, &sigs);
         worth_list_free(&queue);
         if (rc == 0 && sigs.n == 0)
-            fputs("Nothing to write: the queue is empty.\n", out);
+            term_line(out, "Nothing to write: the queue is empty.");
     }
 
     if (rc == 0 && sigs.n > 0) {
@@ -832,7 +891,7 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
 
 /* vade add ----------------------------------------------------------------- */
 
-static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+static int cmd_add(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     const char *file = NULL;
     int project = 0;
@@ -842,7 +901,7 @@ static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         } else if (!file && (argv[i][0] != '-' || strcmp(argv[i], "-") == 0)) {
             file = argv[i];
         } else {
-            fprintf(err, "vade add: unexpected argument '%s'\n", argv[i]);
+            term_say(err, "unexpected argument '%s'", argv[i]);
             return 2;
         }
     }
@@ -856,8 +915,8 @@ static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         errno = rc != 0 && !ferror(in) ? EFBIG : errno;
     }
     if (rc != 0) {
-        fprintf(err, "vade add: %s: %s\n", file ? file : "stdin",
-                errno == EFBIG ? "too large for an entry" : strerror(errno));
+        term_say(err, "%s: %s", file ? file : "stdin",
+                 errno == EFBIG ? "too large for an entry" : strerror(errno));
         buf_free(&text);
         return 1;
     }
@@ -880,9 +939,9 @@ static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
             author_report(&r, r.path, out, err);
         } else {
             if (parts.n > 1)
-                fprintf(err, "vade add: entry %zu: %s\n", k + 1, e.ptr);
+                term_say(err, "entry %zu: %s", k + 1, e.ptr);
             else
-                fprintf(err, "vade add: %s\n", e.ptr);
+                term_say(err, "%s", e.ptr);
             rc = 1;
         }
         author_result_free(&r);
@@ -903,7 +962,7 @@ static int disabled(void)
 }
 
 /* Write the digest to digest_file, whose ~/ means the home directory. */
-static int digest_deliver(const char *file, const char *text, FILE *err)
+static int digest_deliver(const char *file, const char *text, struct term *err)
 {
     struct buf path = BUF_INIT;
     const char *home = getenv("HOME");
@@ -913,18 +972,18 @@ static int digest_deliver(const char *file, const char *text, FILE *err)
         buf_puts(&path, file);
     int rc = -1;
     if (path.ptr[0] != '/')
-        fprintf(err, "vade digest: digest_file must be an absolute path: %s\n", file);
+        term_say(err, "digest_file must be an absolute path: %s", file);
     else if ((rc = write_file(path.ptr, text, strlen(text))) != 0)
-        fprintf(err, "vade digest: write %s: %s\n", path.ptr, strerror(errno));
+        term_say(err, "write %s: %s", path.ptr, strerror(errno));
     buf_free(&path);
     return rc;
 }
 
-static int cmd_digest(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_digest(int argc, char *const argv[], struct term *out, struct term *err)
 {
     int once = argc == 3 && strcmp(argv[2], "--once") == 0;
     if (argc > 2 && !once) {
-        fputs("usage: vade digest [--once]\n", err);
+        term_line(err, "usage: vade digest [--once]");
         return 2;
     }
     if (once && disabled())
@@ -957,14 +1016,14 @@ static int cmd_digest(int argc, char *const argv[], FILE *out, FILE *err)
         if (rc == 0)
             digest_render(&v, week, &picks, &text);
         if (rc != 0)
-            fprintf(err, "vade: %s\n", buf_str(&e));
+            term_say(err, "%s", buf_str(&e));
     }
     if (rc == 0 && !text.len && !once)
-        fputs("Nothing for this week: agents ran nothing new that has an entry and has not been "
-              "in a digest.\n",
-              out);
+        term_line(
+            out, "Nothing for this week: agents ran nothing new that has an entry and has not been "
+                 "in a digest.");
     if (rc == 0 && text.len && (claimed || !once)) {
-        fputs(text.ptr, out);
+        term_markdown(out, text.ptr);
         if (c.cfg.digest_file && digest_deliver(c.cfg.digest_file, text.ptr, err) != 0)
             rc = 1;
         for (size_t k = 0; k < picks.n; k++)
@@ -990,19 +1049,19 @@ static int quiz_wait(FILE *in)
     return quit;
 }
 
-static int cmd_quiz(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+static int cmd_quiz(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     size_t limit = QUIZ_COUNT;
     if (argc == 4 && strcmp(argv[2], "-n") == 0) {
         char *end;
         long n = strtol(argv[3], &end, 10);
         if (*end || n <= 0) {
-            fputs("vade quiz: -n needs a positive number\n", err);
+            term_say(err, "-n needs a positive number");
             return 2;
         }
         limit = (size_t)n;
     } else if (argc != 2) {
-        fputs("usage: vade quiz [-n N]\n", err);
+        term_line(err, "usage: vade quiz [-n N]");
         return 2;
     }
 
@@ -1019,22 +1078,28 @@ static int cmd_quiz(int argc, char *const argv[], FILE *in, FILE *out, FILE *err
         if (rc == 0)
             rc = quiz_build(db, &v, now_ms(), limit, &q, &e);
         if (rc != 0)
-            fprintf(err, "vade: %s\n", buf_str(&e));
+            term_say(err, "%s", buf_str(&e));
     }
     sqlite3_close(db);
     if (rc == 0 && q.n == 0)
-        fprintf(out, "Nothing to ask: you read or wrote every entry in the last %d days.\n",
-                QUIZ_STALE_DAYS);
+        term_line(out, "Nothing to ask: you read or wrote every entry in the last %d days.",
+                  QUIZ_STALE_DAYS);
     for (size_t k = 0; rc == 0 && k < q.n; k++) {
         const struct quiz_card *card = &q.v[k];
-        fprintf(out, "%s%zu of %zu  %s\n", k ? "\n" : "", k + 1, q.n, card->id);
+        struct buf md = BUF_INIT;
+        if (k)
+            term_raw(out, "\n");
+        term_line(out, "%zu of %zu  %s", k + 1, q.n, card->id);
         if (card->command)
-            fprintf(out, "  %s\n", card->command);
-        fprintf(out, "%s\n[Enter for the answer, q to stop] ", card->question);
-        fflush(out);
+            buf_printf(&md, "```\n%s\n```\n", card->command);
+        buf_printf(&md, "%s\n", card->question);
+        term_markdown(out, md.ptr);
+        term_ask(out, "[Enter for the answer, q to stop] ");
+        buf_free(&md);
         if (quiz_wait(in))
             break;
-        fprintf(out, "\n%s\n", card->answer);
+        term_raw(out, "\n");
+        term_markdown(out, card->answer);
         strlist_add(&c.opened, card->id);
     }
     quiz_free(&q);
@@ -1046,37 +1111,40 @@ static int cmd_quiz(int argc, char *const argv[], FILE *in, FILE *out, FILE *err
 
 /* vade sync ---------------------------------------------------------------- */
 
-static void sync_report(const struct sync_result *r, const char *root, int ok, FILE *out, FILE *err)
+static void sync_report(const struct sync_result *r, const char *root, int ok, struct term *out,
+                        struct term *err)
 {
     const struct author_sweep *s = &r->sweep;
     if (s->scrubbed)
-        fprintf(err, "vade sync: redacted %d secret-looking word%s\n", s->scrubbed,
-                s->scrubbed == 1 ? "" : "s");
+        term_say(err, "redacted %d secret-looking word%s", s->scrubbed,
+                 s->scrubbed == 1 ? "" : "s");
     if (s->committed && s->entries)
-        fprintf(out, "committed  %d entr%s\n", s->entries, s->entries == 1 ? "y" : "ies");
+        term_status(out, TONE_GOOD, TERM_WORD, "committed", "%d entr%s", s->entries,
+                    s->entries == 1 ? "y" : "ies");
     if (s->review && s->entries)
-        fprintf(out, "review     %d entr%s left uncommitted; review is on\n", s->entries,
-                s->entries == 1 ? "y" : "ies");
+        term_status(out, TONE_WARN, TERM_WORD, "review", "%d entr%s left uncommitted; review is on",
+                    s->entries, s->entries == 1 ? "y" : "ies");
     for (size_t k = 0; k < s->left.n; k++)
-        fprintf(out, "left       %s; it is not an entry, so commit it yourself\n", s->left.v[k]);
+        term_status(out, TONE_WARN, TERM_WORD, "left",
+                    "%s; it is not an entry, so commit it yourself", s->left.v[k]);
     if (r->pulled)
-        fprintf(out, "pulled     %lld commit%s from %s/%s\n", r->pulled, r->pulled == 1 ? "" : "s",
-                r->remote, r->branch);
+        term_status(out, TONE_GOOD, TERM_WORD, "pulled", "%lld commit%s from %s/%s", r->pulled,
+                    r->pulled == 1 ? "" : "s", r->remote, r->branch);
     if (r->pushed)
-        fprintf(out, "pushed     %lld commit%s to %s/%s\n", r->pushed, r->pushed == 1 ? "" : "s",
-                r->remote, r->branch);
+        term_status(out, TONE_GOOD, TERM_WORD, "pushed", "%lld commit%s to %s/%s", r->pushed,
+                    r->pushed == 1 ? "" : "s", r->remote, r->branch);
     if (ok && r->remote && !r->pulled && !r->pushed)
-        fprintf(out, "up to date with %s/%s\n", r->remote, r->branch);
+        term_line(out, "up to date with %s/%s", r->remote, r->branch);
     if (ok && !r->remote)
-        fprintf(out,
-                "no remote: commits stay here. Add one with git -C %s remote add origin <url>\n",
-                root);
+        term_line(out,
+                  "no remote: commits stay here. Add one with git -C %s remote add origin <url>",
+                  root);
 }
 
-static int cmd_sync(int argc, FILE *out, FILE *err)
+static int cmd_sync(int argc, struct term *out, struct term *err)
 {
     if (argc != 2) {
-        fputs("usage: vade sync\n", err);
+        term_line(err, "usage: vade sync");
         return 2;
     }
     struct ctx c;
@@ -1090,12 +1158,12 @@ static int cmd_sync(int argc, FILE *out, FILE *err)
         rc = sync_run(&a, &r, &warn, &e) == 0 ? 0 : 1;
         for (const char *p = buf_str(&warn); *p;) {
             const char *nl = strchr(p, '\n');
-            fprintf(err, "vade: skipped %.*s\n", (int)(nl - p), p);
+            term_say(err, "skipped %.*s", (int)(nl - p), p);
             p = nl + 1;
         }
         sync_report(&r, target->root, rc == 0, out, err);
         if (rc != 0)
-            fprintf(err, "vade sync: %s\n", buf_str(&e));
+            term_say(err, "%s", buf_str(&e));
         sync_result_free(&r);
         buf_free(&warn);
         buf_free(&e);
@@ -1112,7 +1180,7 @@ static int cmd_sync(int argc, FILE *out, FILE *err)
 static const char *const text_logs[] = {"errors.log", "authoring.log"};
 
 /* Values to remove, one a line. A terminal gets a prompt and no echo. */
-static int read_values(FILE *in, FILE *err, struct strlist *values)
+static int read_values(FILE *in, struct term *err, struct strlist *values)
 {
     struct buf all = BUF_INIT;
     struct termios old;
@@ -1121,15 +1189,14 @@ static int read_values(FILE *in, FILE *err, struct strlist *values)
         struct termios quiet = old;
         char line[4096];
         quiet.c_lflag &= ~(tcflag_t)ECHO;
-        fputs("value to remove (not echoed): ", err);
-        fflush(err);
+        term_ask(err, "value to remove (not echoed): ");
         tcsetattr(fd, TCSAFLUSH, &quiet);
         if (fgets(line, sizeof line, in))
             buf_puts(&all, line);
         tcsetattr(fd, TCSAFLUSH, &old);
-        fputc('\n', err);
+        term_raw(err, "\n");
     } else if (read_all(in, 1u << 20, &all) != 0) {
-        fputs("vade redact: input unreadable or over 1 MiB\n", err);
+        term_say(err, "input unreadable or over 1 MiB");
         rc = -1;
     }
     char *nl = NULL;
@@ -1139,16 +1206,15 @@ static int read_values(FILE *in, FILE *err, struct strlist *values)
         if (n && p[n - 1] == '\r')
             p[--n] = '\0';
         if (n > 0 && n < REDACT_MIN) {
-            fprintf(err,
-                    "vade redact: a value shorter than %d characters would redact ordinary text\n",
-                    REDACT_MIN);
+            term_say(err, "a value shorter than %d characters would redact ordinary text",
+                     REDACT_MIN);
             rc = -1;
         } else if (n > 0) {
             strlist_add(values, p);
         }
     }
     if (rc == 0 && values->n == 0) {
-        fputs("vade redact: no value on stdin\n", err);
+        term_say(err, "no value on stdin");
         rc = -1;
     }
     buf_free(&all);
@@ -1178,7 +1244,7 @@ static char *redact_stored(const char *text, void *ud)
  * it was written, and today's rules stay away, because session ids look random
  * to them. Returns how many changed, or -1.
  */
-static int redact_logs(const struct strlist *values, FILE *err)
+static int redact_logs(const struct strlist *values, struct term *err)
 {
     struct buf home = BUF_INIT;
     int changed = 0;
@@ -1189,14 +1255,14 @@ static int redact_logs(const struct strlist *values, FILE *err)
         buf_printf(&path, "%s/%s", home.ptr, text_logs[k]);
         if (read_file(path.ptr, 1u << 26, &text) != 0) {
             if (errno != ENOENT) {
-                fprintf(err, "vade redact: %s: %s\n", path.ptr, strerror(errno));
+                term_say(err, "%s: %s", path.ptr, strerror(errno));
                 changed = -1;
             }
         } else {
             buf_replace_all(buf_str(&text), values, REDACTED, &clean);
             int hit = strcmp(clean.ptr, buf_str(&text)) != 0;
             if (hit && write_file(path.ptr, clean.ptr, clean.len) != 0) {
-                fprintf(err, "vade redact: %s: %s\n", path.ptr, strerror(errno));
+                term_say(err, "%s: %s", path.ptr, strerror(errno));
                 changed = -1;
             } else {
                 changed += hit;
@@ -1211,17 +1277,18 @@ static int redact_logs(const struct strlist *values, FILE *err)
 }
 
 static void redact_report(const char *label, long long n, const char *one, const char *many,
-                          const char *after, FILE *out)
+                          const char *after, struct term *out)
 {
     if (n)
-        fprintf(out, "%-10s %lld %s rewritten%s\n", label, n, n == 1 ? one : many, after);
+        term_status(out, TONE_GOOD, TERM_WORD, label, "%lld %s rewritten%s", n, n == 1 ? one : many,
+                    after);
     else
-        fprintf(out, "%-10s nothing to rewrite\n", label);
+        term_status(out, TONE_PLAIN, TERM_WORD, label, "nothing to rewrite");
 }
 
 /* Rescrub one knowledge base, and say what history keeps. */
-static int redact_kb(struct ctx *c, struct kb *kb, const struct strlist *values, FILE *out,
-                     FILE *err)
+static int redact_kb(struct ctx *c, struct kb *kb, const struct strlist *values, struct term *out,
+                     struct term *err)
 {
     struct author a;
     struct author_redact r;
@@ -1231,11 +1298,11 @@ static int redact_kb(struct ctx *c, struct kb *kb, const struct strlist *values,
     for (const char *p = buf_str(&warn); *p;) {
         const char *nl = strchr(p, '\n');
         size_t n = nl ? (size_t)(nl - p) : strlen(p);
-        fprintf(err, "vade: skipped %.*s\n", (int)n, p);
+        term_say(err, "skipped %.*s", (int)n, p);
         p += nl ? n + 1 : n;
     }
     if (rc != 0) {
-        fprintf(err, "vade redact: %s: %s\n", kb->root, buf_str(&e));
+        term_say(err, "%s: %s", kb->root, buf_str(&e));
     } else {
         const char *after = r.committed ? " and committed"
                             : r.review  ? " and left uncommitted; review is on"
@@ -1243,32 +1310,32 @@ static int redact_kb(struct ctx *c, struct kb *kb, const struct strlist *values,
         redact_report(kb->scope, r.entries, "entry", "entries", after, out);
     }
     if (rc == 0 && r.in_history)
-        fprintf(err,
-                "vade redact: the git history of %s still holds the value, and vade does not "
-                "rewrite history. To rewrite it, put the value on a line of its own in a file "
-                "outside the repository and run\n"
-                "  git -C %s filter-repo --replace-text <file>\n"
-                "then force-push. Rotate the secret too, since anyone who fetched it has it.\n",
-                kb->root, kb->root);
+        term_say(err,
+                 "the git history of %s still holds the value, and vade does not "
+                 "rewrite history. To rewrite it, put the value on a line of its own in a file "
+                 "outside the repository and run\n"
+                 "  git -C %s filter-repo --replace-text <file>\n"
+                 "then force-push. Rotate the secret too, since anyone who fetched it has it.",
+                 kb->root, kb->root);
     buf_free(&warn);
     buf_free(&e);
     return rc;
 }
 
-static int cmd_redact(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+static int cmd_redact(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     int with_value = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--value") == 0 && !with_value) {
             with_value = 1;
         } else if (argv[i][0] != '-') {
-            fputs("vade redact: give values on stdin with --value, never as arguments, which your "
-                  "shell's history keeps. Remove this line from that history, then run vade "
-                  "redact --value and type the value there; that takes it out of log.db too.\n",
-                  err);
+            term_say(err,
+                     "give values on stdin with --value, never as arguments, which your "
+                     "shell's history keeps. Remove this line from that history, then run vade "
+                     "redact --value and type the value there; that takes it out of log.db too.");
             return 2;
         } else {
-            fputs("usage: vade redact [--value]\n", err);
+            term_line(err, "usage: vade redact [--value]");
             return 2;
         }
     }
@@ -1283,7 +1350,7 @@ static int cmd_redact(int argc, char *const argv[], FILE *in, FILE *out, FILE *e
     long long rows = 0;
     int rc = 0;
     if (capture_open(&db, &e) != 0 || logdb_rewrite(db, redact_stored, &values, &rows, &e) != 0) {
-        fprintf(err, "vade redact: log.db: %s\n", buf_str(&e));
+        term_say(err, "log.db: %s", buf_str(&e));
         rc = 1;
     } else {
         redact_report("log.db", rows, "stored command", "stored commands", "", out);
@@ -1310,38 +1377,39 @@ static int cmd_redact(int argc, char *const argv[], FILE *in, FILE *out, FILE *e
 
 /* vade completion, vade __complete ----------------------------------------- */
 
-static int cmd_completion(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_completion(int argc, char *const argv[], struct term *out, struct term *err)
 {
     if (argc != 3) {
-        fputs("usage: vade completion zsh|bash\n", err);
+        term_line(err, "usage: vade completion zsh|bash");
         return 2;
     }
     struct buf self = BUF_INIT, text = BUF_INIT;
     self_path(argv[0], &self);
     int rc = complete_script(argv[2], self.ptr, &text);
     if (rc == 0)
-        fputs(text.ptr, out);
+        term_raw(out, text.ptr);
     else
-        fprintf(err, "vade completion: no snippet for '%s'; use zsh or bash\n", argv[2]);
+        term_say(err, "no snippet for '%s'; use zsh or bash", argv[2]);
     buf_free(&self);
     buf_free(&text);
     return rc == 0 ? 0 : 2;
 }
 
 /* Candidates for the completion scripts. Stays quiet: a shell is reading its output. */
-static int cmd_complete(int argc, char *const argv[], FILE *out)
+static int cmd_complete(int argc, char *const argv[], struct term *out)
 {
     const char *kind = argc == 3 ? argv[2] : "";
     struct buf e = BUF_INIT;
     struct kbset kbs;
     char cwd[PATH_MAX];
+    struct buf words = BUF_INIT;
     if (kbset_open(&kbs, getcwd(cwd, sizeof cwd) ? cwd : NULL, &e) == 0) {
         if (strcmp(kind, "ids") == 0) {
             struct view v;
             kbset_view(&kbs, &v);
             for (size_t k = 0; k < v.n; k++)
                 if (complete_word_ok(v.v[k].e->id))
-                    fprintf(out, "%s\n", v.v[k].e->id);
+                    buf_printf(&words, "%s\n", v.v[k].e->id);
             view_free(&v);
         } else if (strcmp(kind, "sigs") == 0) {
             struct worth_list rows = {NULL, 0, 0};
@@ -1349,13 +1417,15 @@ static int cmd_complete(int argc, char *const argv[], FILE *out)
             if (capture_open(&db, &e) == 0 && worth_queue(db, &kbs, &rows, &e) == 0) {
                 for (size_t k = 0; k < rows.n && k < 200; k++)
                     if (complete_word_ok(rows.v[k].fine))
-                        fprintf(out, "%s\n", rows.v[k].fine);
+                        buf_printf(&words, "%s\n", rows.v[k].fine);
             }
             sqlite3_close(db);
             worth_list_free(&rows);
         }
         kbset_free(&kbs);
     }
+    term_raw(out, buf_str(&words));
+    buf_free(&words);
     buf_free(&e);
     return 0;
 }
@@ -1434,7 +1504,7 @@ static int hook_shell_work(const char *line, const char *cwd, const char *sessio
  * the model on exit 2, and a shell prompt must never stall or complain. It
  * hands its input to a worker, which is vade again under CLI_HOOK_WORKER.
  */
-static int cmd_hook(int argc, char *const argv[], FILE *in, FILE *err)
+static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *err)
 {
     const char *adapter = argc > 2 ? argv[2] : "";
     int claude = strcmp(adapter, "claude-code") == 0, shell = strcmp(adapter, "shell") == 0;
@@ -1458,9 +1528,8 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, FILE *err)
         }
     }
     if (bad) {
-        fputs("usage: vade hook claude-code [--no-agent]\n"
-              "       vade hook shell [--exit-code N] [--cwd DIR] [--session ID]\n",
-              err);
+        term_line(err, "usage: vade hook claude-code [--no-agent]\n"
+                       "       vade hook shell [--exit-code N] [--cwd DIR] [--session ID]");
         log_error("vade hook", "unknown adapter or argument");
         return 0;
     }
@@ -1491,10 +1560,10 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, FILE *err)
 
 /* vade shell-init, vade setup, vade mcp --------------------------------------- */
 
-static int cmd_shell_init(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_shell_init(int argc, char *const argv[], struct term *out, struct term *err)
 {
     if (argc != 3) {
-        fputs("usage: vade shell-init zsh|bash\n", err);
+        term_line(err, "usage: vade shell-init zsh|bash");
         return 2;
     }
     struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
@@ -1508,16 +1577,16 @@ static int cmd_shell_init(int argc, char *const argv[], FILE *out, FILE *err)
         hook_shell_digest(self.ptr, &text);
     config_free(&cfg);
     if (rc == 0)
-        fputs(text.ptr, out);
+        term_raw(out, text.ptr);
     else
-        fprintf(err, "vade shell-init: no snippet for '%s'; use zsh or bash\n", argv[2]);
+        term_say(err, "no snippet for '%s'; use zsh or bash", argv[2]);
     buf_free(&self);
     buf_free(&text);
     buf_free(&e);
     return rc == 0 ? 0 : 2;
 }
 
-static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_setup(int argc, char *const argv[], struct term *out, struct term *err)
 {
     int agent = 0, json = 0;
     for (int i = 2; i < argc; i++) {
@@ -1529,7 +1598,7 @@ static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
             agent = -1;
     }
     if (agent != 1) {
-        fputs("usage: vade setup claude-code [--json]\n", err);
+        term_line(err, "usage: vade setup claude-code [--json]");
         return 2;
     }
     struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
@@ -1539,9 +1608,9 @@ static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
     if (rc == 0)
         rc = hook_claude_setup(db, self.ptr, json, &text, &e);
     if (rc == 0)
-        fputs(text.ptr, out);
+        term_raw(out, text.ptr);
     else
-        fprintf(err, "vade setup: %s\n", e.len ? e.ptr : "cannot open SQLite");
+        term_say(err, "%s", e.len ? e.ptr : "cannot open SQLite");
     sqlite3_close(db);
     buf_free(&self);
     buf_free(&text);
@@ -1549,10 +1618,10 @@ static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
     return rc == 0 ? 0 : 1;
 }
 
-static int cmd_doctor(int argc, char *const argv[], FILE *out, FILE *err)
+static int cmd_doctor(int argc, char *const argv[], struct term *out, struct term *err)
 {
     if (argc != 2) {
-        fputs("usage: vade doctor\n", err);
+        term_line(err, "usage: vade doctor");
         return 2;
     }
     struct buf self = BUF_INIT, claude = BUF_INIT;
@@ -1572,7 +1641,7 @@ static int cmd_doctor(int argc, char *const argv[], FILE *out, FILE *err)
     return lv == DOCTOR_FAIL ? 1 : 0;
 }
 
-static int cmd_mcp(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+static int cmd_mcp(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     const char *project = NULL;
     char cwd[PATH_MAX];
@@ -1580,7 +1649,7 @@ static int cmd_mcp(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         if (strcmp(argv[i], "--project") == 0 && i + 1 < argc && !project) {
             project = argv[++i];
         } else {
-            fputs("usage: vade mcp [--project DIR]\n", err);
+            term_line(err, "usage: vade mcp [--project DIR]");
             return 2;
         }
     }
@@ -1593,7 +1662,7 @@ static int cmd_mcp(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
     struct mcp m;
     struct buf e = BUF_INIT;
     if (mcp_open(&m, project, &e) != 0) {
-        fprintf(err, "vade mcp: %s\n", e.ptr);
+        term_say(err, "%s", e.ptr);
         buf_free(&e);
         return 1;
     }
@@ -1601,7 +1670,7 @@ static int cmd_mcp(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
     memset(&ign, 0, sizeof ign);
     ign.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &ign, &old);
-    int rc = mcp_serve(&m, in, out);
+    int rc = mcp_serve(&m, in, out->f);
     sigaction(SIGPIPE, &old, NULL);
     mcp_close(&m);
     buf_free(&e);
@@ -1725,17 +1794,17 @@ static int command_fits(int argc, char *const argv[])
     return 1;
 }
 
-int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+static int dispatch(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     const char *cmd = argc > 1 ? argv[1] : "help";
     if (argc > 1 && !command_fits(argc, argv))
-        return cmd_query(argc, argv, 1, out, err);
+        return cmd_query(argc, argv, 1, SHOW_CARD, in, out, err);
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
-        fputs(usage, out);
+        term_line(out, "%s", usage);
         return 0;
     }
     if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
-        fprintf(out, "vade %s\n", VADE_VERSION);
+        term_line(out, "vade %s", VADE_VERSION);
         return 0;
     }
     if (strcmp(cmd, "new") == 0)
@@ -1777,10 +1846,22 @@ int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
     if (strcmp(cmd, "mcp") == 0)
         return cmd_mcp(argc, argv, in, out, err);
     if (strcmp(cmd, "--") == 0)
-        return cmd_query(argc, argv, 2, out, err);
+        return cmd_query(argc, argv, 2, SHOW_CARD, in, out, err);
+    if (strcmp(cmd, "--full") == 0 || strcmp(cmd, "--raw") == 0) {
+        int from = argc > 2 && strcmp(argv[2], "--") == 0 ? 3 : 2;
+        return cmd_query(argc, argv, from, cmd[2] == 'f' ? SHOW_FULL : SHOW_RAW, in, out, err);
+    }
     if (cmd[0] == '-') {
-        fprintf(err, "vade: unknown option '%s'\n\n%s", cmd, usage);
+        term_say(err, "unknown option '%s'\n\n%s", cmd, usage);
         return 2;
     }
-    return cmd_query(argc, argv, 1, out, err);
+    return cmd_query(argc, argv, 1, SHOW_CARD, in, out, err);
+}
+
+int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
+{
+    struct term o, e;
+    term_open(&o, out);
+    term_open(&e, err);
+    return dispatch(argc, argv, in, &o, &e);
 }

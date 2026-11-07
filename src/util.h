@@ -1,6 +1,7 @@
 #ifndef VADE_UTIL_H
 #define VADE_UTIL_H
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/types.h>
@@ -34,6 +35,7 @@ void buf_put(struct buf *b, const char *s, size_t n);
 void buf_puts(struct buf *b, const char *s);
 void buf_putc(struct buf *b, char c);
 void buf_printf(struct buf *b, const char *fmt, ...) VADE_PRINTF(2, 3);
+void buf_vprintf(struct buf *b, const char *fmt, va_list ap) VADE_PRINTF(2, 0);
 const char *buf_str(const struct buf *b);
 char *buf_detach(struct buf *b);
 

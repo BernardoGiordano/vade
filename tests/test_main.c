@@ -129,6 +129,7 @@ int main(int argc, char *argv[])
     setenv("GIT_COMMITTER_EMAIL", "test@vade.invalid", 1);
 
     suite_util();
+    suite_term();
     suite_lex();
     suite_sig();
     suite_redact();
@@ -140,6 +141,7 @@ int main(int argc, char *argv[])
     suite_config();
     suite_proc();
     suite_entry();
+    suite_card();
     suite_kb();
     suite_lookup();
     suite_draft();

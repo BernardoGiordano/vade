@@ -45,6 +45,9 @@ struct worth_list {
 
 void worth_list_free(struct worth_list *l);
 
+/* Why a level ranks where it does: new command, new flags, you run it. */
+const char *worth_reason(enum worth_level level);
+
 /* Add the signatures of l to out, best first. */
 void worth_sigs(const struct worth_list *l, struct strlist *out);
 

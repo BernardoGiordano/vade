@@ -80,14 +80,18 @@ const char *author_outcome_name(enum author_outcome o)
     return names[o];
 }
 
-void author_report(const struct author_result *r, const char *label, FILE *out, FILE *err)
+void author_report(const struct author_result *r, const char *label, struct term *out,
+                   struct term *err)
 {
-    fprintf(out, "%-9s  %s  %s\n", author_outcome_name(r->outcome), r->id ? r->id : "-", label);
+    static const enum term_tone tones[] = {TONE_PLAIN, TONE_GOOD, TONE_GOOD, TONE_PLAIN,
+                                           TONE_PLAIN, TONE_GOOD, TONE_GOOD};
+    term_status(out, tones[r->outcome], TERM_WORD, author_outcome_name(r->outcome), "%-*s  %s",
+                AUTHOR_ID_WIDTH, r->id ? r->id : "-", label);
     if (r->scrubbed)
-        fprintf(err, "vade: redacted %d secret-looking word%s in %s\n", r->scrubbed,
-                r->scrubbed == 1 ? "" : "s", r->id ? r->id : "a draft");
+        term_say(err, "redacted %d secret-looking word%s in %s", r->scrubbed,
+                 r->scrubbed == 1 ? "" : "s", r->id ? r->id : "a draft");
     if (r->commit_error)
-        fprintf(err, "vade: %s is written but not committed: %s\n", r->id, r->commit_error);
+        term_say(err, "%s is written but not committed: %s", r->id, r->commit_error);
 }
 
 void author_context_from(const char *fine, const char *coarse, const char *tool, const char *text,
@@ -917,8 +921,8 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
     return rc;
 }
 
-int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit, FILE *out,
-                 FILE *err)
+int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit,
+                 struct term *out, struct term *err)
 {
     int rc = 0, stop = 0;
     size_t stored = 0;
@@ -928,10 +932,10 @@ int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size
         struct buf e = BUF_INIT, clean = BUF_INIT;
         int found = logdb_context(db, sigs->v[k], &sc, &e);
         if (found > 0) {
-            fprintf(err, "vade write: %s is not in the log\n", sigs->v[k]);
+            term_say(err, "%s is not in the log", sigs->v[k]);
             rc = -1;
         } else if (found < 0) {
-            fprintf(err, "vade: %s\n", e.ptr);
+            term_say(err, "%s", e.ptr);
             rc = -1;
             stop = 1;
         } else {
@@ -941,13 +945,13 @@ int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size
             } else {
                 /* The message may quote the model, and this can be a log file. */
                 entry_scrub(e.ptr, &clean);
-                fprintf(err, "vade: %s: %s\n", sigs->v[k], clean.ptr);
+                term_say(err, "%s: %s", sigs->v[k], clean.ptr);
                 rc = -1;
                 buf_reset(&e);
                 if (!r.bad_draft)
                     stop = 1;
                 else if (logdb_draft_failed(db, sigs->v[k], &e) != 0)
-                    fprintf(err, "vade: %s\n", e.ptr);
+                    term_say(err, "%s", e.ptr);
             }
             author_result_free(&r);
             sig_context_free(&sc);
@@ -1066,7 +1070,7 @@ static int reply_is_none(const char *reply)
 }
 
 size_t author_reply(struct author *a, sqlite3 *db, const char *reply, const struct strlist *offered,
-                    FILE *log)
+                    struct term *log)
 {
     struct strlist parts = STRLIST_INIT;
     int failed = 0;
@@ -1077,7 +1081,7 @@ size_t author_reply(struct author *a, sqlite3 *db, const char *reply, const stru
         if (take_text(a, parts.v[k], offered, &r, &e) == 0) {
             author_report(&r, r.path, log, log);
         } else {
-            fprintf(log, "vade: rejected a draft: %s\n", e.ptr);
+            term_say(log, "rejected a draft: %s", e.ptr);
             failed = 1;
         }
         author_result_free(&r);
@@ -1095,9 +1099,10 @@ size_t author_reply(struct author *a, sqlite3 *db, const char *reply, const stru
         if (lookup_sig(&v, offered->v[k])) {
             /* the reply documented it */
         } else if (logdb_decline(db, offered->v[k], now_ms(), &e) == 0) {
-            fprintf(log, "%-9s  -  %s\n", "declined", offered->v[k]);
+            term_status(log, TONE_PLAIN, TERM_WORD, "declined", "%-*s  %s", AUTHOR_ID_WIDTH, "-",
+                        offered->v[k]);
         } else {
-            fprintf(log, "vade: %s\n", e.ptr);
+            term_say(log, "%s", e.ptr);
         }
         buf_free(&e);
     }

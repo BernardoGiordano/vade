@@ -17,8 +17,8 @@
  *   3  the query's words appear in an entry's text                reads the entries
  *
  * Callers trust the result. They print every hit, or list the hits when
- * several is set, say lookup_note() when it has something to say, and add the
- * query to v[0]'s aliases when learn is set.
+ * several is set, say lookup_note() when it has something to say, offer
+ * suggest on a miss, and add the query to v[0]'s aliases when learn is set.
  */
 
 enum tier {
@@ -30,8 +30,9 @@ enum tier {
 
 struct hit {
     struct view_item item;
-    int exact; /* the id, a signature or a command's fine signature matched */
-    int score; /* tier 3: query words the entry holds */
+    int exact;  /* the id, a signature or a command's fine signature matched */
+    int score;  /* tier 3: query words the entry holds */
+    char *fine; /* what the hit answers: the query's command, or the variation a phrase names */
 };
 
 struct lookup {
@@ -39,9 +40,11 @@ struct lookup {
     size_t n;
     size_t cap;
     enum tier tier;
-    int several; /* the hits are alternatives, so the reader picks one */
-    int learn;   /* the query holds enough words to name v[0] from now on */
-    char *near;  /* what the hits matched when they cover only part of the query */
+    int several;   /* the hits are alternatives, so the reader picks one */
+    int learn;     /* the query holds enough words to name v[0] from now on */
+    char *near;    /* what the hits matched when they cover only part of the query */
+    char *suggest; /* on a miss, a query one typo away that matches, or NULL */
+    char *fix;     /* the word suggest puts right */
 };
 
 /* The entry listing sig, or NULL. */
@@ -53,7 +56,7 @@ const struct view_item *lookup_coarse(const struct view *v, const char *coarse);
 void lookup_query(const struct view *v, const char *query, struct lookup *out);
 void lookup_free(struct lookup *l);
 
-/* Append a line saying the hits cover only part of query. Appends nothing when they cover it. */
+/* Append a line saying nothing matches query, or that the hits cover only part of it. */
 void lookup_note(const struct lookup *l, const char *query, struct buf *out);
 
 /* Whether a lowercase word carries no meaning in a query: a, how, the. */

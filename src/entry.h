@@ -93,6 +93,18 @@ void flag_note_free(struct flag_note *note);
  */
 int entry_flag_note(const char *body, const char *fine, struct flag_note *note);
 
+/*
+ * What Why these flags says about each flag of fine: every sentence that names
+ * one, once, in the order the section gives them.
+ */
+void entry_flag_notes(const char *body, const char *fine, struct strlist *out);
+
+/* The body as a reader sees it: the Commands section in a code fence when it has none. */
+void entry_body_fenced(const char *body, struct buf *out);
+
+/* Each variation's command, from its ### heading without backticks, and the text under it. */
+void entry_variations(const char *body, struct strlist *commands, struct strlist *texts);
+
 /* The first line of the Commands section that uses flag, else its first line, or NULL. */
 char *entry_command(const char *body, const char *flag);
 
@@ -106,8 +118,5 @@ char *entry_sig_coarse(const char *sig);
 
 /* Lowercase hyphenated slug of text, at most 48 bytes; "entry" when text has no letters. */
 char *entry_slug(const char *text);
-
-/* ANSI-highlighted copy of an entry for a terminal. */
-void entry_highlight(const char *text, struct buf *out);
 
 #endif

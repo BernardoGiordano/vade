@@ -933,6 +933,123 @@ char *entry_command(const char *body, const char *flag)
     return first;
 }
 
+void entry_flag_notes(const char *body, const char *fine, struct strlist *out)
+{
+    struct strlist blocks = STRLIST_INIT, want = STRLIST_INIT, left = STRLIST_INIT;
+    char *section = entry_section(body, "Why these flags");
+    char *coarse = fine ? entry_sig_coarse(fine) : NULL;
+    char flag[64];
+    if (section)
+        section_blocks(section, &blocks);
+    sig_flags(fine, &want);
+    for (size_t k = 0; k < blocks.n && want.n; k++) {
+        for (const char *start = blocks.v[k]; *start && want.n;) {
+            const char *end = sentence_end(start);
+            char *sentence = xstrndup(start, (size_t)(end - start));
+            int named = 0;
+            for (size_t f = 0; f < want.n; f++) {
+                struct strlist one = STRLIST_INIT;
+                strlist_push(&one, want.v[f]);
+                if (block_flag(sentence, coarse, &one, flag, sizeof flag))
+                    named = 1;
+                else
+                    strlist_push(&left, want.v[f]);
+                strlist_free(&one);
+            }
+            if (named) {
+                char *note = entry_sentences(sentence, 1);
+                strlist_add(out, note);
+                free(note);
+            }
+            free(sentence);
+            strlist_free(&want);
+            want = left;
+            memset(&left, 0, sizeof left);
+            start = end;
+        }
+    }
+    strlist_free(&blocks);
+    strlist_free(&want);
+    free(coarse);
+    free(section);
+}
+
+/* Whether text between s and end holds a code fence line. */
+static int has_fence(const char *s, const char *end)
+{
+    char *text = xstrndup(s, (size_t)(end - s));
+    const char *p = text;
+    struct line l;
+    int found = 0;
+    while (!found && next_line(&p, &l))
+        found = is_fence(&l);
+    free(text);
+    return found;
+}
+
+void entry_body_fenced(const char *body, struct buf *out)
+{
+    const char *start, *end;
+    if (!find_section(body, "Commands", &start, &end) || has_fence(start, end)) {
+        buf_puts(out, body);
+        return;
+    }
+    const char *s = start;
+    size_t n = (size_t)(end - start);
+    trim(&s, &n);
+    buf_put(out, body, (size_t)(start - body));
+    if (n) {
+        buf_puts(out, "```\n");
+        buf_put(out, s, n);
+        buf_puts(out, "\n```\n");
+    }
+    if (*end) {
+        buf_putc(out, '\n');
+        buf_puts(out, end);
+    }
+}
+
+void entry_variations(const char *body, struct strlist *commands, struct strlist *texts)
+{
+    char *section = entry_section(body, "Variations");
+    struct buf text = BUF_INIT;
+    const char *p = section ? section : "";
+    struct line l;
+    int open = 0;
+    while (next_line(&p, &l)) {
+        const char *s = l.s;
+        size_t n = l.n;
+        if (starts(&l, "### ")) {
+            if (open)
+                strlist_push(texts, buf_str(&text));
+            s += 4;
+            n -= 4;
+            while (n && strchr(" \t`", s[n - 1]))
+                n--;
+            while (n && strchr(" \t`", *s)) {
+                s++;
+                n--;
+            }
+            char *command = xstrndup(s, n);
+            strlist_push(commands, command);
+            free(command);
+            buf_reset(&text);
+            open = 1;
+            continue;
+        }
+        trim(&s, &n);
+        if (open && n) {
+            if (text.len)
+                buf_putc(&text, ' ');
+            buf_put(&text, s, n);
+        }
+    }
+    if (open)
+        strlist_push(texts, buf_str(&text));
+    buf_free(&text);
+    free(section);
+}
+
 void entry_add_variation(struct entry *e, const char *text)
 {
     const char *start, *end, *t = text;
@@ -1159,63 +1276,4 @@ char *entry_slug(const char *text)
         return xstrdup("entry");
     }
     return buf_detach(&b);
-}
-
-#define C_DIM   "\033[2m"
-#define C_HEAD  "\033[1;34m"
-#define C_BOLD  "\033[1m"
-#define C_CODE  "\033[36m"
-#define C_RESET "\033[0m"
-
-static void put_colored(struct buf *out, const char *color, const struct line *l)
-{
-    buf_puts(out, color);
-    buf_put(out, l->s, l->n);
-    buf_puts(out, C_RESET);
-}
-
-static void put_inline(struct buf *out, const struct line *l)
-{
-    int tick = 0;
-    for (size_t k = 0; k < l->n; k++) {
-        if (l->s[k] == '`' && !tick)
-            buf_puts(out, C_CODE);
-        buf_putc(out, l->s[k]);
-        if (l->s[k] == '`' && tick)
-            buf_puts(out, C_RESET);
-        if (l->s[k] == '`')
-            tick = !tick;
-    }
-    if (tick)
-        buf_puts(out, C_RESET);
-}
-
-void entry_highlight(const char *text, struct buf *out)
-{
-    const char *p = text, *name;
-    size_t hn;
-    struct line l;
-    int first = 1, front = 0, fence = 0, commands = 0;
-    while (next_line(&p, &l)) {
-        if ((first && is_delim(&l)) || front) {
-            front = first || !is_delim(&l);
-            put_colored(out, C_DIM, &l);
-        } else if (is_fence(&l) || fence) {
-            fence ^= is_fence(&l);
-            put_colored(out, C_CODE, &l);
-        } else if (heading(&l, &name, &hn)) {
-            commands = name_is(name, hn, "Commands");
-            put_colored(out, C_HEAD, &l);
-        } else if (starts(&l, "### ")) {
-            put_colored(out, C_BOLD, &l);
-        } else if (commands && l.n) {
-            put_colored(out, C_CODE, &l);
-        } else {
-            put_inline(out, &l);
-        }
-        buf_putc(out, '\n');
-        first = 0;
-    }
-    if (!out->ptr)
-        buf_put(out, "", 0);
 }

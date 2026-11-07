@@ -274,10 +274,77 @@ static void test_query_kinds(void)
     fixture_close(&f);
 }
 
+/* What each hit answers, and the query a miss is one typo from. */
+static void test_answers(void)
+{
+    static const struct {
+        const char *path, *text;
+    } entries[] = {
+        {"kb/tar/create-archive.md", "---\nid: tar/create-archive\ntools: [tar]\n"
+                                     "aliases: [pack a directory]\n"
+                                     "signatures: [\"tar::-c,-f,-z\", \"tar::-f,-x,-z\"]\n---\n"
+                                     "## Goal\nPack a directory.\n\n"
+                                     "## Commands\ntar -czf <a> <dir>\n\n"
+                                     "## Variations\n\n### tar -xzf <a>\nUnpack it again.\n"},
+        {"kb/tshark/http-hosts.md", "---\nid: tshark/http-hosts\ntools: [tshark]\n"
+                                    "signatures: [\"tshark::-Y,-r\"]\n---\n## Goal\nList hosts.\n"},
+        {"kb/git/merge-branch.md", "---\nid: git/merge-branch\ntools: [git]\n"
+                                   "signatures: [git:merge]\n---\n## Goal\nMerge.\n"},
+    };
+    static const struct {
+        const char *query;
+        const char *fine;    /* what v[0] answers; NULL for nothing */
+        const char *suggest; /* on a miss */
+        const char *note;
+    } cases[] = {
+        {"tar -xzf x.tgz", "tar::-f,-x,-z", NULL, ""},
+        {"tar::-c,-f,-z", "tar::-c,-f,-z", NULL, ""},
+        {"tar/create-archive", NULL, NULL, ""},
+        {"git merge --squash x", "git:merge:--squash", NULL,
+         "No entry covers 'git merge --squash x' exactly; this only matches on git:merge.\n"},
+        {"pack a directory", NULL, NULL, ""},
+        {"unpack it again", "tar::-f,-x,-z", NULL, ""},
+        {"tshrak -r x", NULL, "tshark -r x",
+         "No entry matches 'tshrak -r x'. Did you mean tshark?\n"},
+        {"tra", NULL, "tar", "No entry matches 'tra'. Did you mean tar?\n"},
+        {"gti stash --keep-index", NULL, NULL, "No entry matches 'gti stash --keep-index'.\n"},
+        {"tarball", NULL, NULL, "No entry matches 'tarball'.\n"},
+        {"zebra quartz", NULL, NULL, "No entry matches 'zebra quartz'.\n"},
+    };
+    struct kbset kbs;
+    struct view v;
+    struct buf err = BUF_INIT;
+    const char *home = test_home_begin();
+    for (size_t k = 0; k < ARRAY_LEN(entries); k++)
+        test_file(entries[k].path, entries[k].text);
+    CHECK_INT(kbset_open(&kbs, home, &err), 0);
+    kbset_view(&kbs, &v);
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct lookup l;
+        struct buf note = BUF_INIT;
+        lookup_query(&v, cases[k].query, &l);
+        lookup_note(&l, cases[k].query, &note);
+        const char *fine = l.n ? l.v[0].fine : NULL;
+        if ((fine ? !cases[k].fine || strcmp(fine, cases[k].fine) : cases[k].fine != NULL) ||
+            (l.suggest ? !cases[k].suggest || strcmp(l.suggest, cases[k].suggest)
+                       : cases[k].suggest != NULL) ||
+            strcmp(buf_str(&note), cases[k].note) != 0)
+            test_fail(__FILE__, __LINE__, "'%s': fine %s suggest %s note '%s'", cases[k].query,
+                      fine ? fine : "-", l.suggest ? l.suggest : "-", buf_str(&note));
+        lookup_free(&l);
+        buf_free(&note);
+    }
+    view_free(&v);
+    kbset_free(&kbs);
+    buf_free(&err);
+    test_home_end();
+}
+
 void suite_lookup(void)
 {
     RUN(test_words);
     RUN(test_sig);
     RUN(test_tiers);
     RUN(test_query_kinds);
+    RUN(test_answers);
 }

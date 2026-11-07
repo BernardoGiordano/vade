@@ -129,9 +129,10 @@ static void test_capture_and_new(void)
 
     r = CLI(NULL, "new");
     CHECK_INT(r.rc, 0);
-    CHECK_STR(r.out, "COUNT  LAST SEEN         SIGNATURE          EXAMPLE\n"
-                     "    1  2025-11-06 13:53  git:gc             git gc\n"
-                     "    1  2025-11-06 13:52  git:merge:--no-ff  git merge --no-ff main\n");
+    CHECK_STR(r.out,
+              "COUNT  LAST SEEN         REASON       SIGNATURE          EXAMPLE\n"
+              "    1  2025-11-06 13:53  new command  git:gc             git gc\n"
+              "    1  2025-11-06 13:52  new command  git:merge:--no-ff  git merge --no-ff main\n");
     result_free(&r);
 
     r = CLI(NULL, "new", "-n", "1");
@@ -395,7 +396,7 @@ static void test_words_that_name_commands(void)
     /* A query that holds entry words finds them. */
     r = CLI(NULL, "new", "branch");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "id: git/merge-branch") != NULL);
+    CHECK(strstr(r.out, "# git/merge-branch") != NULL);
     result_free(&r);
 
     /* Arguments that fit a command still reach it. */
@@ -406,7 +407,7 @@ static void test_words_that_name_commands(void)
     CHECK(strstr(r.out, "added      git/rebase-onto") != NULL);
     result_free(&r);
     r = CLI(NULL, "write", "jq");
-    CHECK(strstr(r.err, "vade write:") != NULL);
+    CHECK(strstr(r.err, "vade: no model is configured") != NULL);
     result_free(&r);
 
     /* An option right after the word shows the command was meant. */
@@ -458,13 +459,21 @@ static void test_query(void)
         const char *out; /* substring of stdout */
     } cases[] = {
         {(const char *const[]){"vade", "git", "merge", "--no-ff", "x", NULL}, 0,
-         "id: git/merge-branch"},
+         "\n\nBring main into a feature branch.\n\n```\ngit merge --no-ff main\n```\n\n"
+         "- `--no-ff` keeps a merge commit.\n\n## Gotchas\n\nConflicts.\n"},
         {(const char *const[]){"vade", "git merge x && git rebase y", NULL}, 0,
-         "id: git/rebase-onto"},
-        {(const char *const[]){"vade", "merge two branches", NULL}, 0, "## Goal"},
+         "\n\n# git/rebase-onto\n"},
+        {(const char *const[]){"vade", "merge two branches", NULL}, 0,
+         "Bring main into a feature branch."},
         {(const char *const[]){"vade", "feature", "branch", NULL}, 0,
-         "Several entries match 'feature branch':\n  git/merge-branch                 merge two "
-         "branches\n"},
+         "Several entries match 'feature branch':\n  1  git/merge-branch  merge two branches\n"
+         "  2  git/rebase-onto   move a branch\n"},
+        {(const char *const[]){"vade", "--full", "git/merge-branch", NULL}, 0,
+         "\n\n## Goal\nBring main into a feature branch.\n\n## Commands\n```\n"
+         "git merge --no-ff main\n```\n\n## Why these flags\n"},
+        {(const char *const[]){"vade", "--raw", "--", "git/merge-branch", NULL}, 0,
+         "---\nid: git/merge-branch\ntools: [git]\n"},
+        {(const char *const[]){"vade", "--full", NULL}, 2, ""},
         {(const char *const[]){"vade", "--", "new", NULL}, 1, ""},
         {(const char *const[]){"vade", "--", NULL}, 2, ""},
         {(const char *const[]){"vade", "frobnicate", NULL}, 1, ""},
@@ -480,14 +489,14 @@ static void test_query(void)
     /* A short phrase answers without teaching the entry anything. */
     r = CLI(NULL, "replay", "feature");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "id: git/rebase-onto") != NULL);
+    CHECK(strstr(r.out, "# git/rebase-onto") != NULL);
     CHECK_STR(r.err, "");
     result_free(&r);
 
     /* A tier-3 hit on every word of a longer phrase teaches the entry that phrasing. */
     r = CLI(NULL, "replay", "feature", "branch");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "id: git/rebase-onto") != NULL);
+    CHECK(strstr(r.out, "# git/rebase-onto") != NULL);
     CHECK(strstr(r.err, "'replay feature branch' is now an alias of git/rebase-onto") != NULL);
     result_free(&r);
     r = CLI(NULL, "index");
@@ -499,7 +508,7 @@ static void test_query(void)
     /* A near hit says what it matched on before it prints. */
     r = CLI(NULL, "git", "merge", "--squash", "x");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "id: git/merge-branch") != NULL);
+    CHECK(strstr(r.out, "# git/merge-branch") != NULL);
     CHECK_STR(r.err,
               "No entry covers 'git merge --squash x' exactly; this only matches on git:merge.\n");
     result_free(&r);
@@ -514,7 +523,7 @@ static void test_query(void)
     result_free(&r);
     r = CLI(NULL, "git", "merge");
     CHECK(strstr(r.out, "Project way.") != NULL);
-    CHECK(strstr(r.out, "scope: vade-test-") != NULL);
+    CHECK(strstr(r.out, "project vade-test-") != NULL);
     result_free(&r);
 
     r = CLI(NULL, "add", "/dev/null/missing.md");
@@ -522,7 +531,7 @@ static void test_query(void)
     result_free(&r);
     r = CLI("garbage", "add");
     CHECK_INT(r.rc, 1);
-    CHECK(strstr(r.err, "vade add: an entry starts with") != NULL);
+    CHECK(strstr(r.err, "vade: an entry starts with") != NULL);
     result_free(&r);
     r = CLI(NULL, "add", "--frob");
     CHECK_INT(r.rc, 2);
@@ -565,7 +574,10 @@ static void test_write_and_why(void)
     /* why without a model: what is documented prints, the rest is named. */
     r = CLI(NULL, "why", "git merge --no-ff x; git merge --squash y; git log --oneline; cd /");
     CHECK_INT(r.rc, 1);
-    CHECK(strstr(r.out, "id: git/merge-branch") != NULL);
+    CHECK(strstr(r.out, "# git/merge-branch\n\nglobal, verified ") != NULL);
+    CHECK(strstr(r.out, "\n\n```\ngit merge --no-ff main\n```\n\n- `--no-ff` keeps a merge "
+                        "commit.\n") != NULL);
+    CHECK(strstr(r.out, "## Gotchas") == NULL);
     CHECK(strstr(r.err, "git:merge:--squash has no entry (git/merge-branch covers its other "
                         "flags)") != NULL);
     CHECK(strstr(r.err, "git:log:--oneline has no entry; set model") != NULL);
@@ -575,7 +587,7 @@ static void test_write_and_why(void)
     test_file("reply", drafted);
     r = CLI(NULL, "write", "--session", "s1");
     CHECK_INT(r.rc, 0);
-    CHECK_STR(r.out, "created    git/push-branch  git:push:--force-with-lease\n");
+    CHECK_STR(r.out, "created    git/push-branch               git:push:--force-with-lease\n");
     result_free(&r);
     r = CLI(NULL, "write");
     CHECK_INT(r.rc, 0);
@@ -585,7 +597,7 @@ static void test_write_and_why(void)
     CHECK_STR(r.out, "Nothing to write: the queue is empty.\n");
     result_free(&r);
     r = CLI(NULL, "write", "git:merge:--no-ff");
-    CHECK_STR(r.out, "known      git/merge-branch  git:merge:--no-ff\n");
+    CHECK_STR(r.out, "known      git/merge-branch              git:merge:--no-ff\n");
     result_free(&r);
     r = CLI(NULL, "write", "never:seen");
     CHECK_INT(r.rc, 1);
@@ -597,7 +609,10 @@ static void test_write_and_why(void)
     r = CLI(NULL, "why", "git merge --squash y");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.err, "drafting git:merge:--squash with the model command") != NULL);
-    CHECK(strstr(r.err, "noted      git/merge-branch  git:merge:--squash") != NULL);
+    CHECK(strstr(r.err, "noted      git/merge-branch              git:merge:--squash") != NULL);
+    CHECK(strstr(r.out, "# git/merge-branch") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "--raw", "git/merge-branch");
     CHECK(strstr(r.out, "git:merge:--squash]") != NULL);
     result_free(&r);
 
@@ -789,7 +804,7 @@ static void test_shell_init_setup(void)
     result_free(&r);
     r = CLI(NULL, "shell-init", "fish");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "vade shell-init: no snippet for 'fish'; use zsh or bash\n");
+    CHECK_STR(r.err, "vade: no snippet for 'fish'; use zsh or bash\n");
     result_free(&r);
     r = CLI(NULL, "shell-init");
     CHECK_INT(r.rc, 2);
@@ -887,8 +902,8 @@ static void test_mcp(void)
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.out, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":"
                         "\"2025-11-25\"") != NULL);
-    CHECK(strstr(r.out, "\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"---\\nid:"
-                        " git/merge-branch") != NULL);
+    CHECK(strstr(r.out, "\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"# "
+                        "git/merge-branch") != NULL);
     result_free(&r);
 
     /* The project comes from --project, then $CLAUDE_PROJECT_DIR, then the working directory. */
@@ -937,7 +952,7 @@ static void test_add_stream(void)
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.out, "added      jq/select-field") != NULL);
     CHECK(strstr(r.out, "enriched   jq/select-field") != NULL);
-    CHECK(strstr(r.err, "vade add: entry 2: id 'Bad Id'") != NULL);
+    CHECK(strstr(r.err, "vade: entry 2: id 'Bad Id'") != NULL);
     result_free(&r);
     test_home_end();
 }
@@ -1176,7 +1191,7 @@ static void test_digest_command(void)
     test_file("config.toml", "digest_file = \"~/missing/dir/x.md\"\n");
     r = CLI(NULL, "digest");
     CHECK_INT(r.rc, 1);
-    CHECK(strstr(r.err, "vade digest: write ") != NULL);
+    CHECK(strstr(r.err, "vade: write ") != NULL);
     result_free(&r);
     if (saved)
         setenv("HOME", saved, 1);
@@ -1225,7 +1240,8 @@ static void test_quiz_command(void)
     /* q stops before the answer and leaves the entry due. */
     r = CLI("q\n", "quiz");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "1 of 1  jq/raw-output\n  jq -r .name\nWhat does `-r` do here?\n") != NULL);
+    CHECK(strstr(r.out, "1 of 1  jq/raw-output\n```\njq -r .name\n```\nWhat does `-r` do here?\n"
+                        "[Enter for the answer, q to stop] ") != NULL);
     CHECK(strstr(r.out, "drops the quotes") == NULL);
     result_free(&r);
 
@@ -1314,13 +1330,13 @@ static void test_sync_command(void)
               "curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789'\n");
     r = CLI(NULL, "sync");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.err, "vade sync: redacted ") != NULL);
+    CHECK(strstr(r.err, "vade: redacted ") != NULL);
     result_free(&r);
 
     test_file("kb/jq/bad.md", "not an entry\n");
     r = CLI(NULL, "sync");
     CHECK_INT(r.rc, 1);
-    CHECK(strstr(r.err, "vade sync: jq/bad.md: ") != NULL);
+    CHECK(strstr(r.err, "vade: jq/bad.md: ") != NULL);
     result_free(&r);
     buf_free(&cmd);
     test_home_end();
@@ -1360,7 +1376,7 @@ static void test_redact_command(void)
     result_free(&r);
     r = CLI("\n\r\n", "redact", "--value");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "vade redact: no value on stdin\n");
+    CHECK_STR(r.err, "vade: no value on stdin\n");
     result_free(&r);
 
     r = CLI(NULL, "redact");
@@ -1448,7 +1464,7 @@ static void test_completion_command(void)
     result_free(&r);
     r = CLI(NULL, "completion", "fish");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "vade completion: no snippet for 'fish'; use zsh or bash\n");
+    CHECK_STR(r.err, "vade: no snippet for 'fish'; use zsh or bash\n");
     result_free(&r);
     r = CLI(NULL, "completion");
     CHECK_INT(r.rc, 2);

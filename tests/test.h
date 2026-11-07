@@ -65,6 +65,8 @@ void suite_toml(void);
 void suite_config(void);
 void suite_proc(void);
 void suite_entry(void);
+void suite_card(void);
+void suite_term(void);
 void suite_kb(void);
 void suite_lookup(void);
 void suite_draft(void);

@@ -425,29 +425,59 @@ static void test_redact_values(void)
     buf_free(&out);
 }
 
-static void test_highlight(void)
+static void test_flag_notes(void)
 {
-    struct buf out = BUF_INIT;
-    entry_highlight(
-        "---\nid: a/b\n---\n## Commands\ngit x\n\n### V\n```\ncode\n```\nsee `x` and `y\n", &out);
-    CHECK_STR(out.ptr, "\033[2m---\033[0m\n"
-                       "\033[2mid: a/b\033[0m\n"
-                       "\033[2m---\033[0m\n"
-                       "\033[1;34m## Commands\033[0m\n"
-                       "\033[36mgit x\033[0m\n"
-                       "\n"
-                       "\033[1m### V\033[0m\n"
-                       "\033[36m```\033[0m\n"
-                       "\033[36mcode\033[0m\n"
-                       "\033[36m```\033[0m\n"
-                       "\033[36msee `x` and `y\033[0m\n");
-    buf_reset(&out);
-    entry_highlight("## Goal\nsee `x` and `y\n", &out);
-    CHECK_STR(out.ptr, "\033[1;34m## Goal\033[0m\nsee \033[36m`x`\033[0m and \033[36m`y\033[0m\n");
-    buf_reset(&out);
-    entry_highlight("", &out);
-    CHECK_STR(out.ptr, "");
-    buf_free(&out);
+    static const struct {
+        const char *why;
+        const char *fine;
+        const char *want; /* notes joined by | */
+    } cases[] = {
+        {"`-c` creates. `-z` gzips. `-f` names the file.", "tar::-f,-x,-z",
+         "`-z` gzips.|`-f` names the file."},
+        {"`-xzf` extracts a gzipped file. It needs `-C` elsewhere.", "tar::-f,-x,-z",
+         "`-xzf` extracts a gzipped file."},
+        {"`--no-ff` keeps a merge commit. More.", "git:merge:--no-ff",
+         "`--no-ff` keeps a merge commit."},
+        {"- `-a` archives.\n- `-v` lists.", "rsync::-a,-v", "`-a` archives.|`-v` lists."},
+        {"Nothing named here.", "git:merge:--no-ff", ""},
+        {"`-a` archives.", NULL, ""},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf body = BUF_INIT, got = BUF_INIT;
+        struct strlist notes = STRLIST_INIT;
+        buf_printf(&body, "## Goal\nG\n\n## Why these flags\n%s\n\n## Gotchas\nX\n", cases[k].why);
+        entry_flag_notes(body.ptr, cases[k].fine, &notes);
+        for (size_t m = 0; m < notes.n; m++)
+            buf_printf(&got, "%s%s", m ? "|" : "", notes.v[m]);
+        CHECK_STR(buf_str(&got), cases[k].want);
+        strlist_free(&notes);
+        buf_free(&body);
+        buf_free(&got);
+    }
+    struct strlist none = STRLIST_INIT;
+    entry_flag_notes("## Goal\nG\n", "rsync::-a", &none);
+    CHECK_INT(none.n, 0);
+}
+
+static void test_body_fenced(void)
+{
+    static const struct {
+        const char *body;
+        const char *want;
+    } cases[] = {
+        {"## Goal\nG\n\n## Commands\ngit x\ngit y\n\n## Gotchas\nZ\n",
+         "## Goal\nG\n\n## Commands\n```\ngit x\ngit y\n```\n\n## Gotchas\nZ\n"},
+        {"## Commands\ngit x\n", "## Commands\n```\ngit x\n```\n"},
+        {"## Commands\n```sh\ngit x\n```\n", "## Commands\n```sh\ngit x\n```\n"},
+        {"## Commands\n\n## Gotchas\nZ\n", "## Commands\n\n## Gotchas\nZ\n"},
+        {"## Goal\nG\n", "## Goal\nG\n"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf out = BUF_INIT;
+        entry_body_fenced(cases[k].body, &out);
+        CHECK_STR(buf_str(&out), cases[k].want);
+        buf_free(&out);
+    }
 }
 
 static void test_split(void)
@@ -597,9 +627,10 @@ void suite_entry(void)
     RUN(test_sections);
     RUN(test_scrub);
     RUN(test_redact_values);
-    RUN(test_highlight);
     RUN(test_split);
     RUN(test_sentences);
     RUN(test_flag_note);
+    RUN(test_flag_notes);
+    RUN(test_body_fenced);
     RUN(test_command);
 }

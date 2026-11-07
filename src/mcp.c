@@ -1,10 +1,10 @@
 #include "mcp.h"
 
+#include "card.h"
 #include "cli.h"
 #include "kb.h"
 #include "lookup.h"
 
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,10 +33,12 @@ static const char tools_json[] =
     "[{\"name\":\"vade_lookup\",\"title\":\"Look up a vade entry\","
     "\"description\":\"Find the user's handbook entry for a shell command (git merge --no-ff "
     "main), a signature (git:merge:--no-ff), an entry id (git/merge-branch) or a phrase "
-    "(merge two branches). Returns the entry as Markdown. When several entries match it lists "
-    "their ids; look one up by id to read it.\","
+    "(merge two branches). Returns Markdown with the part of the entry the query asks about: "
+    "the commands that fit it, what their flags do and the gotchas. Pass full to read every "
+    "section. When several entries match it lists their ids; look one up by id to read it.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\","
-    "\"description\":\"A command line, signature, entry id or phrase\"}},"
+    "\"description\":\"A command line, signature, entry id or phrase\"},"
+    "\"full\":{\"type\":\"boolean\",\"description\":\"Return the whole entry\"}},"
     "\"required\":[\"query\"],\"additionalProperties\":false},"
     "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,"
     "\"idempotentHint\":true,\"openWorldHint\":false}},"
@@ -201,18 +203,20 @@ void mcp_close(struct mcp *m)
 
 /* Tools -------------------------------------------------------------------- */
 
-static void append_entry(const struct kb *kb, const char *id, struct buf *text)
+static void append_card(const struct kb *kb, const char *id, enum card_kind kind, const char *fine,
+                        struct buf *text)
 {
-    struct buf path = BUF_INIT, body = BUF_INIT;
-    kb_entry_path(kb, id, &path);
+    struct entry e;
+    struct buf err = BUF_INIT;
     if (text->len)
         buf_putc(text, '\n');
-    if (read_file(path.ptr, ENTRY_MAX_SIZE, &body) == 0)
-        buf_puts(text, body.ptr);
-    else
-        buf_printf(text, "%s: cannot read %s: %s\n", id, path.ptr, strerror(errno));
-    buf_free(&path);
-    buf_free(&body);
+    if (kb_read_entry(kb, id, &e, &err) == 0) {
+        card_render(&e, kind, fine, text);
+        entry_free(&e);
+    } else {
+        buf_printf(text, "%s: cannot read %s\n", id, err.ptr);
+    }
+    buf_free(&err);
 }
 
 /* Open the knowledge bases. Returns 1, with the reason in text, when there are none. */
@@ -234,7 +238,7 @@ static int open_kbs(const struct mcp *m, struct kbset *kbs, struct buf *text)
 }
 
 /* Returns whether the text reports an error. */
-static int tool_lookup(const struct mcp *m, const char *query, struct buf *text)
+static int tool_lookup(const struct mcp *m, const char *query, int full, struct buf *text)
 {
     struct kbset kbs;
     if (open_kbs(m, &kbs, text) != 0)
@@ -245,9 +249,7 @@ static int tool_lookup(const struct mcp *m, const char *query, struct buf *text)
     lookup_query(&v, query, &l);
     lookup_note(&l, query, text);
 
-    if (l.n == 0) {
-        buf_printf(text, "No entry matches '%s'.", query);
-    } else if (l.several) {
+    if (l.several) {
         buf_printf(text, "Several entries match '%s':\n", query);
         for (size_t k = 0; k < l.n; k++) {
             const struct entry *e = l.v[k].item.e;
@@ -256,7 +258,8 @@ static int tool_lookup(const struct mcp *m, const char *query, struct buf *text)
         buf_puts(text, "Look one up by its id to read it.");
     } else {
         for (size_t k = 0; k < l.n; k++)
-            append_entry(l.v[k].item.kb, l.v[k].item.e->id, text);
+            append_card(l.v[k].item.kb, l.v[k].item.e->id, full ? CARD_FULL : CARD_QUERY,
+                        l.v[k].fine, text);
     }
     lookup_free(&l);
     view_free(&v);
@@ -321,17 +324,38 @@ static int arg_string(struct mcp *m, const char *args, const char *path, char **
     return rc;
 }
 
+/* A boolean argument: 1 when true, 0 when false, absent or null, -1 for another type. */
+static int arg_bool(struct mcp *m, const char *args, const char *path)
+{
+    sqlite3_stmt *st = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(m->db, arg_sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, args, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const char *type = (const char *)sqlite3_column_text(st, 0);
+            if (!type || strcmp(type, "null") == 0 || strcmp(type, "false") == 0)
+                rc = 0;
+            else if (strcmp(type, "true") == 0)
+                rc = 1;
+        }
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
 /* Run a tool. Returns -1 when name is no tool of ours. */
 static int call_tool(struct mcp *m, const char *name, const char *args, struct buf *text,
                      int *is_error)
 {
     char *s = NULL;
     if (strcmp(name, "vade_lookup") == 0) {
-        int rc = arg_string(m, args, "$.query", &s);
-        if (rc == 1 && s[strspn(s, " \t\r\n")] != '\0') {
-            *is_error = tool_lookup(m, s, text);
+        int rc = arg_string(m, args, "$.query", &s), full = arg_bool(m, args, "$.full");
+        if (rc == 1 && s[strspn(s, " \t\r\n")] != '\0' && full >= 0) {
+            *is_error = tool_lookup(m, s, full, text);
         } else {
-            buf_puts(text, "vade_lookup needs query, a non-empty string.");
+            buf_puts(text, "vade_lookup needs query, a non-empty string, and takes full, a "
+                           "boolean.");
             *is_error = 1;
         }
     } else if (strcmp(name, "vade_list") == 0) {

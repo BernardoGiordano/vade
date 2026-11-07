@@ -4,6 +4,7 @@
 #include "draft.h"
 #include "kb.h"
 #include "logdb.h"
+#include "term.h"
 
 #include <stdio.h>
 
@@ -64,8 +65,12 @@ struct author_result {
 void author_result_free(struct author_result *r);
 const char *author_outcome_name(enum author_outcome o);
 
+/* Ids pad to this, so the labels after them line up. */
+#define AUTHOR_ID_WIDTH 28
+
 /* One line for r on out, with any warnings on err. */
-void author_report(const struct author_result *r, const char *label, FILE *out, FILE *err);
+void author_report(const struct author_result *r, const char *label, struct term *out,
+                   struct term *err);
 
 int author_signature(struct author *a, const struct sig_context *c, struct author_result *r,
                      struct buf *err);
@@ -75,8 +80,8 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
  * A bad draft is reported and sinks in the queue, and the walk goes on; a
  * model that cannot answer ends it. Returns -1 when anything failed.
  */
-int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit, FILE *out,
-                 FILE *err);
+int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit,
+                 struct term *out, struct term *err);
 
 /*
  * Take one entry. An entry with no body names an existing entry by id and adds
@@ -91,7 +96,7 @@ int author_add(struct author *a, const char *text, struct author_result *r, stru
  * count as declined and leave the queue. Returns how many drafts the reply held.
  */
 size_t author_reply(struct author *a, sqlite3 *db, const char *reply, const struct strlist *offered,
-                    FILE *log);
+                    struct term *log);
 
 /* List the visible entries for any of tools as "- id: alias; alias". Returns how many. */
 size_t author_list_entries(const struct view *v, const struct strlist *tools, struct buf *out);

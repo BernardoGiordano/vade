@@ -48,8 +48,10 @@ static void healthy(void)
 static char *run_env(const struct doctor_env *env, enum doctor_level *lv)
 {
     FILE *out = tmpfile();
+    struct term t;
     struct buf b = BUF_INIT;
-    *lv = doctor_run(env, out);
+    term_open(&t, out);
+    *lv = doctor_run(env, &t);
     rewind(out);
     read_all(out, 1u << 20, &b);
     fclose(out);
@@ -412,13 +414,13 @@ static void test_session(void)
          "declined   -  cmp\n"
          "vade: redacted 1 secret-looking word in git/x\n"
          "\n"
-         "vade write skipped: no model is configured in config.toml\n",
+         "no drafts: no model is configured in config.toml\n",
          DOCTOR_OK,
          {"ok    session   2025-11-06 10:33:09 session s2\n"
           "                asking claude for entries on 3 signatures\n"
           "                enriched 1, added 2, declined 1\n"
           "                vade: redacted 1 secret-looking word in git/x\n"
-          "                vade write skipped: no model is configured in config.toml\n"}},
+          "                no drafts: no model is configured in config.toml\n"}},
         {"== 2025-11-06 10:33:09 session s3\nasking claude for entries on 1 signature\n"
          "claude exited with status 1: boom",
          DOCTOR_WARN,
@@ -427,9 +429,9 @@ static void test_session(void)
         {"== 2025-11-06 10:33:09 session s4\nvade: cannot enter /gone: No such file\n",
          DOCTOR_WARN,
          {"vade: cannot enter /gone"}},
-        {"== 2025-11-06 10:33:09 session s5\nvade write: git:x is not in the log\n",
+        {"== 2025-11-06 10:33:09 session s5\nvade: git:x is not in the log\n",
          DOCTOR_WARN,
-         {"vade write: git:x is not in the log"}},
+         {"vade: git:x is not in the log"}},
         {"== 2025-11-06 10:33:09 session s6\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
          DOCTOR_OK,
          {"                8\n                and 2 more lines in ", "/authoring.log\n"}},

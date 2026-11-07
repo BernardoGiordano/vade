@@ -130,11 +130,12 @@ static void test_protocol(void)
         {"{\"jsonrpc\": \"2.0\", \"id\": 6, \"method\": \"tools/call\", \"params\":"
          " {\"name\": \"vade_lookup\", \"arguments\": {\"query\": \"  \"}}}",
          "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"content\":[{\"type\":\"text\","
-         "\"text\":\"vade_lookup needs query, a non-empty string.\"}],\"isError\":true}}",
+         "\"text\":\"vade_lookup needs query, a non-empty string, and takes full, a "
+         "boolean.\"}],\"isError\":true}}",
          NULL},
         {"{\"jsonrpc\": \"2.0\", \"id\": 6, \"method\": \"tools/call\", \"params\":"
          " {\"name\": \"vade_lookup\", \"arguments\": null}}",
-         NULL, "needs query, a non-empty string."},
+         NULL, "needs query, a non-empty string, and"},
         {"{\"jsonrpc\": \"2.0\", \"id\": 6, \"method\": \"tools/call\", \"params\":"
          " {\"name\": \"vade_list\", \"arguments\": {\"tool\": 3}}, \"x\": 1}",
          NULL, "vade_list takes tool, a string, or no arguments.\"}],\"isError\":true}"},
@@ -155,6 +156,9 @@ static void test_protocol(void)
 #define LOOKUP(q)                                                                                  \
     "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\":"         \
     " \"vade_lookup\", \"arguments\": {\"query\": \"" q "\"}}}"
+#define LOOKUP_FULL(q, full)                                                                       \
+    "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\":"         \
+    " \"vade_lookup\", \"arguments\": {\"query\": \"" q "\", \"full\": " full "}}}"
 #define LIST(args)                                                                                 \
     "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\":"         \
     " \"vade_list\", \"arguments\": {" args "}}}"
@@ -211,22 +215,31 @@ static void test_tools(void)
         {LIST(""), NULL, "\"text\":\"The knowledge base has no entries yet.\"}],\"isError\":false"},
     };
     static const struct exchange cases[] = {
-        {LOOKUP("git merge --no-ff topic"), NULL, "\"text\":\"---\\nid: git/merge-branch\\n"},
+        {LOOKUP("git merge --no-ff topic"), NULL,
+         "\"text\":\"# git/merge-branch\\n\\nglobal\\n\\nKeep the branch's shape.\\n\\n"
+         "```\\ngit merge --no-ff main\\n```\\n\\n- `--no-ff` forces a merge commit.\\n\\n"
+         "## Gotchas\\n\\n`git merge --abort` backs out.\\n\""},
+        {LOOKUP_FULL("git merge --no-ff topic", "true"), NULL,
+         "\\n## Why these flags\\n`--no-ff` forces a merge commit.\\n"},
+        {LOOKUP_FULL("git merge", "false"), NULL, "\\n## Gotchas\\n\\n`git merge --abort`"},
+        {LOOKUP_FULL("git merge", "\"yes\""), NULL, "takes full, a boolean."},
         {LOOKUP("git merge --squash topic"), NULL,
          "\"text\":\"No entry covers 'git merge --squash topic' exactly; this only matches on "
-         "git:merge.\\n\\n---\\nid: git/merge-branch"},
+         "git:merge.\\n\\n# git/merge-branch"},
         {LOOKUP("git stash --keep-index"), NULL,
-         "\"text\":\"No entry matches 'git stash --keep-index'.\""},
-        {LOOKUP("tshark capture remotely"), NULL, "\"text\":\"---\\nid: tshark/remote-capture"},
-        {LOOKUP("git:rebase:--autosquash,-i"), NULL, "id: git/rebase-autosquash"},
-        {LOOKUP("combine branches"), NULL, "id: git/merge-branch"},
-        {LOOKUP("fixups"), NULL, "id: git/rebase-autosquash"},
+         "\"text\":\"No entry matches 'git stash --keep-index'.\\n\""},
+        {LOOKUP("tshrak -r x"), NULL,
+         "\"text\":\"No entry matches 'tshrak -r x'. Did you mean tshark?\\n\""},
+        {LOOKUP("tshark capture remotely"), NULL, "\"text\":\"# tshark/remote-capture"},
+        {LOOKUP("git:rebase:--autosquash,-i"), NULL, "# git/rebase-autosquash"},
+        {LOOKUP("combine branches"), NULL, "# git/merge-branch"},
+        {LOOKUP("fixups"), NULL, "# git/rebase-autosquash"},
         {LOOKUP("git"), NULL,
          "\"text\":\"Several entries match 'git':\\n  git/ghost  \\n"
          "  git/merge-branch  merge two branches\\n"
          "  git/rebase-autosquash  squash fixup commits\\nLook one up by its id to read it.\""},
         {LOOKUP("zebra quartz"), NULL,
-         "\"text\":\"No entry matches 'zebra quartz'.\"}],\"isError\":false"},
+         "\"text\":\"No entry matches 'zebra quartz'.\\n\"}],\"isError\":false"},
         {LOOKUP("git/ghost"), NULL, "git/ghost: cannot read "},
         {LIST(""), NULL,
          "\"text\":\"4 entries:\\n  git/ghost:\\n  git/merge-branch: merge two branches;"

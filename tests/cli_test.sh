@@ -135,8 +135,12 @@ git switch <feature> && git merge --no-ff main
 ## Gotchas
 `git merge --abort` returns you to the pre-merge state.
 ENTRY
-expect_has "$("$VADE" git merge --no-ff topic)" "## Why these flags" "lookup by command"
-expect_has "$("$VADE" combine branches)" "id: git/merge-branch" "lookup by alias"
+expect_has "$("$VADE" git merge --no-ff topic)" '- `--no-ff` forces a merge commit.' \
+    "lookup by command says what its flags do"
+expect_not "$("$VADE" git merge --no-ff topic)" "id: git/merge-branch" "a lookup skips the frontmatter"
+expect_has "$("$VADE" --full git/merge-branch)" "## Why these flags" "--full prints every section"
+expect_has "$("$VADE" --raw git/merge-branch)" "id: git/merge-branch" "--raw prints the file"
+expect_has "$("$VADE" combine branches)" "# git/merge-branch" "lookup by alias"
 expect_has "$(cat "$VADE_HOME/kb/index.tsv")" \
     "git/merge-branch	git	merge two branches|combine branches	git:merge|git:merge:--no-ff" \
     "index.tsv row"
@@ -164,7 +168,8 @@ ENTRY
 printf 'model = "exec:cat > %s/prompt; cat %s/reply"\n' "$VADE_HOME" "$VADE_HOME" \
     > "$VADE_HOME/config.toml"
 expect_eq "$("$VADE" write git:rebase:--autosquash,-i)" \
-    "created    git/rebase-autosquash  git:rebase:--autosquash,-i" "write a named signature"
+    "created    git/rebase-autosquash         git:rebase:--autosquash,-i" \
+    "write a named signature"
 expect_has "$(cat "$VADE_HOME/prompt")" "Signature: git:rebase:--autosquash,-i" "prompt names it"
 expect_has "$(git -C "$VADE_HOME/kb" log --format=%s)" "vade: add git/rebase-autosquash" \
     "write commits"
@@ -287,7 +292,7 @@ out=$(printf '%s\n' \
 expect_eq "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 5 "mcp answers each request, no notification"
 expect_has "$out" '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"' "mcp initialize"
 expect_has "$out" '"id":2,"result":{"tools":[{"name":"vade_lookup"' "mcp tools/list"
-expect_has "$out" '"id":3,"result":{"content":[{"type":"text","text":"---\nid: git/merge-branch' \
+expect_has "$out" '"id":3,"result":{"content":[{"type":"text","text":"# git/merge-branch' \
     "mcp vade_lookup"
 expect_has "$out" "\"text\":\"2 entries involve 'git':" "mcp vade_list"
 expect_has "$out" '"isError":false,"resultType":"complete"' "mcp stateless request"
@@ -354,7 +359,7 @@ printf 'model = "exec:cat > /dev/null; cat %s/reply"\nclaude = "%s/claude"\n' \
     "$VADE_HOME" "$VADE_HOME" > "$VADE_HOME/config.toml"
 printf '%s\n' "{\"session_id\":\"cs1\",\"cwd\":\"$VADE_HOME\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"prompt_input_exit\"}" \
     | "$VADE" hook claude-code
-wait_file "$VADE_HOME/authoring.log" "declined   -  rsync::--delete,-a"
+wait_file "$VADE_HOME/authoring.log" "declined   -                             rsync::--delete,-a"
 expect_has "$(cat "$VADE_HOME/authoring.log")" "added      make/parallel-test" \
     "the agent's entry goes through the intake"
 expect_not "$(cat "$VADE_HOME/authoring.log")" "created" "the model does not override the agent"
@@ -546,7 +551,11 @@ expect_has "$("$VADE" find empty directories)" "find . -type d -empty -delete" \
     "english after a tool reaches the variation it describes"
 expect_has "$("$VADE" find . -type d -name x 2>&1)" "this only matches on find" \
     "a near hit says what it matched"
-expect_has "$("$VADE" how do I find big files)" "id: find/large-files" "a phrase reaches its alias"
+expect_has "$("$VADE" how do I find big files)" "# find/large-files" "a phrase reaches its alias"
+set +e; out=$("$VADE" fnid . -size +1G 2>&1); rc=$?; set -e
+expect_eq "$rc" 1 "a typo of a tool is a miss"
+expect_has "$out" "No entry matches 'fnid . -size +1G'. Did you mean find?" \
+    "a miss suggests the tool it was one typo from"
 set +e; out=$("$VADE" index a widget 2>&1); rc=$?; set -e
 expect_eq "$rc" 1 "words that do not fit a command are a query"
 expect_has "$out" "No entry matches 'index a widget'" "the query is reported whole"

@@ -133,7 +133,7 @@ void digest_render(const struct view *v, const char *week, const struct digest_p
         buf_printf(out,
                    "# vade digest %s\n\n"
                    "%s agents ran lately that vade has not seen you run.\n"
-                   "`vade <id>` prints the whole entry.\n",
+                   "`vade --full <id>` prints the whole entry.\n",
                    week, counts[shown]);
         buf_puts(out, sections.ptr);
     }

@@ -418,7 +418,7 @@ void hook_agent_prompt(const struct strlist *sigs, const struct strlist *example
 }
 
 /* The end of text, scrubbed of secret-looking words: it comes from a model and goes to disk. */
-static void log_tail(FILE *log, const char *what, const struct buf *text)
+static void log_tail(struct term *log, const char *what, const struct buf *text)
 {
     struct buf clean = BUF_INIT;
     entry_scrub(buf_str(text), &clean);
@@ -426,13 +426,13 @@ static void log_tail(FILE *log, const char *what, const struct buf *text)
     while (n && isspace((unsigned char)clean.ptr[n - 1]))
         n--;
     size_t from = n > LOG_TAIL_MAX ? n - LOG_TAIL_MAX : 0;
-    fprintf(log, "%s: %.*s\n", what, (int)(n - from), clean.ptr + from);
+    term_line(log, "%s: %.*s", what, (int)(n - from), clean.ptr + from);
     buf_free(&clean);
 }
 
 /* Resume the session headless, without tools, hooks or MCP, and take the entries it writes. */
 static void agent_entries(struct author *a, sqlite3 *db, const struct config *cfg,
-                          const char *session, const struct worth_list *q, FILE *log)
+                          const char *session, const struct worth_list *q, struct term *log)
 {
     struct buf prompt = BUF_INIT, out = BUF_INIT, errout = BUF_INIT, e = BUF_INIT;
     struct buf existing = BUF_INIT;
@@ -477,10 +477,10 @@ static void agent_entries(struct author *a, sqlite3 *db, const struct config *cf
         unsetenv("VADE_DISABLE");
     free(saved);
 
-    fprintf(log, "asking %s for entries on %zu signature%s\n", cfg->claude, sigs.n,
-            sigs.n == 1 ? "" : "s");
+    term_line(log, "asking %s for entries on %zu signature%s", cfg->claude, sigs.n,
+              sigs.n == 1 ? "" : "s");
     if (rc != 0) {
-        fprintf(log, "vade: %s\n", e.ptr);
+        term_say(log, "%s", e.ptr);
     } else if (status != 0) {
         buf_printf(&e, "%s exited with status %d", cfg->claude, status);
         log_tail(log, e.ptr, &errout);
@@ -498,14 +498,14 @@ static void agent_entries(struct author *a, sqlite3 *db, const struct config *cf
 }
 
 /* Draft what the session still leaves undocumented with the configured model. */
-static int model_entries(struct author *a, sqlite3 *db, const char *session, FILE *log)
+static int model_entries(struct author *a, sqlite3 *db, const char *session, struct term *log)
 {
     struct worth_list q = {NULL, 0, 0};
     struct strlist sigs = STRLIST_INIT;
     struct buf e = BUF_INIT;
     int rc = worth_session(db, a->kbs, session, &q, &e);
     if (rc != 0) {
-        fprintf(log, "vade: %s\n", e.ptr);
+        term_say(log, "%s", e.ptr);
     } else {
         worth_sigs(&q, &sigs);
         rc = author_write(a, db, &sigs, 0, log, log);
@@ -516,9 +516,11 @@ static int model_entries(struct author *a, sqlite3 *db, const char *session, FIL
     return rc;
 }
 
-int hook_session_end(const char *session, const char *cwd, int agent, FILE *log)
+int hook_session_end(const char *session, const char *cwd, int agent, FILE *f)
 {
+    struct term t, *log = &t;
     char when[32], today[16];
+    term_open(&t, f);
     time_t now = time(NULL);
     struct tm tm;
     int dated = localtime_r(&now, &tm) != NULL;
@@ -526,9 +528,9 @@ int hook_session_end(const char *session, const char *cwd, int agent, FILE *log)
         snprintf(when, sizeof when, "?");
     if (!dated || strftime(today, sizeof today, "%Y-%m-%d", &tm) == 0)
         snprintf(today, sizeof today, "1970-01-01");
-    fprintf(log, "== %s session %s\n", when, session);
+    term_line(log, "== %s session %s", when, session);
     if (cwd && *cwd && chdir(cwd) != 0)
-        fprintf(log, "vade: cannot enter %s: %s\n", cwd, strerror(errno));
+        term_say(log, "cannot enter %s: %s", cwd, strerror(errno));
 
     struct worth_list q = {NULL, 0, 0};
     struct config cfg;
@@ -545,15 +547,15 @@ int hook_session_end(const char *session, const char *cwd, int agent, FILE *log)
         opened = rc == 0;
     }
     if (rc == 0 && !kbs.has_global && !kbs.has_project) {
-        fputs("vade: no knowledge base yet; run 'vade init' to start one\n", log);
+        term_say(log, "no knowledge base yet; run 'vade init' to start one");
         rc = 1;
     }
     if (rc == 0 && (capture_open(&db, &e) != 0 || worth_session(db, &kbs, session, &q, &e) != 0))
         rc = -1;
     if (rc < 0)
-        fprintf(log, "vade: %s\n", e.ptr);
+        term_say(log, "%s", e.ptr);
     else if (rc == 0 && q.n == 0)
-        fputs("nothing to write: the session ran nothing new that needs an entry\n", log);
+        term_line(log, "nothing to write: the session ran nothing new that needs an entry");
 
     if (rc == 0 && q.n > 0) {
         struct author a = {
@@ -573,13 +575,13 @@ int hook_session_end(const char *session, const char *cwd, int agent, FILE *log)
             a.model = &model;
             rc = model_entries(&a, db, session, log);
         } else if (m > 0) {
-            fputs("vade write skipped: no model is configured in config.toml\n", log);
+            term_line(log, "no drafts: no model is configured in config.toml");
         } else {
-            fprintf(log, "vade: config.toml: %s\n", e.ptr);
+            term_say(log, "config.toml: %s", e.ptr);
             rc = -1;
         }
     }
-    fflush(log);
+    fflush(f);
     if (has_model)
         model_free(&model);
     sqlite3_close(db);

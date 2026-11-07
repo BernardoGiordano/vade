@@ -215,7 +215,7 @@ static void test_render(void)
     CHECK_STR(out.ptr, "# vade digest 2027-W02\n"
                        "\n"
                        "Two operations agents ran lately that vade has not seen you run.\n"
-                       "`vade <id>` prints the whole entry.\n"
+                       "`vade --full <id>` prints the whole entry.\n"
                        "\n"
                        "## git/merge-branch\n"
                        "\n"
