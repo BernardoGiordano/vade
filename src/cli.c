@@ -266,14 +266,12 @@ struct ctx {
     int has_model;
     char today[16];
     char cwd[PATH_MAX];
-    int lock;
 };
 
 static int ctx_open(struct ctx *c, FILE *err)
 {
     struct buf e = BUF_INIT;
     memset(c, 0, sizeof *c);
-    c->lock = -1;
     if (!getcwd(c->cwd, sizeof c->cwd))
         c->cwd[0] = '\0';
     time_t now = time(NULL);
@@ -307,7 +305,6 @@ static void ctx_note_opened(struct ctx *c)
 static void ctx_close(struct ctx *c)
 {
     ctx_note_opened(c);
-    kb_unlock(c->lock);
     config_free(&c->cfg);
     kbset_free(&c->kbs);
     model_free(&c->model);
@@ -349,16 +346,6 @@ static struct kb *ctx_target(struct ctx *c, int project, FILE *err)
     return NULL;
 }
 
-static int ctx_lock(struct ctx *c, FILE *err)
-{
-    struct buf e = BUF_INIT;
-    int rc = c->lock >= 0 ? 0 : kb_lock(&c->lock, &e);
-    if (rc != 0)
-        fprintf(err, "vade: %s\n", e.ptr);
-    buf_free(&e);
-    return rc;
-}
-
 static void ctx_author(struct ctx *c, struct kb *target, struct author *a)
 {
     a->kbs = &c->kbs;
@@ -367,6 +354,7 @@ static void ctx_author(struct ctx *c, struct kb *target, struct author *a)
     a->today = c->today;
     a->review_global = c->cfg.review;
     a->review_project = c->cfg.project_review;
+    a->route = 0;
 }
 
 static int use_color(FILE *f)
@@ -401,16 +389,6 @@ static void print_id(struct ctx *c, const char *id, FILE *out, FILE *err)
     const struct kb *kb =
         c->kbs.has_project && kb_get(&c->kbs.project, id) ? &c->kbs.project : &c->kbs.global;
     print_entry(c, kb, id, out, err);
-}
-
-static void report(const struct author_result *r, const char *sig, FILE *out, FILE *err)
-{
-    fprintf(out, "%-9s  %s  %s\n", author_outcome_name(r->outcome), r->id ? r->id : "-", sig);
-    if (r->scrubbed)
-        fprintf(err, "vade: redacted %d secret-looking word%s in %s\n", r->scrubbed,
-                r->scrubbed == 1 ? "" : "s", r->id);
-    if (r->commit_error)
-        fprintf(err, "vade: %s is written but not committed: %s\n", r->id, r->commit_error);
 }
 
 /* vade init ---------------------------------------------------------------- */
@@ -606,16 +584,14 @@ static void heal(struct ctx *c, const struct kb *kb, const char *id, const char 
     struct buf e = BUF_INIT;
     char *alias = alias_of(query);
     ctx_author(c, &c->kbs.global, &a);
-    if (ctx_lock(c, err) == 0) {
-        if (author_alias(&a, kb, id, alias, &r, &e) == 0) {
-            fprintf(err, "vade: '%s' is now an alias of %s\n", alias, id);
-            if (r.commit_error)
-                fprintf(err, "vade: %s is written but not committed: %s\n", id, r.commit_error);
-        } else {
-            fprintf(err, "vade: %s\n", e.ptr);
-        }
-        author_result_free(&r);
+    if (author_alias(&a, kb, id, alias, &r, &e) == 0) {
+        fprintf(err, "vade: '%s' is now an alias of %s\n", alias, id);
+        if (r.commit_error)
+            fprintf(err, "vade: %s is written but not committed: %s\n", id, r.commit_error);
+    } else {
+        fprintf(err, "vade: %s\n", e.ptr);
     }
+    author_result_free(&r);
     free(alias);
     buf_free(&e);
 }
@@ -703,26 +679,23 @@ static int why_one(struct ctx *c, struct kb *target, sqlite3 *db, const struct i
     struct author a;
     struct author_result r;
     struct buf e = BUF_INIT;
-    int rc = ctx_lock(c, err);
+    if (!db || logdb_context(db, inv->fine, &sc, &e) != 0)
+        author_context_from(inv->fine, inv->coarse, inv->tool, inv->text, &sc);
+    buf_reset(&e);
+    fprintf(err, "vade: drafting %s with %s\n", inv->fine,
+            c->model.kind == MODEL_EXEC ? "the model command" : c->model.spec);
+    ctx_author(c, target, &a);
+    int rc = author_signature(&a, &sc, &r, &e);
     if (rc == 0) {
-        if (!db || logdb_context(db, inv->fine, &sc, &e) != 0)
-            author_context_from(inv->fine, inv->coarse, inv->tool, inv->text, &sc);
-        buf_reset(&e);
-        fprintf(err, "vade: drafting %s with %s\n", inv->fine,
-                c->model.kind == MODEL_EXEC ? "the model command" : c->model.spec);
-        ctx_author(c, target, &a);
-        rc = author_signature(&a, &sc, &r, &e);
-        if (rc == 0) {
-            report(&r, inv->fine, err, err);
-            if ((*printed)++)
-                fputc('\n', out);
-            print_id(c, r.id, out, err);
-            author_result_free(&r);
-        } else {
-            fprintf(err, "vade: %s: %s\n", inv->fine, e.ptr);
-        }
-        sig_context_free(&sc);
+        author_report(&r, inv->fine, err, err);
+        if ((*printed)++)
+            fputc('\n', out);
+        print_id(c, r.id, out, err);
+    } else {
+        fprintf(err, "vade: %s: %s\n", inv->fine, e.ptr);
     }
+    author_result_free(&r);
+    sig_context_free(&sc);
     buf_free(&e);
     return rc;
 }
@@ -820,20 +793,27 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
     struct kb *target = NULL;
     sqlite3 *db = NULL;
     struct buf e = BUF_INIT;
-    int rc = ctx_open(&c, err) == 0 && (target = ctx_target(&c, project, err)) != NULL ? 0 : 1;
+    int rc = ctx_open(&c, err) == 0 ? 0 : 1;
+
+    /* A session's drafts pick their own base; a project with no global base takes them all. */
+    int route = session && !project;
+    if (rc == 0 && !(target = ctx_target(
+                         &c, project || (route && c.kbs.has_project && !c.kbs.has_global), err)))
+        rc = 1;
     if (rc == 0) {
         int m = ctx_model(&c, err);
         if (m == 1)
             fputs("vade write: no model is configured; set model in config.toml\n", err);
         rc = m == 0 ? 0 : 1;
     }
-    if (rc == 0 && (capture_open(&db, &e) != 0 || ctx_lock(&c, err) != 0)) {
-        if (e.len)
-            fprintf(err, "vade: %s\n", e.ptr);
+    if (rc == 0 && capture_open(&db, &e) != 0) {
+        fprintf(err, "vade: %s\n", e.ptr);
         rc = 1;
     }
+    size_t want = 0;
     if (rc == 0 && sigs.n == 0) {
-        struct rows rows = {NULL, 0, 0, limit};
+        struct rows rows = {NULL, 0, 0, 0};
+        want = limit;
         if (author_documented(db, &c.kbs, &e) != 0 ||
             logdb_queue(db, session, collect, &rows, &e) != 0) {
             fprintf(err, "vade: %s\n", e.ptr);
@@ -846,29 +826,11 @@ static int cmd_write(int argc, char *const argv[], FILE *out, FILE *err)
             fputs("Nothing to write: every queued signature has an entry.\n", out);
     }
 
-    for (size_t k = 0; rc == 0 && k < sigs.n; k++) {
-        struct sig_context sc;
+    if (rc == 0 && sigs.n > 0) {
         struct author a;
-        struct author_result r;
-        buf_reset(&e);
-        int found = logdb_context(db, sigs.v[k], &sc, &e);
-        if (found != 0) {
-            if (found > 0)
-                fprintf(err, "vade write: %s is not in the log\n", sigs.v[k]);
-            else
-                fprintf(err, "vade: %s\n", e.ptr);
-            rc = 1;
-            break;
-        }
         ctx_author(&c, target, &a);
-        if (author_signature(&a, &sc, &r, &e) == 0) {
-            report(&r, sigs.v[k], out, err);
-            author_result_free(&r);
-        } else {
-            fprintf(err, "vade: %s: %s\n", sigs.v[k], e.ptr);
-            rc = 1;
-        }
-        sig_context_free(&sc);
+        a.route = route;
+        rc = author_write(&a, db, &sigs, want, out, err) == 0 ? 0 : 1;
     }
     sqlite3_close(db);
     ctx_close(&c);
@@ -911,8 +873,7 @@ static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
 
     struct ctx c;
     struct kb *target = NULL;
-    int ready = ctx_open(&c, err) == 0 && (target = ctx_target(&c, project, err)) != NULL &&
-                ctx_lock(&c, err) == 0;
+    int ready = ctx_open(&c, err) == 0 && (target = ctx_target(&c, project, err)) != NULL;
     rc = ready ? 0 : 1;
     /* A stream may hold several entries; a bad one does not stop the rest. */
     struct strlist parts = STRLIST_INIT;
@@ -925,8 +886,7 @@ static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         buf_reset(&e);
         ctx_author(&c, target, &a);
         if (author_add(&a, parts.v[k], &r, &e) == 0) {
-            report(&r, r.path, out, err);
-            author_result_free(&r);
+            author_report(&r, r.path, out, err);
         } else {
             if (parts.n > 1)
                 fprintf(err, "vade add: entry %zu: %s\n", k + 1, e.ptr);
@@ -934,6 +894,7 @@ static int cmd_add(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
                 fprintf(err, "vade add: %s\n", e.ptr);
             rc = 1;
         }
+        author_result_free(&r);
     }
     strlist_free(&parts);
     ctx_close(&c);

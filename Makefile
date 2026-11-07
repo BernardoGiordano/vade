@@ -92,7 +92,9 @@ FORMAT_FILES := $(wildcard src/*.[ch] tests/*.[ch])
 FLAGS_STAMP := $(BUILD)/.flags
 FLAGS_NOW   := $(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) $(ALL_LDFLAGS) $(LDLIBS)
 
-ASAN_OPTIONS  ?= abort_on_error=1:strict_string_checks=1
+# malloc_context_size keeps ASan's stack table under 65536 ids. On macOS, growing
+# the table past that inside a forked child kills the child with SIGKILL.
+ASAN_OPTIONS  ?= abort_on_error=1:strict_string_checks=1:malloc_context_size=5
 UBSAN_OPTIONS ?= print_stacktrace=1:halt_on_error=1
 export ASAN_OPTIONS UBSAN_OPTIONS
 

@@ -340,9 +340,49 @@ static void test_digest_storage(void)
     buf_free(&err);
 }
 
+static void test_queue_marks(void)
+{
+    sqlite3 *db = NULL;
+    struct buf err = BUF_INIT;
+    struct seen s = {BUF_INIT, 0, 0};
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    insert(db, 100, "jq .a");
+    insert(db, 101, "jq .b");
+    insert(db, 102, "rsync -a x y");
+    insert(db, 103, "cp a b");
+
+    /* A failed draft sinks below everything that has not failed, however often it ran. */
+    CHECK_INT(logdb_draft_failed(db, "jq", &err), 0);
+    CHECK_INT(logdb_draft_failed(db, "jq", &err), 0);
+    CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
+    const char *jq = strstr(s.rows.ptr, "jq jq jq");
+    CHECK(jq && strstr(s.rows.ptr, "rsync::-a") < jq && strstr(s.rows.ptr, "cp cp cp") < jq);
+    buf_reset(&s.rows);
+
+    /* A declined signature leaves the queue, and failures do not bring it back. */
+    CHECK_INT(logdb_decline(db, "cp", 500, &err), 0);
+    CHECK_INT(logdb_decline(db, "jq", 500, &err), 0);
+    CHECK_INT(logdb_decline(db, "cp", 600, &err), 0);
+    CHECK_INT(logdb_draft_failed(db, "cp", &err), 0);
+    CHECK_INT(logdb_queue(db, NULL, record, &s, &err), 0);
+    CHECK(strstr(s.rows.ptr, "rsync::-a") != NULL);
+    CHECK(strstr(s.rows.ptr, "cp cp") == NULL && strstr(s.rows.ptr, "jq jq") == NULL);
+
+    sqlite3_exec(db, "DROP TABLE queue_marks", NULL, NULL, NULL);
+    CHECK_INT(logdb_decline(db, "cp", 1, &err), -1);
+    CHECK(strstr(err.ptr, "prepare decline") != NULL);
+    buf_reset(&err);
+    CHECK_INT(logdb_draft_failed(db, "cp", &err), -1);
+    CHECK(strstr(err.ptr, "prepare draft failure") != NULL);
+    sqlite3_close(db);
+    buf_free(&s.rows);
+    buf_free(&err);
+}
+
 void suite_logdb(void)
 {
     RUN(test_documented_and_session);
+    RUN(test_queue_marks);
     RUN(test_context);
     RUN(test_queue_order);
     RUN(test_null_fields);

@@ -162,6 +162,55 @@ expect_has "$(git -C "$VADE_HOME/kb" log --format=%s)" "vade: add git/rebase-aut
     "write commits"
 expect_has "$("$VADE" squash fixup commits)" "--autosquash" "the new entry is found"
 
+# Drafting holds no lock, so another writer gets through while a model thinks.
+cat > "$VADE_HOME/other.md" <<'ENTRY'
+---
+id: cal/show-year
+tools: [cal]
+signatures: ["cal::-y"]
+---
+## Goal
+Show the whole year.
+
+## Commands
+cal -y
+
+## Why these flags
+`-y` prints twelve months.
+
+## Gotchas
+The output is wide.
+ENTRY
+cat > "$VADE_HOME/draft-reply" <<'ENTRY'
+---
+id: date/utc-now
+tools: [date]
+---
+## Goal
+Print the time in UTC.
+
+## Commands
+date -u
+
+## Why these flags
+`-u` selects UTC.
+
+## Gotchas
+None.
+ENTRY
+cat > "$VADE_HOME/drafter" <<SCRIPT
+#!/bin/sh
+cat > /dev/null
+"$VADE" add "$VADE_HOME/other.md" > "$VADE_HOME/other.out" 2>&1
+cat "$VADE_HOME/draft-reply"
+SCRIPT
+chmod +x "$VADE_HOME/drafter"
+printf 'model = "exec:%s/drafter"\nmodel_timeout = 5\n' "$VADE_HOME" > "$VADE_HOME/config.toml"
+expect_has "$("$VADE" why 'date -u' 2>&1)" "created    date/utc-now" "a draft finishes beside a writer"
+expect_has "$(cat "$VADE_HOME/other.out")" "added      cal/show-year" "the writer did not wait for it"
+printf 'model = "exec:cat > %s/prompt; cat %s/reply"\n' "$VADE_HOME" "$VADE_HOME" \
+    > "$VADE_HOME/config.toml"
+
 printf 'NO VARIATION\n' > "$VADE_HOME/reply"
 expect_has "$("$VADE" why 'git merge --squash topic' 2>&1)" "noted      git/merge-branch" \
     "why folds a flag below the threshold into the entry"
@@ -250,7 +299,7 @@ set +e; echo 'not json' | "$VADE" hook claude-code 2>/dev/null; rc=$?; set -e
 expect_eq "$rc" 0 "hook exits 0 on a bad payload"
 wait_file "$VADE_HOME/errors.log" "vade hook claude-code: claude-code: the payload is not valid JSON"
 
-# At session end a headless Claude Code run writes entries, then vade write drafts the rest.
+# At session end a headless Claude Code run writes entries, and what it leaves out it declined.
 cat > "$VADE_HOME/claude" <<'SCRIPT'
 #!/bin/sh
 printf '%s\n' "$@" > "$VADE_HOME/claude.argv"
@@ -297,14 +346,22 @@ printf 'model = "exec:cat > /dev/null; cat %s/reply"\nclaude = "%s/claude"\n' \
     "$VADE_HOME" "$VADE_HOME" > "$VADE_HOME/config.toml"
 printf '%s\n' "{\"session_id\":\"cs1\",\"cwd\":\"$VADE_HOME\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"prompt_input_exit\"}" \
     | "$VADE" hook claude-code
-wait_file "$VADE_HOME/authoring.log" "created    rsync/mirror-tree"
+wait_file "$VADE_HOME/authoring.log" "declined   -  rsync::--delete,-a"
 expect_has "$(cat "$VADE_HOME/authoring.log")" "added      make/parallel-test" \
-    "the agent's entry goes through vade add"
+    "the agent's entry goes through the intake"
+expect_not "$(cat "$VADE_HOME/authoring.log")" "created" "the model does not override the agent"
 expect_has "$(cat "$VADE_HOME/claude.argv")" "--resume
 cs1
 --fork-session" "the agent resumes the session"
 expect_has "$("$VADE" run tests in parallel)" "make -j4 test" "the agent's entry is found"
 expect_not "$("$VADE" new --all)" "rsync::" "the session's queue is drained"
+
+# An agent that fails has decided nothing, so the model drafts what the session left.
+printf '{"command": "du -sh .", "session_id": "cs2"}' | "$VADE" capture
+printf '#!/bin/sh\nexit 1\n' > "$VADE_HOME/claude"
+printf '%s\n' "{\"session_id\":\"cs2\",\"cwd\":\"$VADE_HOME\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"prompt_input_exit\"}" \
+    | "$VADE" hook claude-code
+wait_file "$VADE_HOME/authoring.log" "created    du/mirror-tree"
 
 # The user's own shell, through the bash snippet in an interactive shell.
 expect_has "$("$VADE" shell-init zsh)" "add-zsh-hook preexec" "shell-init zsh"

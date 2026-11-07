@@ -59,14 +59,19 @@ void hook_shell_digest(const char *vade, struct buf *out);
 /* What to add to Claude Code's settings.json, and the MCP command, for the vade at path vade. */
 int hook_claude_setup(sqlite3 *db, const char *vade, struct buf *out, struct buf *err);
 
-/* The request for entries that the session-end Claude Code run receives. */
-void hook_agent_prompt(const struct strlist *sigs, const struct strlist *examples, struct buf *out);
+/*
+ * The request for entries that the session-end Claude Code run receives.
+ * existing lists the entries it must not repeat and may be empty; project says
+ * the session's repository has a base of its own.
+ */
+void hook_agent_prompt(const struct strlist *sigs, const struct strlist *examples,
+                       const char *existing, int project, struct buf *out);
 
 /*
- * Author what one finished session left undocumented: first a headless
- * Claude Code run that resumes the conversation and writes entries for vade
- * add, when agent is set, then vade write --session for the rest. Reports
- * go to log.
+ * Author what one finished session left undocumented: first a headless Claude
+ * Code run that resumes the conversation, when agent is set, then the drafting
+ * model for what the agent neither wrote nor declined. Both go through the
+ * intake in author.c, and each draft's scope picks its base. Reports go to log.
  */
 int hook_session_end(const char *session, const char *cwd, int agent, FILE *log);
 

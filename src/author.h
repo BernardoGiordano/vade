@@ -5,15 +5,29 @@
 #include "kb.h"
 #include "logdb.h"
 
+#include <stdio.h>
+
 /*
  * The authoring pipeline. Every path that changes the knowledge base ends
  * here, so validation, secret scrubbing, the index and the commit happen
  * in one place:
  *
  *   author_signature  draft or enrich from what the log knows (vade write, vade why)
- *   author_add        store an entry written elsewhere, as by an agent (vade add)
+ *   author_write      run author_signature over many signatures (vade write, session end)
+ *   author_add        take one entry written elsewhere (vade add)
+ *   author_reply      take an agent's whole answer to a request for entries (session end)
  *   author_alias      teach an entry a phrasing that missed (vade <query>)
  *   author_sweep      bring hand edits under the same rules (vade sync)
+ *
+ * A model and an agent both produce drafts, and one intake decides what
+ * becomes of a draft, whichever wrote it, against what the base holds:
+ *
+ *   every signature listed     known, and nothing changes
+ *   a coarse signature shared  the draft joins that entry as a variation
+ *   neither                    a new entry, under an id no entry uses
+ *
+ * An existing entry is never replaced. Drafting runs outside the write lock;
+ * the lock covers only the decision and the write.
  */
 
 struct author {
@@ -23,6 +37,7 @@ struct author {
     const char *today;         /* YYYY-MM-DD */
     int review_global;         /* leave global changes uncommitted */
     int review_project;
+    int route; /* a draft's scope line picks the base, in place of target */
 };
 
 enum author_outcome {
@@ -31,8 +46,7 @@ enum author_outcome {
     AUTHOR_ENRICHED,  /* a variation appended to the entry of the same coarse signature */
     AUTHOR_NOTED,     /* the signature joined that entry; its flags fell below the threshold */
     AUTHOR_DUPLICATE, /* the model matched the operation to an existing entry */
-    AUTHOR_ADDED,
-    AUTHOR_UPDATED,
+    AUTHOR_ADDED,     /* a new entry written elsewhere */
     AUTHOR_ALIASED,
 };
 
@@ -42,15 +56,44 @@ struct author_result {
     char *path;
     int committed;
     int scrubbed;       /* secret-looking words replaced */
+    int bad_draft;      /* the drafter answered, and nothing can be stored from its answer */
     char *commit_error; /* the entry is written, but the commit failed */
 };
 
 void author_result_free(struct author_result *r);
 const char *author_outcome_name(enum author_outcome o);
 
+/* One line for r on out, with any warnings on err. */
+void author_report(const struct author_result *r, const char *label, FILE *out, FILE *err);
+
 int author_signature(struct author *a, const struct sig_context *c, struct author_result *r,
                      struct buf *err);
+
+/*
+ * Draft sigs in order until limit of them are stored, or all when limit is 0.
+ * A bad draft is reported and sinks in the queue, and the walk goes on; a
+ * model that cannot answer ends it. Returns -1 when anything failed.
+ */
+int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit, FILE *out,
+                 FILE *err);
+
+/*
+ * Take one entry. An entry with no body names an existing entry by id and adds
+ * its signatures there, for an operation that entry already teaches.
+ */
 int author_add(struct author *a, const char *text, struct author_result *r, struct buf *err);
+
+/*
+ * Take an agent's answer to a request for the offered signatures. A draft may
+ * claim only those. A bad draft does not stop the rest. When the agent replied
+ * NONE or every draft was usable, the offered signatures still undocumented
+ * count as declined and leave the queue. Returns how many drafts the reply held.
+ */
+size_t author_reply(struct author *a, sqlite3 *db, const char *reply, const struct strlist *offered,
+                    FILE *log);
+
+/* List the visible entries for any of tools as "- id: alias; alias". Returns how many. */
+size_t author_list_entries(const struct view *v, const struct strlist *tools, struct buf *out);
 int author_alias(struct author *a, const struct kb *kb, const char *id, const char *alias,
                  struct author_result *r, struct buf *err);
 
@@ -82,6 +125,7 @@ void author_context_from(const char *fine, const char *coarse, const char *tool,
 /* The fixed prompts. */
 extern const char author_create_system[];
 extern const char author_enrich_system[];
+extern const char author_scope_note[];
 void author_create_prompt(const struct sig_context *c, const struct view *v, struct buf *user);
 void author_enrich_prompt(const struct sig_context *c, const char *entry, struct buf *user);
 

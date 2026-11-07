@@ -8,8 +8,9 @@
 
 /*
  * log.db: raw captures and the invocations derived from them, plus when each
- * entry was last opened and which entries each week's digest picked. Disposable;
- * nothing in it is committed anywhere.
+ * entry was last opened, which entries each week's digest picked, and what
+ * authoring learned about queued signatures. Disposable; nothing in it is
+ * committed anywhere.
  */
 
 /* The agent name of commands typed at the user's own shell. */
@@ -44,10 +45,17 @@ int logdb_documented(sqlite3 *db, const struct strlist *sigs, struct buf *err);
 
 /*
  * Visit undocumented signatures most-used first, then most recent, counting
- * only captures from session when it is not NULL. fn returns nonzero to stop.
+ * only captures from session when it is not NULL. Declined signatures stay
+ * out, and ones whose drafts failed come last. fn returns nonzero to stop.
  */
 typedef int (*queue_fn)(const struct queue_item *item, void *ud);
 int logdb_queue(sqlite3 *db, const char *session, queue_fn fn, void *ud, struct buf *err);
+
+/* Record that an author judged sig not worth an entry. */
+int logdb_decline(sqlite3 *db, const char *sig, long long ts_ms, struct buf *err);
+
+/* Record that a draft for sig came back unusable. */
+int logdb_draft_failed(sqlite3 *db, const char *sig, struct buf *err);
 
 struct use {
     char *text;

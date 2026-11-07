@@ -325,6 +325,34 @@ static void test_git(void)
     test_home_end();
 }
 
+static void test_reload(void)
+{
+    const char *home = test_home_begin();
+    struct kb kb;
+    struct buf err = BUF_INIT, root = BUF_INIT;
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    buf_printf(&root, "%s/kb", home);
+    CHECK_INT(kb_load(&kb, root.ptr, "global", 0, &err), 0);
+    CHECK_INT(kb.n, 0);
+
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\ngit/x\tgit\t\tgit:x\n");
+    CHECK_INT(kb_reload(&kb, &err), 0);
+    CHECK_INT(kb.n, 1);
+    CHECK_STR(kb.root, root.ptr);
+    CHECK_STR(kb.scope, "global");
+
+    /* An index that does not parse leaves what was loaded. */
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\nonly one column\n");
+    CHECK_INT(kb_reload(&kb, &err), -1);
+    CHECK_INT(kb.n, 1);
+    CHECK_STR(kb.ents[0].id, "git/x");
+
+    kb_free(&kb);
+    buf_free(&err);
+    buf_free(&root);
+    test_home_end();
+}
+
 void suite_kb(void)
 {
     RUN(test_index_text);
@@ -333,4 +361,5 @@ void suite_kb(void)
     RUN(test_find_project);
     RUN(test_kbset);
     RUN(test_git);
+    RUN(test_reload);
 }

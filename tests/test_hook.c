@@ -252,9 +252,13 @@ static void test_agent_prompt(void)
     strlist_push(&examples, long_cmd.ptr);
     strlist_push(&sigs, "jq");
 
-    hook_agent_prompt(&sigs, &examples, &out);
+    hook_agent_prompt(&sigs, &examples, "- git/rebase: squash fixups\n", 1, &out);
     CHECK(strstr(out.ptr, "  git:rebase:--autosquash,-i    git rebase -i --autosquash main\n") !=
           NULL);
+    CHECK(strstr(out.ptr, "already has these entries") != NULL);
+    CHECK(strstr(out.ptr, "- git/rebase: squash fixups\n") != NULL);
+    CHECK(strstr(out.ptr, "frontmatter alone") != NULL);
+    CHECK(strstr(out.ptr, "scope: project") != NULL);
     CHECK(strstr(out.ptr, "-Y 'line one' ") != NULL);
     CHECK(strstr(out.ptr, "\xc3\xa9...\n") != NULL);
     CHECK(strstr(out.ptr, "  jq    \n") != NULL);
@@ -356,7 +360,7 @@ static void test_session_end(void)
     CHECK_INT(rc, 0);
     CHECK(strstr(log, "asking ") != NULL && strstr(log, "on 2 signatures") != NULL);
     CHECK(strstr(log, "added      make/parallel-test") != NULL);
-    CHECK(strstr(log, "vade add: ") != NULL);
+    CHECK(strstr(log, "vade: rejected a draft: ") != NULL);
     CHECK(strstr(log, "vade write skipped: no model is configured") != NULL);
     free(log);
     CHECK(access("kb/make/parallel-test.md", F_OK) == 0);
@@ -410,9 +414,21 @@ static void test_session_end(void)
     test_file("config.toml", cfg.ptr);
     log = session_end("s3", 1, &rc);
     CHECK(strstr(log, "no entries: NONE") != NULL);
+    CHECK(strstr(log, "declined   -  curl::-S,-f,-s") != NULL);
     free(log);
+
+    /* The agent declined it, so the next session that runs it costs no resume. */
+    unlink("claude.argv");
+    capture_into_log("curl -sSf https://example.org", "s4");
+    log = session_end("s4", 1, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "nothing to write") != NULL);
+    CHECK(strstr(log, "asking") == NULL);
+    free(log);
+
+    capture_into_log("du -sh /tmp", "s5");
     test_file("config.toml", "claude = \"/nonexistent/claude\"\n");
-    log = session_end("s3", 1, &rc);
+    log = session_end("s5", 1, &rc);
     CHECK(strstr(log, "/nonexistent/claude exited with status 127") != NULL);
     free(log);
 
@@ -435,6 +451,145 @@ static void test_session_end(void)
     test_home_end();
 }
 
+static const char model_script[] = "#!/bin/sh\n"
+                                   "cat > \"$VADE_HOME/prompt\"\n"
+                                   "echo called >> \"$VADE_HOME/model.calls\"\n"
+                                   "cat \"$VADE_HOME/model.reply\"\n";
+
+static void session_config(const char *home, const char *claude_reply)
+{
+    struct buf cfg = BUF_INIT;
+    test_file("reply", claude_reply);
+    chmod(test_file("claude", "#!/bin/sh\n"
+                              "printf '%s\\n' \"$@\" > \"$VADE_HOME/claude.argv\"\n"
+                              "cat \"$VADE_HOME/reply\"\n"),
+          0755);
+    chmod(test_file("model", model_script), 0755);
+    buf_printf(&cfg, "claude = \"%s/claude\"\nmodel = \"exec:'%s/model'\"\n", home, home);
+    test_file("config.toml", cfg.ptr);
+    buf_free(&cfg);
+}
+
+static void test_session_end_agent_decides(void)
+{
+    const char *home = test_home_begin();
+    int rc;
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    session_config(home, "NONE\n");
+    test_file("model.reply", "---\nid: cp/copy\ntools: [cp]\n---\n## Goal\nG\n## Commands\nC\n"
+                             "## Why these flags\nW\n## Gotchas\nX\n");
+
+    /* The model does not override an agent that declined. */
+    capture_into_log("cp a b", "s1");
+    char *log = session_end("s1", 1, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "declined   -  cp") != NULL);
+    CHECK(strstr(log, "created") == NULL);
+    free(log);
+    CHECK(access("model.calls", F_OK) != 0);
+    CHECK(access("kb/cp/copy.md", F_OK) != 0);
+
+    /* A reply vade cannot read is no decision, so the model still drafts. */
+    session_config(home, "I could not find that conversation.\n");
+    capture_into_log("mv a b", "s2");
+    test_file("model.reply", "---\nid: mv/move\ntools: [mv]\n---\n## Goal\nG\n## Commands\nC\n"
+                             "## Why these flags\nW\n## Gotchas\nX\n");
+    log = session_end("s2", 1, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "no entries: I could not") != NULL);
+    CHECK(strstr(log, "declined") == NULL);
+    CHECK(strstr(log, "created    mv/move") != NULL);
+    free(log);
+
+    /* A bad reply from the model reaches the log scrubbed. */
+    session_config(home, "I could not find that conversation.\n");
+    capture_into_log("ln a b", "s3");
+    test_file("model.reply", "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n");
+    log = session_end("s3", 1, &rc);
+    CHECK_INT(rc, -1);
+    CHECK(strstr(log, "the model's reply is not an entry") != NULL);
+    CHECK(strstr(log, "ghp_abcdef") == NULL);
+    free(log);
+
+    /* The agent sees what exists and may add a signature to it without new prose. */
+    session_config(home, "---\nid: mv/move\nsignatures: [\"mv::-f\"]\n---\n");
+    capture_into_log("mv -f a b", "s4");
+    log = session_end("s4", 1, &rc);
+    CHECK_INT(rc, 0);
+    CHECK(strstr(log, "noted      mv/move") != NULL);
+    free(log);
+    char *argv = test_slurp("claude.argv");
+    CHECK(argv && strstr(argv, "already has these entries") && strstr(argv, "- mv/move:"));
+    CHECK(argv && strstr(argv, "frontmatter alone"));
+    CHECK(argv && !strstr(argv, "its own handbook"));
+    free(argv);
+    test_home_end();
+}
+
+static void test_session_end_project(void)
+{
+    const char *home = test_home_begin();
+    struct buf project = BUF_INIT, err = BUF_INIT, kbroot = BUF_INIT;
+    int rc;
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\n");
+    buf_printf(&kbroot, "%s/kb", home);
+    CHECK_INT(kb_git_init(kbroot.ptr, &err), 0);
+    buf_printf(&project, "%s/app", home);
+    session_config(home, "---\nid: deploy.sh/prod\ntools: [deploy.sh]\nscope: project\n"
+                         "signatures: [\"deploy.sh::--prod\"]\n---\n## Goal\nG\n## Commands\nC\n"
+                         "## Why these flags\nW\n## Gotchas\nX\n"
+                         "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
+                         "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
+                         "## Why these flags\nW\n## Gotchas\nX\n");
+    test_file("model.reply", "garbage\n");
+    capture_into_log("./deploy.sh --prod", "s1");
+    capture_into_log("tar -cf a.tar a", "s1");
+
+    char path[1024];
+    snprintf(path, sizeof path, "%s/session.log", home);
+    FILE *f = fopen(path, "w");
+    rc = hook_session_end("s1", project.ptr, 1, f);
+    fclose(f);
+    CHECK_INT(rc, 0);
+    CHECK_INT(chdir(home), 0);
+
+    /* Each draft goes where its scope says, and project review holds the commit. */
+    CHECK(access("app/.vade/kb/deploy.sh/prod.md", F_OK) == 0);
+    CHECK(access("kb/deploy.sh/prod.md", F_OK) != 0);
+    CHECK(access("kb/tar/create-archive.md", F_OK) == 0);
+    char *text = test_slurp("app/.vade/kb/deploy.sh/prod.md");
+    CHECK(text && strstr(text, "scope: app\n") != NULL);
+    free(text);
+    char *argv = test_slurp("claude.argv");
+    CHECK(argv && strstr(argv, "its own handbook") != NULL);
+    free(argv);
+
+    /* A project with no global base still authors. */
+    test_home_end();
+    buf_free(&project);
+    buf_free(&kbroot);
+    buf_free(&err);
+
+    home = test_home_begin();
+    test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\n");
+    buf_printf(&project, "%s/app", home);
+    session_config(home, "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
+                         "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
+                         "## Why these flags\nW\n## Gotchas\nX\n");
+    test_file("model.reply", "garbage\n");
+    capture_into_log("tar -cf a.tar a", "s1");
+    snprintf(path, sizeof path, "%s/session.log", home);
+    f = fopen(path, "w");
+    rc = hook_session_end("s1", project.ptr, 1, f);
+    fclose(f);
+    CHECK_INT(rc, 0);
+    CHECK_INT(chdir(home), 0);
+    CHECK(access("app/.vade/kb/tar/create-archive.md", F_OK) == 0);
+    buf_free(&project);
+    test_home_end();
+}
+
 void suite_hook(void)
 {
     RUN(test_claude_payloads);
@@ -447,4 +602,6 @@ void suite_hook(void)
     RUN(test_claude_setup);
     RUN(test_agent_prompt);
     RUN(test_session_end);
+    RUN(test_session_end_agent_decides);
+    RUN(test_session_end_project);
 }
