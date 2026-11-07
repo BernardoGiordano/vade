@@ -3,34 +3,6 @@
 #include <ctype.h>
 #include <string.h>
 
-static const struct {
-    const char *name;
-    const char *words;   /* the arguments it takes that a shell can offer */
-    const char *dynamic; /* what vade __complete adds; NULL for nothing */
-} commands[] = {
-    {"new", "-n --all", NULL},
-    {"why", "--project", NULL},
-    {"digest", "--once", NULL},
-    {"quiz", "-n", NULL},
-    {"init", "--project", NULL},
-    {"write", "-n --all --session --project --dry-run", "sigs"},
-    {"add", "--project", NULL},
-    {"index", "", NULL},
-    {"sync", "", NULL},
-    {"redact", "--value", NULL},
-    {"capture", "", NULL},
-    {"sig", "", NULL},
-    {"setup", "claude-code --yes --print --json", NULL},
-    {"doctor", "", NULL},
-    {"hook", "claude-code shell", NULL},
-    {"shell-init", "zsh bash", NULL},
-    {"completion", "zsh bash", NULL},
-    {"mcp", "--project", NULL},
-    {"help", "", NULL},
-    {"version", "", NULL},
-    {"--", "", "ids"},
-};
-
 /*
  * bash splits words at colons, so the word being completed comes from the raw
  * line, and each reply drops what bash will not replace. Candidates are never
@@ -62,26 +34,39 @@ static const char zsh_script[] =
     "(( ${+functions[compdef]} )) || { autoload -Uz compinit && compinit; }\n"
     "compdef _vade vade\n";
 
-static void put_words(struct buf *out, const char *vade)
+int complete_offered(const struct cli_command *c)
+{
+    return c->name && c->group != CLI_HIDDEN;
+}
+
+static void put_words(struct buf *out, const char *vade, const struct cli_command *cmds, size_t n)
 {
     buf_puts(out, "_vade_words() {\n  case $1 in\n  '')\n    printf '%s\\n'");
-    for (size_t k = 0; k < ARRAY_LEN(commands); k++)
-        buf_printf(out, " %s", commands[k].name);
+    for (size_t k = 0; k < n; k++)
+        if (complete_offered(&cmds[k]))
+            buf_printf(out, " %s", cmds[k].name);
     buf_printf(out, "\n    %s __complete ids\n    ;;\n", vade);
-    for (size_t k = 0; k < ARRAY_LEN(commands); k++) {
-        if (!commands[k].words[0] && !commands[k].dynamic)
-            continue;
-        buf_printf(out, "  %s)\n", commands[k].name);
-        if (commands[k].words[0])
-            buf_printf(out, "    printf '%%s\\n' %s\n", commands[k].words);
-        if (commands[k].dynamic)
-            buf_printf(out, "    %s __complete %s\n", vade, commands[k].dynamic);
-        buf_puts(out, "    ;;\n");
+    for (size_t k = 0; k < n; k++) {
+        const struct cli_command *c = &cmds[k];
+        struct buf words = BUF_INIT;
+        buf_puts(&words, c->words ? c->words : "");
+        for (size_t f = 0; f < CLI_FLAGS && c->flags[f].name; f++)
+            buf_printf(&words, "%s%s", words.len ? " " : "", c->flags[f].name);
+        if (complete_offered(c) && (words.len || c->dynamic)) {
+            buf_printf(out, "  %s)\n", c->name);
+            if (words.len)
+                buf_printf(out, "    printf '%%s\\n' %s\n", words.ptr);
+            if (c->dynamic)
+                buf_printf(out, "    %s __complete %s\n", vade, c->dynamic);
+            buf_puts(out, "    ;;\n");
+        }
+        buf_free(&words);
     }
     buf_puts(out, "  esac 2>/dev/null\n}\n");
 }
 
-int complete_script(const char *shell, const char *vade, struct buf *out)
+int complete_script(const char *shell, const char *vade, const struct cli_command *cmds, size_t n,
+                    struct buf *out)
 {
     const char *script = strcmp(shell, "zsh") == 0    ? zsh_script
                          : strcmp(shell, "bash") == 0 ? bash_script
@@ -94,7 +79,7 @@ int complete_script(const char *shell, const char *vade, struct buf *out)
                "# vade: complete subcommands, entry ids and signatures. Load with:\n"
                "#   eval \"$(vade completion %s)\"\n",
                shell);
-    put_words(out, q.ptr);
+    put_words(out, q.ptr, cmds, n);
     buf_puts(out, script);
     buf_free(&q);
     return 0;

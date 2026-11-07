@@ -296,6 +296,26 @@ static void test_table(void)
     free(got);
     term_table_free(&tb);
 
+    /* Titles share the columns and leave their widths alone. */
+    term_table_init(&tb, 2);
+    tb.indent = 2;
+    term_table_title(&tb, "a long section title:");
+    term_table_add(&tb, (const char *const[]){"a", "one"});
+    term_table_title(&tb, "next:");
+    term_table_add(&tb, (const char *const[]){"bbb", "two"});
+    sink_open(&s, 0, 0, 0);
+    term_table_print(&s.t, &tb);
+    got = sink_read(&s);
+    CHECK_STR(got, "a long section title:\n  a    one\n\nnext:\n  bbb  two\n");
+    free(got);
+    sink_open(&s, 1, 1, 80);
+    term_table_print(&s.t, &tb);
+    got = sink_read(&s);
+    static const char bold[] = B "a long section title:" R "\n";
+    CHECK(strncmp(got, bold, strlen(bold)) == 0);
+    free(got);
+    term_table_free(&tb);
+
     term_table_init(&tb, 99);
     CHECK_INT(tb.cols, TERM_COLS);
     term_table_free(&tb);
