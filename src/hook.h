@@ -56,8 +56,11 @@ int hook_shell_init(const char *shell, const char *vade, struct buf *out);
 /* The line for that snippet that prints the digest in the first interactive shell of the week. */
 void hook_shell_digest(const char *vade, struct buf *out);
 
-/* What to add to Claude Code's settings.json, and the MCP command, for the vade at path vade. */
-int hook_claude_setup(sqlite3 *db, const char *vade, struct buf *out, struct buf *err);
+/*
+ * What to add to Claude Code's settings.json, and the MCP command, for the vade
+ * at path vade. json prints the hooks alone, as a settings object to save to a file.
+ */
+int hook_claude_setup(sqlite3 *db, const char *vade, int json, struct buf *out, struct buf *err);
 
 /*
  * The request for entries that the session-end Claude Code run receives.

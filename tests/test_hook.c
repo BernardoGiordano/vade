@@ -211,9 +211,23 @@ static void test_claude_setup(void)
 {
     sqlite3 *db = memdb();
     struct buf out = BUF_INIT, err = BUF_INIT;
-    CHECK_INT(hook_claude_setup(db, "/opt/it's/vade", &out, &err), 0);
-    CHECK(strstr(out.ptr, "\"command\": \"'/opt/it'\\\\''s/vade' hook claude-code\"") != NULL);
+    struct buf json_only = BUF_INIT;
+    CHECK_INT(hook_claude_setup(db, "/opt/it's/vade", 0, &out, &err), 0);
+
+    /* The command sits alone on its line, so a copy cut at the edge no longer parses. */
+    CHECK(strstr(out.ptr,
+                 "\n            \"command\": \"'/opt/it'\\\\''s/vade' hook claude-code\"\n") !=
+          NULL);
     CHECK(strstr(out.ptr, "claude mcp add --scope user vade -- '/opt/it'\\''s/vade' mcp") != NULL);
+    CHECK(strstr(out.ptr, "'/opt/it'\\''s/vade' setup claude-code --json > vade-hooks.json") !=
+          NULL);
+    CHECK(strstr(out.ptr, "  '/opt/it'\\''s/vade' doctor\n") != NULL);
+
+    /* --json prints the same block and nothing else. */
+    CHECK_INT(hook_claude_setup(db, "/opt/it's/vade", 1, &json_only, &err), 0);
+    CHECK(strncmp(json_only.ptr, "{\n  \"hooks\": {\n", 15) == 0);
+    CHECK(strstr(out.ptr, json_only.ptr) != NULL);
+    buf_free(&json_only);
 
     /* The block between the first "{" line and the "}" line is valid JSON. */
     const char *open = strstr(out.ptr, "\n{\n"), *close = strstr(out.ptr, "\n}\n");

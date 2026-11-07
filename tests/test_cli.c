@@ -5,6 +5,7 @@
 #include "config.h"
 #include "entry.h"
 #include "hook.h"
+#include "kb.h"
 #include "sig.h"
 
 #include <stdlib.h>
@@ -106,7 +107,16 @@ static void test_capture_and_new(void)
     test_home_begin();
     struct result r = CLI(NULL, "new");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, "Nothing queued") != NULL);
+    CHECK_STR(r.out, "Nothing queued: vade has captured no commands yet. Run 'vade doctor' to see "
+                     "why.\n");
+    result_free(&r);
+
+    /* A log that holds only what is not worth an entry says so. */
+    r = CLI("{\"command\": \"cd /tmp\"}", "capture");
+    result_free(&r);
+    r = CLI(NULL, "new");
+    CHECK_STR(r.out, "Nothing queued: vade has captured 1 command, and each has an entry, was "
+                     "declined or is not worth one.\n");
     result_free(&r);
 
     r = CLI("{\"command\": \"git merge --no-ff main\", \"timestamp\": 1762437120}", "capture");
@@ -787,13 +797,76 @@ static void test_shell_init_setup(void)
 
     r = CLI(NULL, "setup", "claude-code");
     CHECK_INT(r.rc, 0);
-    CHECK(strstr(r.out, " hook claude-code\"}]}") != NULL);
+    CHECK(strstr(r.out, " hook claude-code\"\n") != NULL);
     CHECK(strstr(r.out, "claude mcp add --scope user vade -- ") != NULL);
+    CHECK(strstr(r.out, " doctor\n") != NULL);
     result_free(&r);
-    r = CLI(NULL, "setup", "cursor");
+    r = CLI(NULL, "setup", "--json", "claude-code");
+    CHECK_INT(r.rc, 0);
+    CHECK(strncmp(r.out, "{\n  \"hooks\": {\n", 15) == 0);
+    CHECK(strstr(r.out, "claude mcp") == NULL);
+    result_free(&r);
+
+    static const char *const bad[][3] = {
+        {"cursor", NULL, NULL},
+        {"claude-code", "--json", "--json"},
+        {"--json", NULL, NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        r = cli(NULL,
+                (const char *const[]){"vade", "setup", bad[k][0], bad[k][1], bad[k][2], NULL});
+        CHECK_INT(r.rc, 2);
+        CHECK_STR(r.err, "usage: vade setup claude-code [--json]\n");
+        result_free(&r);
+    }
+}
+
+static void test_doctor(void)
+{
+    const char *home = test_home_begin();
+    const char *was = getenv("HOME");
+    char *saved = was ? xstrdup(was) : NULL;
+    struct buf claude = BUF_INIT;
+    buf_printf(&claude, "%s/claude", home);
+    setenv("HOME", home, 1);
+
+    /* Nothing set up: no settings, no log, no base. */
+    struct result r = CLI(NULL, "doctor");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "fail  settings  no settings file runs vade hook claude-code") != NULL);
+    CHECK(strstr(r.out, "/.claude/settings.json\n") != NULL);
+    CHECK(strstr(r.out, "fail  base      no knowledge base") != NULL);
+    CHECK_STR(r.err, "");
+    result_free(&r);
+
+    /* CLAUDE_CONFIG_DIR moves the settings, and warnings alone exit 0. */
+    setenv("CLAUDE_CONFIG_DIR", claude.ptr, 1);
+    setenv("VADE_DISABLE", "1", 1);
+    test_file("claude/settings.json",
+              "{\"hooks\": {\"PostToolUse\": [{\"hooks\": [{\"type\": "
+              "\"command\", \"command\": \"/bin/sh hook claude-code\"}]}]}}");
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    r = CLI(NULL, "doctor");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "/claude/settings.json: PostToolUse runs ") != NULL);
+    CHECK(strstr(r.out, "warn  captures  VADE_DISABLE is set here") != NULL);
+    CHECK(strstr(r.out, "fail  ") == NULL);
+    result_free(&r);
+    unsetenv("VADE_DISABLE");
+    unsetenv("CLAUDE_CONFIG_DIR");
+
+    r = CLI(NULL, "doctor", "--verbose");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade setup claude-code\n");
+    CHECK_STR(r.err, "usage: vade doctor\n");
     result_free(&r);
+
+    if (saved)
+        setenv("HOME", saved, 1);
+    else
+        unsetenv("HOME");
+    free(saved);
+    buf_free(&claude);
+    test_home_end();
 }
 
 static void test_mcp(void)
@@ -1440,6 +1513,7 @@ void suite_cli(void)
     RUN(test_error_paths);
     RUN(test_hook);
     RUN(test_shell_init_setup);
+    RUN(test_doctor);
     RUN(test_mcp);
     RUN(test_add_stream);
     RUN(test_add_never_replaces);

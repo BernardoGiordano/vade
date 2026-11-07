@@ -1,0 +1,572 @@
+#include "test.h"
+
+#include "capture.h"
+#include "doctor.h"
+#include "hook.h"
+#include "kb.h"
+
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define DAY_MS 86400000LL
+#define NOW_MS 1762437600000LL /* 2025-11-06 14:00 UTC */
+
+/* A fresh home with an executable that stands in for this vade. */
+struct fixture {
+    char home[1024];
+    char vade[1024];
+    char claude[1024];
+};
+
+static void fixture_begin(struct fixture *f)
+{
+    snprintf(f->home, sizeof f->home, "%s", test_home_begin());
+    snprintf(f->vade, sizeof f->vade, "%s", test_file("bin/vade", "#!/bin/sh\n"));
+    snprintf(f->claude, sizeof f->claude, "%s/claude", f->home);
+    chmod(f->vade, 0755);
+}
+
+/* The links after settings, all healthy: a base, a capture and a session end. */
+static void healthy(void)
+{
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    int stored = 0;
+    char cmd[] = "git status", agent[] = "claude-code";
+    struct capture c = {cmd, NULL, agent, NULL, NOW_MS, 1, 0};
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    CHECK_INT(capture_open(&db, &e), 0);
+    CHECK_INT(capture_store(db, &c, &stored, &e), 0);
+    sqlite3_close(db);
+    test_file("authoring.log",
+              "== 2025-11-06 13:00:00 session s1\n"
+              "nothing to write: the session ran nothing new that needs an entry\n");
+    buf_free(&e);
+}
+
+static char *run_env(const struct doctor_env *env, enum doctor_level *lv)
+{
+    FILE *out = tmpfile();
+    struct buf b = BUF_INIT;
+    *lv = doctor_run(env, out);
+    rewind(out);
+    read_all(out, 1u << 20, &b);
+    fclose(out);
+    return buf_detach(&b);
+}
+
+static char *run(const struct fixture *f, enum doctor_level *lv)
+{
+    struct doctor_env env = {f->vade, f->claude, f->home, NOW_MS, 0};
+    return run_env(&env, lv);
+}
+
+/* Write settings with @VADE@ replaced by the fixture's vade. */
+static void settings(const struct fixture *f, const char *rel, const char *text)
+{
+    struct buf b = BUF_INIT;
+    buf_replace(text, "@VADE@", f->vade, &b);
+    test_file(rel, buf_str(&b));
+    buf_free(&b);
+}
+
+/* One hook group of a settings file. matcher is JSON text, or NULL for none. */
+struct hookspec {
+    const char *event;
+    const char *matcher;
+    const char *command;
+};
+
+#define BASH      "\"Bash\""
+#define VADE_HOOK "@VADE@ hook claude-code"
+
+static void build(const struct hookspec *h, size_t n, struct buf *out)
+{
+    buf_puts(out, "{\"hooks\": {");
+    for (size_t k = 0; k < n && h[k].event; k++) {
+        buf_printf(out, "%s\"%s\": [{", k ? ", " : "", h[k].event);
+        if (h[k].matcher)
+            buf_printf(out, "\"matcher\": %s, ", h[k].matcher);
+        buf_printf(out, "\"hooks\": [{\"type\": \"command\", \"command\": \"%s\"}]}]",
+                   h[k].command);
+    }
+    buf_puts(out, "}}");
+}
+
+/* Settings at rel that run command on all three events, as vade setup prints them. */
+static void all_three(const struct fixture *f, const char *rel, const char *command)
+{
+    const struct hookspec h[] = {
+        {"PostToolUse", BASH, command},
+        {"PostToolUseFailure", BASH, command},
+        {"SessionEnd", NULL, command},
+    };
+    struct buf b = BUF_INIT;
+    build(h, ARRAY_LEN(h), &b);
+    settings(f, rel, b.ptr);
+    buf_free(&b);
+}
+
+static void test_settings(void)
+{
+    static const struct {
+        const char *raw; /* the file, or NULL to build it from hooks */
+        struct hookspec hooks[3];
+        enum doctor_level lv;
+        const char *has[3];
+    } cases[] = {
+        {NULL,
+         {{"PostToolUse", BASH, VADE_HOOK},
+          {"PostToolUseFailure", BASH, VADE_HOOK},
+          {"SessionEnd", NULL, VADE_HOOK}},
+         DOCTOR_OK,
+         {"ok    settings  ", "runs this vade on PostToolUse, PostToolUseFailure, SessionEnd"}},
+        {NULL,
+         {{"PostToolUse", "\"Bash|Edit\"", VADE_HOOK},
+          {"PostToolUseFailure", "\"*\"", "VADE_HOME=/x " VADE_HOOK},
+          {"SessionEnd", NULL, VADE_HOOK " --no-agent"}},
+         DOCTOR_OK,
+         {"runs this vade on PostToolUse, PostToolUseFailure, SessionEnd"}},
+        {NULL,
+         {{"PostToolUse", BASH, VADE_HOOK}},
+         DOCTOR_WARN,
+         {"runs this vade on PostToolUse\n", "no PostToolUseFailure hook runs vade",
+          "no SessionEnd hook runs vade, so sessions end without writing entries"}},
+        {NULL,
+         {{"PostToolUseFailure", NULL, VADE_HOOK}, {"SessionEnd", NULL, VADE_HOOK}},
+         DOCTOR_FAIL,
+         {"no PostToolUse hook runs vade, so commands that succeed are not captured"}},
+        {NULL,
+         {{"PostToolUse", "\"Edit|Write\"", VADE_HOOK}},
+         DOCTOR_FAIL,
+         {"the PostToolUse hook that runs vade matches 'Edit|Write', not Bash",
+          "no settings file runs vade hook claude-code"}},
+        {NULL, {{"PostToolUse", "5", VADE_HOOK}}, DOCTOR_FAIL, {"matches '5', not Bash"}},
+        {NULL, {{"PostToolUse", "\"(\"", VADE_HOOK}}, DOCTOR_FAIL, {"matches '(', not Bash"}},
+        {NULL, {{"PostToolUse", "\"\"", VADE_HOOK}}, DOCTOR_WARN, {"on PostToolUse\n"}},
+        {NULL, {{"PostToolUse", "null", VADE_HOOK}}, DOCTOR_WARN, {"on PostToolUse\n"}},
+        {NULL,
+         {{"PostToolUse", BASH, "/nonexistent/vade hook claude-code"}},
+         DOCTOR_FAIL,
+         {"PostToolUse runs /nonexistent/vade, which is not an executable file",
+          "no settings file runs vade hook claude-code"}},
+        {NULL,
+         {{"PostToolUse", BASH, "/bin/sh hook claude-code"}},
+         DOCTOR_WARN,
+         {"PostToolUse runs ", ", not this vade ("}},
+        {NULL,
+         {{"PostToolUse", BASH, "$HOME/vade hook claude-code"}},
+         DOCTOR_WARN,
+         {"PostToolUse runs $HOME/vade, which vade doctor cannot resolve"}},
+        {NULL,
+         {{"PostToolUse", BASH, "rtk hook claude"}, {"Stop", NULL, VADE_HOOK}},
+         DOCTOR_FAIL,
+         {"has no vade hooks", "no settings file runs vade hook claude-code"}},
+        {"{\"hooks\": {\"PostToolUse\": [{\"hooks\": [{\"type\": \"prompt\", "
+         "\"command\": \"" VADE_HOOK "\"}]}]}}",
+         {{NULL, NULL, NULL}},
+         DOCTOR_FAIL,
+         {"has no vade hooks"}},
+        {"{\"hooks\": [1, 2], \"other\": {\"PostToolUse\": 1}}",
+         {{NULL, NULL, NULL}},
+         DOCTOR_FAIL,
+         {"has no vade hooks"}},
+        {"{\"hooks\": {\"PostToolUse\": \"x\", \"SessionEnd\": [3]}}",
+         {{NULL, NULL, NULL}},
+         DOCTOR_FAIL,
+         {"has no vade hooks"}},
+        {"{}", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"has no vade hooks"}},
+        {"[]", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"holds JSON but not an object"}},
+        {"{\"disableAllHooks\": true}",
+         {{NULL, NULL, NULL}},
+         DOCTOR_FAIL,
+         {"sets disableAllHooks, so Claude Code runs no hooks"}},
+        {"{\"disableAllHooks\": false, \"hooks\": {\"PostToolUse\": [{\"hooks\": "
+         "[{\"type\": \"command\", \"command\": \"" VADE_HOOK "\"}]}]}}",
+         {{NULL, NULL, NULL}},
+         DOCTOR_WARN,
+         {"runs this vade on PostToolUse\n"}},
+        {"{\n  \"hooks\": {\n    \"SessionEnd\": [{\"hooks\": [{\"command\": \"/x/v\n",
+         {{NULL, NULL, NULL}},
+         DOCTOR_FAIL,
+         {"is not valid JSON at line 3, column 48, so Claude Code ignores all of it"}},
+        {"{\"hooks\": {},}",
+         {{NULL, NULL, NULL}},
+         DOCTOR_FAIL,
+         {"is not valid JSON, so Claude Code ignores all of it; JSON allows no comments"}},
+        {"{\"a\": 1 \"b\": 2}", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"at line 1, column 9,"}},
+        {"", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"is not valid JSON"}},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct fixture f;
+        struct buf text = BUF_INIT;
+        enum doctor_level lv;
+        fixture_begin(&f);
+        healthy();
+        if (cases[k].raw)
+            buf_puts(&text, cases[k].raw);
+        else
+            build(cases[k].hooks, ARRAY_LEN(cases[k].hooks), &text);
+        settings(&f, "claude/settings.json", buf_str(&text));
+        char *out = run(&f, &lv);
+        if (lv != cases[k].lv)
+            test_fail(__FILE__, __LINE__, "case %zu: level %d, want %d\n%s", k, lv, cases[k].lv,
+                      out);
+        for (size_t h = 0; h < 3 && cases[k].has[h]; h++)
+            if (!strstr(out, cases[k].has[h]))
+                test_fail(__FILE__, __LINE__, "case %zu: '%s' not in\n%s", k, cases[k].has[h], out);
+        free(out);
+        buf_free(&text);
+        test_home_end();
+    }
+}
+
+static void test_settings_files(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    char *out;
+
+    /* Project settings count, and a local file in the project can break them. */
+    fixture_begin(&f);
+    healthy();
+    all_three(&f, ".claude/settings.json", VADE_HOOK);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    CHECK(strstr(out, "/.claude/settings.json runs this vade on PostToolUse") != NULL);
+    free(out);
+    settings(&f, ".claude/settings.local.json", "{\"disableAllHooks\": true}");
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "settings.local.json sets disableAllHooks") != NULL);
+    free(out);
+    test_home_end();
+
+    /* With the Claude Code directory at the working directory, its file is read once. */
+    fixture_begin(&f);
+    healthy();
+    snprintf(f.claude, sizeof f.claude, "%s/.claude", f.home);
+    all_three(&f, ".claude/settings.json", VADE_HOOK);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    const char *first = strstr(out, "settings.json runs this vade");
+    CHECK(first && !strstr(first + 1, "settings.json runs this vade"));
+    free(out);
+    test_home_end();
+
+    /* No settings anywhere, and no known Claude Code directory. */
+    fixture_begin(&f);
+    healthy();
+    struct doctor_env env = {f.vade, NULL, NULL, NOW_MS, 0};
+    out = run_env(&env, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "setup claude-code' and merge its hooks into ~/.claude/settings.json\n"));
+    free(out);
+
+    /* A settings path that is a directory cannot be read. */
+    test_file("claude/settings.json/x", "");
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "claude/settings.json: ") != NULL);
+    CHECK(strstr(out, "merge its hooks into ") && strstr(out, "/claude/settings.json\n"));
+    free(out);
+    test_home_end();
+}
+
+/* What vade setup claude-code --json prints passes, and a copy cut at the terminal's edge fails. */
+static void test_settings_from_setup(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    sqlite3 *db = NULL;
+    struct buf json = BUF_INIT, err = BUF_INIT, cut = BUF_INIT;
+    fixture_begin(&f);
+    healthy();
+    sqlite3_open(":memory:", &db);
+    CHECK_INT(hook_claude_setup(db, f.vade, 1, &json, &err), 0);
+    sqlite3_close(db);
+    test_file("claude/settings.json", json.ptr);
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    CHECK(strstr(out, "runs this vade on PostToolUse, PostToolUseFailure, SessionEnd") != NULL);
+    free(out);
+
+    for (const char *p = json.ptr; *p;) {
+        size_t n = strcspn(p, "\n");
+        buf_put(&cut, p, n < 40 ? n : 40);
+        buf_putc(&cut, '\n');
+        p += n + (p[n] == '\n');
+    }
+    test_file("claude/settings.json", cut.ptr);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "is not valid JSON at line 9, column 41, so Claude Code ignores") != NULL);
+    free(out);
+    buf_free(&json);
+    buf_free(&err);
+    buf_free(&cut);
+    test_home_end();
+}
+
+static void test_captures(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    int stored = 0;
+    fixture_begin(&f);
+    all_three(&f, "claude/settings.json", VADE_HOOK);
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_WARN);
+    CHECK(strstr(out, "warn  captures  no ") && strstr(out, "/log.db yet, so vade has captured "));
+    free(out);
+
+    test_file("log.db", "not a database at all, just text that is long enough to read\n");
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "fail  captures  ") != NULL);
+    free(out);
+    unlink("log.db");
+
+    CHECK_INT(capture_open(&db, &e), 0);
+    out = run(&f, &lv);
+    CHECK(strstr(out, "/log.db holds no captures yet") != NULL);
+    free(out);
+
+    char cmd_a[] = "git status", agent_a[] = "claude-code", cmd_b[] = "ls -la", agent_b[] = "user";
+    struct capture a = {cmd_a, NULL, agent_a, NULL, 1762437120000LL, 1, 0};
+    struct capture b = {cmd_b, NULL, agent_b, NULL, 1762437180000LL, 1, 0};
+    CHECK_INT(capture_store(db, &a, &stored, &e), 0);
+    CHECK_INT(capture_store(db, &a, &stored, &e), 0);
+    CHECK_INT(capture_store(db, &b, &stored, &e), 0);
+    sqlite3_close(db);
+    struct doctor_env env = {f.vade, f.claude, f.home, NOW_MS, 1};
+    out = run_env(&env, &lv);
+    CHECK(strstr(out, "warn  captures  VADE_DISABLE is set here") != NULL);
+    const char *user =
+        strstr(out, "ok    captures  user: 1 command, the last on 2025-11-06 13:53\n");
+    const char *agent =
+        strstr(out, "ok    captures  claude-code: 2 commands, the last on 2025-11-06 13:52\n");
+    CHECK(user && agent && user < agent);
+    free(out);
+    buf_free(&e);
+    test_home_end();
+}
+
+static void test_base_config(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    all_three(&f, "claude/settings.json", VADE_HOOK);
+
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "fail  base      no knowledge base, so session end has nowhere to write; "
+                      "run 'vade init'\n") != NULL);
+    CHECK(strstr(out, "ok    config    no model is set, so only the session-end Claude Code run "
+                      "writes entries\n") != NULL);
+    free(out);
+
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\n");
+    test_file("config.toml", "model = \"exec:/bin/cat\"\n");
+    struct buf app = BUF_INIT;
+    buf_printf(&app, "%s/app", f.home);
+    struct doctor_env env = {f.vade, f.claude, app.ptr, NOW_MS, 0};
+    out = run_env(&env, &lv);
+    CHECK(strstr(out, "ok    base      app: 0 entries in ") != NULL);
+    CHECK(strstr(out, "ok    base      global: 0 entries in ") != NULL);
+    CHECK(strstr(out, "ok    config    model exec:/bin/cat drafts entries\n") != NULL);
+    free(out);
+
+    test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\nonly one column\n");
+    test_file("config.toml", "modle = 1\n");
+    out = run_env(&env, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "fail  base      ") != NULL);
+    CHECK(strstr(out, "fail  config    config.toml: ") != NULL);
+    free(out);
+    buf_free(&app);
+    test_home_end();
+}
+
+static void test_session(void)
+{
+    static const struct {
+        const char *log; /* NULL for no authoring.log */
+        enum doctor_level lv;
+        const char *has[4];
+    } cases[] = {
+        {NULL, DOCTOR_WARN, {"warn  session   no session has ended through the SessionEnd hook"}},
+        {"", DOCTOR_WARN, {"/authoring.log records no session end yet\n"}},
+        {"stray line\n", DOCTOR_WARN, {"/authoring.log records no session end yet\n"}},
+        {"== 2025-11-06 09:00:00 session s1\nadded      old/one  /p\n"
+         "== 2025-11-06 10:33:09 session s2\n"
+         "asking claude for entries on 3 signatures\n"
+         "added      git/x  /p\nenriched   git/y  /p\nadded      git/z  /p\n"
+         "declined   -  cmp\n"
+         "vade: redacted 1 secret-looking word in git/x\n"
+         "\n"
+         "vade write skipped: no model is configured in config.toml\n",
+         DOCTOR_OK,
+         {"ok    session   2025-11-06 10:33:09 session s2\n"
+          "                asking claude for entries on 3 signatures\n"
+          "                enriched 1, added 2, declined 1\n"
+          "                vade: redacted 1 secret-looking word in git/x\n"
+          "                vade write skipped: no model is configured in config.toml\n"}},
+        {"== 2025-11-06 10:33:09 session s3\nasking claude for entries on 1 signature\n"
+         "claude exited with status 1: boom",
+         DOCTOR_WARN,
+         {"warn  session   2025-11-06 10:33:09 session s3\n",
+          "claude exited with status 1: boom\n"}},
+        {"== 2025-11-06 10:33:09 session s4\nvade: cannot enter /gone: No such file\n",
+         DOCTOR_WARN,
+         {"vade: cannot enter /gone"}},
+        {"== 2025-11-06 10:33:09 session s5\nvade write: git:x is not in the log\n",
+         DOCTOR_WARN,
+         {"vade write: git:x is not in the log"}},
+        {"== 2025-11-06 10:33:09 session s6\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+         DOCTOR_OK,
+         {"                8\n                and 2 more lines in ", "/authoring.log\n"}},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct fixture f;
+        enum doctor_level lv;
+        fixture_begin(&f);
+        healthy();
+        unlink("authoring.log");
+        all_three(&f, "claude/settings.json", VADE_HOOK);
+        if (cases[k].log)
+            test_file("authoring.log", cases[k].log);
+        char *out = run(&f, &lv);
+        if (lv != cases[k].lv)
+            test_fail(__FILE__, __LINE__, "case %zu: level %d, want %d\n%s", k, lv, cases[k].lv,
+                      out);
+        for (size_t h = 0; h < 4 && cases[k].has[h]; h++)
+            if (!strstr(out, cases[k].has[h]))
+                test_fail(__FILE__, __LINE__, "case %zu: '%s' not in\n%s", k, cases[k].has[h], out);
+        CHECK(!strstr(out, "old/one"));
+        free(out);
+        test_home_end();
+    }
+
+    /* Only the end of a long log is read, and its last block still shows. */
+    struct fixture f;
+    enum doctor_level lv;
+    struct buf log = BUF_INIT;
+    fixture_begin(&f);
+    healthy();
+    all_three(&f, "claude/settings.json", VADE_HOOK);
+    for (int k = 0; k < 3000; k++)
+        buf_printf(&log, "== 2025-11-01 00:00:00 session old%d\nadded      a/b  /p\n", k);
+    buf_puts(&log, "== 2025-11-06 10:00:00 session last\nadded      a/b  /p\n");
+    test_file("authoring.log", log.ptr);
+    char *out = run(&f, &lv);
+    CHECK(strstr(out, "ok    session   2025-11-06 10:00:00 session last\n"
+                      "                added 1\n") != NULL);
+    free(out);
+
+    /* An authoring.log that cannot be read fails. */
+    unlink("authoring.log");
+    test_file("authoring.log/x", "");
+    out = run(&f, &lv);
+    CHECK(strstr(out, "fail  session   ") != NULL);
+    free(out);
+    buf_free(&log);
+    test_home_end();
+}
+
+static void test_errors(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    struct buf log = BUF_INIT;
+    fixture_begin(&f);
+    healthy();
+    all_three(&f, "claude/settings.json", VADE_HOOK);
+
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    CHECK(strstr(out, "ok    errors    none recorded\n") != NULL);
+    free(out);
+
+    test_file("errors.log", "");
+    out = run(&f, &lv);
+    CHECK(strstr(out, "ok    errors    none in the last 7 days\n") != NULL);
+    free(out);
+
+    buf_printf(&log, "%lld vade hook: old\nnot a timestamp\n", NOW_MS - 10 * DAY_MS);
+    test_file("errors.log", log.ptr);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    CHECK(strstr(out, "ok    errors    none in the last 7 days\n") != NULL);
+    free(out);
+
+    for (int k = 1; k <= 5; k++)
+        buf_printf(&log, "%lld vade hook claude-code: e%d\n", NOW_MS - DAY_MS + k * 60000, k);
+    test_file("errors.log", log.ptr);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_WARN);
+    CHECK(strstr(out, "warn  errors    5 in the last 7 days in ") != NULL);
+    CHECK(strstr(out, "/errors.log; the latest:\n"
+                      "                2025-11-05 14:03  vade hook claude-code: e3\n"
+                      "                2025-11-05 14:04  vade hook claude-code: e4\n"
+                      "                2025-11-05 14:05  vade hook claude-code: e5\n") != NULL);
+    CHECK(!strstr(out, ": e2\n"));
+    free(out);
+
+    /* A long log is read from its end. */
+    buf_reset(&log);
+    for (int k = 0; k < 2000; k++)
+        buf_printf(&log, "%lld vade-sh: error number %d\n", NOW_MS - DAY_MS, k);
+    test_file("errors.log", log.ptr);
+    out = run(&f, &lv);
+    CHECK(strstr(out, ": error number 1999\n") != NULL);
+    CHECK(!strstr(out, "2000 in the last 7 days"));
+    free(out);
+
+    unlink("errors.log");
+    test_file("errors.log/x", "");
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "fail  errors    ") != NULL);
+    free(out);
+    buf_free(&log);
+    test_home_end();
+}
+
+static void test_no_home(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    const char *was = getenv("HOME");
+    char *home = was ? xstrdup(was) : NULL;
+    unsetenv("HOME");
+    unsetenv("VADE_HOME");
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "fail  captures  neither VADE_HOME nor HOME is set\n") != NULL);
+    free(out);
+    if (home)
+        setenv("HOME", home, 1);
+    free(home);
+    test_home_end();
+}
+
+void suite_doctor(void)
+{
+    RUN(test_settings);
+    RUN(test_settings_files);
+    RUN(test_settings_from_setup);
+    RUN(test_captures);
+    RUN(test_base_config);
+    RUN(test_session);
+    RUN(test_errors);
+    RUN(test_no_home);
+}

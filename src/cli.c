@@ -6,6 +6,7 @@
 #include "complete.h"
 #include "config.h"
 #include "digest.h"
+#include "doctor.h"
 #include "draft.h"
 #include "entry.h"
 #include "hook.h"
@@ -63,7 +64,10 @@ static const char usage[] =
     "  sig <command>             show how vade redacts and signs a command line\n"
     "\n"
     "integrate:\n"
-    "  setup claude-code         print the Claude Code hooks and MCP command to install\n"
+    "  setup claude-code [--json]\n"
+    "                            print the Claude Code hooks and MCP command to install;\n"
+    "                            --json prints the hooks alone, to save to a file\n"
+    "  doctor                    check that hooks load, captures arrive and session end runs\n"
     "  hook claude-code [--no-agent]\n"
     "                            handle a Claude Code hook payload read on stdin\n"
     "  hook shell [--exit-code N] [--cwd DIR] [--session ID]\n"
@@ -100,9 +104,17 @@ static void format_time(long long ms, char *out, size_t cap)
         snprintf(out, cap, "?");
 }
 
+static void add_count(const char *agent, long long count, long long last_ms, void *ud)
+{
+    (void)agent;
+    (void)last_ms;
+    *(long long *)ud += count;
+}
+
 static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
 {
     struct worth_list rows = {NULL, 0, 0};
+    long long captured = 0;
     size_t limit = 20;
     for (int i = 2; i < argc; i++) {
         char *end;
@@ -130,14 +142,22 @@ static int cmd_new(int argc, char *const argv[], FILE *out, FILE *err)
         rc = capture_open(&db, &e);
         if (rc == 0)
             rc = worth_queue(db, &kbs, &rows, &e);
+        if (rc == 0 && rows.n == 0)
+            rc = logdb_agents(db, add_count, &captured, &e);
         kbset_free(&kbs);
     }
     sqlite3_close(db);
     if (rc != 0)
         fprintf(err, "vade: %s\n", buf_str(&e));
 
-    if (rc == 0 && rows.n == 0)
-        fputs("Nothing queued: vade has captured nothing that needs an entry yet.\n", out);
+    if (rc == 0 && rows.n == 0 && captured == 0)
+        fputs("Nothing queued: vade has captured no commands yet. Run 'vade doctor' to see why.\n",
+              out);
+    else if (rc == 0 && rows.n == 0)
+        fprintf(out,
+                "Nothing queued: vade has captured %lld command%s, and each has an entry, was "
+                "declined or is not worth one.\n",
+                captured, captured == 1 ? "" : "s");
     if (rc == 0 && rows.n > 0) {
         size_t shown = limit && limit < rows.n ? limit : rows.n;
         int width = 9;
@@ -1499,8 +1519,17 @@ static int cmd_shell_init(int argc, char *const argv[], FILE *out, FILE *err)
 
 static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
 {
-    if (argc != 3 || strcmp(argv[2], "claude-code") != 0) {
-        fputs("usage: vade setup claude-code\n", err);
+    int agent = 0, json = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "claude-code") == 0 && !agent)
+            agent = 1;
+        else if (strcmp(argv[i], "--json") == 0 && !json)
+            json = 1;
+        else
+            agent = -1;
+    }
+    if (agent != 1) {
+        fputs("usage: vade setup claude-code [--json]\n", err);
         return 2;
     }
     struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
@@ -1508,7 +1537,7 @@ static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
     self_path(argv[0], &self);
     int rc = sqlite3_open(":memory:", &db) == SQLITE_OK ? 0 : -1;
     if (rc == 0)
-        rc = hook_claude_setup(db, self.ptr, &text, &e);
+        rc = hook_claude_setup(db, self.ptr, json, &text, &e);
     if (rc == 0)
         fputs(text.ptr, out);
     else
@@ -1518,6 +1547,29 @@ static int cmd_setup(int argc, char *const argv[], FILE *out, FILE *err)
     buf_free(&text);
     buf_free(&e);
     return rc == 0 ? 0 : 1;
+}
+
+static int cmd_doctor(int argc, char *const argv[], FILE *out, FILE *err)
+{
+    if (argc != 2) {
+        fputs("usage: vade doctor\n", err);
+        return 2;
+    }
+    struct buf self = BUF_INIT, claude = BUF_INIT;
+    char cwd[PATH_MAX];
+    const char *dir = getenv("CLAUDE_CONFIG_DIR"), *home = getenv("HOME");
+    self_path(argv[0], &self);
+    if (dir && *dir)
+        buf_puts(&claude, dir);
+    else if (home && *home)
+        buf_printf(&claude, "%s/.claude", home);
+    struct doctor_env env = {
+        self.ptr, claude.len ? claude.ptr : NULL, getcwd(cwd, sizeof cwd), now_ms(), disabled(),
+    };
+    enum doctor_level lv = doctor_run(&env, out);
+    buf_free(&self);
+    buf_free(&claude);
+    return lv == DOCTOR_FAIL ? 1 : 0;
 }
 
 static int cmd_mcp(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
@@ -1630,6 +1682,7 @@ static const struct {
     {"completion", {NULL}, word_one},
     {"shell-init", {NULL}, word_one},
     {"setup", {NULL}, word_one},
+    {"doctor", {NULL}, word_none},
     {"hook", {"--exit-code", "--cwd", "--session"}, word_one},
     {"mcp", {NULL}, word_none},
 };
@@ -1719,6 +1772,8 @@ int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)
         return cmd_shell_init(argc, argv, out, err);
     if (strcmp(cmd, "setup") == 0)
         return cmd_setup(argc, argv, out, err);
+    if (strcmp(cmd, "doctor") == 0)
+        return cmd_doctor(argc, argv, out, err);
     if (strcmp(cmd, "mcp") == 0)
         return cmd_mcp(argc, argv, in, out, err);
     if (strcmp(cmd, "--") == 0)

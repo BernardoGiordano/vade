@@ -11,7 +11,7 @@ VADE_HOME=$(mktemp -d "${TMPDIR:-/tmp}/vade-cli.XXXXXX")
 TZ=UTC
 export VADE_HOME TZ
 unset VADE_SHELL VADE_AGENT VADE_SESSION VADE_DISABLE NO_COLOR ANTHROPIC_API_KEY \
-    CLAUDE_PROJECT_DIR
+    CLAUDE_PROJECT_DIR CLAUDE_CONFIG_DIR
 trap 'rm -rf "$VADE_HOME"' EXIT
 
 # git must not read the developer's configuration, and needs an identity to commit.
@@ -383,6 +383,20 @@ fi
 printf 'od -c /dev/null\n' | "$VADE" hook shell --exit-code 0 --cwd /tmp
 wait_for "od::-c"
 expect_has "$("$VADE" setup claude-code)" '"PostToolUseFailure": [' "setup claude-code"
+
+# vade doctor reads back the hooks setup prints, in a home of its own.
+DOC=$VADE_HOME/doctor-home
+mkdir -p "$DOC/.claude"
+"$VADE" setup claude-code --json >"$DOC/.claude/settings.json"
+out=$(cd "$DOC" && HOME=$DOC "$VADE" doctor || true)
+expect_has "$out" "runs this vade on PostToolUse, PostToolUseFailure, SessionEnd" \
+    "doctor reads the hooks setup prints"
+expect_has "$out" "ok    captures  user: " "doctor counts the shell's captures"
+cut -c1-40 "$DOC/.claude/settings.json" >"$DOC/cut.json"
+mv "$DOC/cut.json" "$DOC/.claude/settings.json"
+set +e; out=$(cd "$DOC" && HOME=$DOC "$VADE" doctor); rc=$?; set -e
+expect_eq "$rc" 1 "doctor fails a settings file copied with its lines cut"
+expect_has "$out" "is not valid JSON at line 9, column 41" "doctor points at the cut line"
 
 # Digest, quiz, sync, completion ------------------------------------------------
 

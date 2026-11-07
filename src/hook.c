@@ -249,36 +249,70 @@ void hook_shell_digest(const char *vade, struct buf *out)
 
 /* Claude Code setup -------------------------------------------------------- */
 
+/* One key a line, so the command sits alone on its line and a cut copy fails to parse. */
+static const char claude_hooks[] = "{\n"
+                                   "  \"hooks\": {\n"
+                                   "    \"PostToolUse\": [\n"
+                                   "      {\n"
+                                   "        \"matcher\": \"Bash\",\n"
+                                   "        \"hooks\": [\n"
+                                   "          {\n"
+                                   "            \"type\": \"command\",\n"
+                                   "            \"command\": @CMD@\n"
+                                   "          }\n"
+                                   "        ]\n"
+                                   "      }\n"
+                                   "    ],\n"
+                                   "    \"PostToolUseFailure\": [\n"
+                                   "      {\n"
+                                   "        \"matcher\": \"Bash\",\n"
+                                   "        \"hooks\": [\n"
+                                   "          {\n"
+                                   "            \"type\": \"command\",\n"
+                                   "            \"command\": @CMD@\n"
+                                   "          }\n"
+                                   "        ]\n"
+                                   "      }\n"
+                                   "    ],\n"
+                                   "    \"SessionEnd\": [\n"
+                                   "      {\n"
+                                   "        \"hooks\": [\n"
+                                   "          {\n"
+                                   "            \"type\": \"command\",\n"
+                                   "            \"command\": @CMD@\n"
+                                   "          }\n"
+                                   "        ]\n"
+                                   "      }\n"
+                                   "    ]\n"
+                                   "  }\n"
+                                   "}\n";
+
 static const char claude_setup[] =
     "Add these hooks to ~/.claude/settings.json, or to a project's .claude/settings.json,\n"
     "next to any hooks already there:\n"
     "\n"
-    "{\n"
-    "  \"hooks\": {\n"
-    "    \"PostToolUse\": [\n"
-    "      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": @CMD@}]}\n"
-    "    ],\n"
-    "    \"PostToolUseFailure\": [\n"
-    "      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": @CMD@}]}\n"
-    "    ],\n"
-    "    \"SessionEnd\": [\n"
-    "      {\"hooks\": [{\"type\": \"command\", \"command\": @CMD@}]}\n"
-    "    ]\n"
-    "  }\n"
-    "}\n"
+    "@HOOKS@"
+    "\n"
+    "A terminal can cut long lines as you copy them. To merge from a file instead:\n"
+    "\n"
+    "  @VADE@ setup claude-code --json > vade-hooks.json\n"
     "\n"
     "Then let Claude Code read the knowledge base:\n"
     "\n"
     "  claude mcp add --scope user vade -- @VADE@ mcp\n"
+    "\n"
+    "and check that Claude Code can parse the file and that its hooks run this vade:\n"
+    "\n"
+    "  @VADE@ doctor\n"
     "\n"
     "The PostToolUse hooks log every Bash command. When a session ends, the\n"
     "SessionEnd hook resumes it in a headless Claude Code run that writes entries\n"
     "for what it left undocumented, then drafts the rest with the configured model.\n"
     "Add --no-agent to that hook's command to skip the Claude Code run.\n";
 
-int hook_claude_setup(sqlite3 *db, const char *vade, struct buf *out, struct buf *err)
+int hook_claude_setup(sqlite3 *db, const char *vade, int json, struct buf *out, struct buf *err)
 {
-    struct buf path = BUF_INIT, cmd = BUF_INIT, step = BUF_INIT;
+    struct buf path = BUF_INIT, cmd = BUF_INIT, hooks = BUF_INIT, step = BUF_INIT;
     shell_quote(vade, &path);
     buf_printf(&cmd, "%s hook claude-code", path.ptr);
 
@@ -287,8 +321,11 @@ int hook_claude_setup(sqlite3 *db, const char *vade, struct buf *out, struct buf
     if (sqlite3_prepare_v2(db, "SELECT json_quote(?1)", -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, cmd.ptr, -1, SQLITE_STATIC);
         if (sqlite3_step(st) == SQLITE_ROW) {
-            buf_replace(claude_setup, "@CMD@", col(st, 0), &step);
-            buf_replace(step.ptr, "@VADE@", path.ptr, out);
+            buf_replace(claude_hooks, "@CMD@", col(st, 0), json ? out : &hooks);
+            if (!json) {
+                buf_replace(claude_setup, "@HOOKS@", hooks.ptr, &step);
+                buf_replace(step.ptr, "@VADE@", path.ptr, out);
+            }
             rc = 0;
         }
     }
@@ -297,6 +334,7 @@ int hook_claude_setup(sqlite3 *db, const char *vade, struct buf *out, struct buf
     sqlite3_finalize(st);
     buf_free(&path);
     buf_free(&cmd);
+    buf_free(&hooks);
     buf_free(&step);
     return rc;
 }

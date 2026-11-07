@@ -96,6 +96,21 @@ int logdb_open(const char *path, sqlite3 **out, struct buf *err)
     return 0;
 }
 
+int logdb_open_readonly(const char *path, sqlite3 **out, struct buf *err)
+{
+    sqlite3 *db = NULL;
+    *out = NULL;
+    int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc != SQLITE_OK) {
+        buf_printf(err, "open %s: %s", path, db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    *out = db;
+    return 0;
+}
+
 static void bind_text(sqlite3_stmt *st, int i, const char *s)
 {
     if (s) {
@@ -437,6 +452,20 @@ int logdb_user_sigs(sqlite3 *db, user_sig_fn fn, void *ud, struct buf *err)
         fn(col(st, 0), col(st, 1), ud);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : fail(db, err, "read user signatures");
+}
+
+int logdb_agents(sqlite3 *db, agent_fn fn, void *ud, struct buf *err)
+{
+    static const char sql[] = "SELECT agent, count(*), max(ts) FROM captures"
+                              " GROUP BY agent ORDER BY max(ts) DESC, agent";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare agents");
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+        fn(col(st, 0), sqlite3_column_int64(st, 1), sqlite3_column_int64(st, 2), ud);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "read agents");
 }
 
 void digest_picks_add(struct digest_picks *p, const char *id, const char *fine, const char *example,

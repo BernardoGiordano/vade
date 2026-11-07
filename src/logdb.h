@@ -39,6 +39,9 @@ struct queue_item {
 /* Open or create the log at path. ":memory:" works. */
 int logdb_open(const char *path, sqlite3 **out, struct buf *err);
 
+/* Open an existing log for reading only. It creates nothing and changes no schema. */
+int logdb_open_readonly(const char *path, sqlite3 **out, struct buf *err);
+
 int logdb_insert(sqlite3 *db, const struct log_row *row, const struct analysis *a, struct buf *err);
 
 /* Signatures the knowledge base documents; the queue leaves them out. Replaces the previous set. */
@@ -92,6 +95,10 @@ int logdb_context(sqlite3 *db, const char *fine, struct sig_context *c, struct b
  * order. Each example is an agent's latest run that did not fail.
  */
 int logdb_agent_uses(sqlite3 *db, long long since_ms, queue_fn fn, void *ud, struct buf *err);
+
+/* Visit each agent with captures, latest first: how many it logged, and when it last did. */
+typedef void (*agent_fn)(const char *agent, long long count, long long last_ms, void *ud);
+int logdb_agents(sqlite3 *db, agent_fn fn, void *ud, struct buf *err);
 
 /* Visit each signature the user ran without failing, at any time. */
 typedef void (*user_sig_fn)(const char *coarse, const char *fine, void *ud);
