@@ -20,6 +20,7 @@
 #include "proc.h"
 #include "quiz.h"
 #include "redact.h"
+#include "shim.h"
 #include "sig.h"
 #include "status.h"
 #include "sync.h"
@@ -44,6 +45,10 @@
 
 /* The rows vade new shows by default. */
 #define QUEUE_SHOWN 20
+
+/* How long the last captures of a vade wrap may trail the agent's exit, and how often to look. */
+#define WRAP_SETTLE_MS 1000
+#define WRAP_POLL_MS   100
 
 #define STR_(x) #x
 #define STR(x)  STR_(x)
@@ -1704,6 +1709,18 @@ static FILE *authoring_log(void)
     return f;
 }
 
+/* Author what session ran, into authoring.log. */
+static int session_end(const char *session, const char *cwd, const struct harness *h, struct buf *e)
+{
+    FILE *log = authoring_log();
+    int rc = hook_session_end(session, cwd, h, log ? log : stderr);
+    if (log)
+        fclose(log);
+    if (rc != 0)
+        buf_puts(e, "session-end authoring failed; see authoring.log");
+    return rc;
+}
+
 /* The detached half of vade hook <harness>. */
 static int hook_harness_work(const struct harness *h, const char *payload, int agent)
 {
@@ -1718,14 +1735,8 @@ static int hook_harness_work(const struct harness *h, const char *payload, int a
     if (rc == 0 && a.kind == HARNESS_CAPTURE)
         rc = capture_store(db, &a.capture, &stored, &e);
     sqlite3_close(db);
-    if (rc == 0 && a.kind == HARNESS_SESSION_END) {
-        FILE *log = authoring_log();
-        rc = hook_session_end(a.session_id, a.cwd, agent ? h : NULL, log ? log : stderr);
-        if (log)
-            fclose(log);
-        if (rc != 0)
-            buf_puts(&e, "session-end authoring failed; see authoring.log");
-    }
+    if (rc == 0 && a.kind == HARNESS_SESSION_END)
+        rc = session_end(a.session_id, a.cwd, agent ? h : NULL, &e);
     if (rc != 0) {
         struct buf who = BUF_INIT;
         buf_printf(&who, "vade hook %s", h->name);
@@ -1761,6 +1772,27 @@ static int hook_shell_work(const char *line, const char *cwd, const char *sessio
     return rc;
 }
 
+static void nap_ms(long ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000};
+    nanosleep(&ts, NULL);
+}
+
+/*
+ * The detached half of vade wrap. No row describes the agent, so the drafting
+ * model writes. Captures land out of band, so the last ones get a moment first.
+ */
+static int hook_wrap_work(const char *session, const char *cwd)
+{
+    struct buf e = BUF_INIT;
+    nap_ms(WRAP_SETTLE_MS);
+    int rc = session_end(session, cwd, NULL, &e);
+    if (rc != 0)
+        log_error("vade hook wrap", buf_str(&e));
+    buf_free(&e);
+    return rc;
+}
+
 /*
  * vade hook exits 0 whatever happens: an agent may show a hook's stderr to its
  * model on exit 2, and a shell prompt must never stall or complain. It hands
@@ -1771,8 +1803,8 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, st
     (void)out;
     const char *adapter = argc > 2 ? argv[2] : "";
     const struct harness *h = harness_named(adapter);
-    int shell = strcmp(adapter, "shell") == 0;
-    int agent = 1, has_exit = 0, code = 0, bad = !h && !shell;
+    int shell = strcmp(adapter, "shell") == 0, wrap = strcmp(adapter, "wrap") == 0;
+    int agent = 1, has_exit = 0, code = 0, bad = !h && !shell && !wrap;
     const char *cwd = NULL, *session = NULL;
     for (int i = 3; i < argc && !bad; i++) {
         char *end;
@@ -1783,14 +1815,16 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, st
             bad = *end || end == argv[i] || v < 0 || v > INT_MAX;
             has_exit = 1;
             code = (int)v;
-        } else if (shell && strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
+        } else if ((shell || wrap) && strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
             cwd = argv[++i];
-        } else if (shell && strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
+        } else if ((shell || wrap) && strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
             session = argv[++i];
         } else {
             bad = 1;
         }
     }
+    if (wrap && (!session || !harness_valid_session(session)))
+        bad = 1;
     if (bad) {
         usage("hook", err);
         log_error("vade hook", "unknown adapter or argument");
@@ -1804,8 +1838,9 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, st
         if (rc != 0)
             log_error("vade hook", buf_str(&e));
         else
-            rc = h ? hook_harness_work(h, input.ptr, agent)
-                   : hook_shell_work(input.ptr, cwd, session, has_exit, code);
+            rc = h      ? hook_harness_work(h, input.ptr, agent)
+                 : wrap ? hook_wrap_work(session, cwd)
+                        : hook_shell_work(input.ptr, cwd, session, has_exit, code);
     } else if (read_all(in, HOOK_MAX_INPUT, &input) != 0) {
         log_error("vade hook", "input unreadable or over 16 MiB");
     } else if (!disabled()) {
@@ -1819,6 +1854,123 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, st
     buf_free(&input);
     buf_free(&e);
     return rc == 0 ? 0 : 1;
+}
+
+/* vade wrap ---------------------------------------------------------------- */
+
+/* The row that already captures this program or this agent name, or NULL. */
+static const struct harness *wrap_has_row(const char *program, const char *agent)
+{
+    struct config cfg;
+    struct buf e = BUF_INIT;
+    const char *base = sig_basename(program);
+    const struct harness *found = NULL;
+
+    /* A broken config.toml must not stop an agent from starting. */
+    config_load(&cfg, &e);
+    for (size_t k = 0; !found && harness_at(k); k++) {
+        const struct harness *h = harness_at(k);
+        if (strcmp(base, h->binary) == 0 || strcmp(agent, h->agent) == 0 ||
+            strcmp(base, sig_basename(config_binary(&cfg, h->binary))) == 0)
+            found = h;
+    }
+    config_free(&cfg);
+    buf_free(&e);
+    return found;
+}
+
+/*
+ * The agent has exited. Record it, say so when nothing reached vade-sh, and
+ * author in a detached worker, so the agent's status comes back at once.
+ */
+static void wrap_end(const char *vade, const char *agent, const char *session, struct term *err)
+{
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    char cwd[PATH_MAX];
+    int seen = -1;
+    if (capture_open(&db, &e) == 0 && logdb_wrap_end(db, agent, session, now_ms(), &e) == 0) {
+        for (long waited = 0;
+             (seen = logdb_session_seen(db, session, &e)) == 0 && waited < WRAP_SETTLE_MS;
+             waited += WRAP_POLL_MS)
+            nap_ms(WRAP_POLL_MS);
+    }
+    sqlite3_close(db);
+    if (seen < 0)
+        log_error("vade wrap", buf_str(&e));
+    if (seen == 0)
+        term_say(err,
+                 "captured nothing from %s; if it ran commands, it does not read $SHELL, so vade "
+                 "wrap cannot see them",
+                 agent);
+
+    const char *here = getcwd(cwd, sizeof cwd);
+    const char *worker[] = {vade,    CLI_HOOK_WORKER, "wrap", "--session",
+                            session, "--cwd",         here,   NULL};
+    if (!here)
+        worker[5] = NULL;
+    buf_reset(&e);
+    if (proc_detach(worker, "", 0, &e) != 0)
+        log_error("vade wrap", buf_str(&e));
+    buf_free(&e);
+}
+
+/* Exits with the agent's own status, so a script around it sees no difference. */
+static int cmd_wrap(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+{
+    (void)in;
+    const char *agent = NULL;
+    int from = 2;
+    for (; from < argc && argv[from][0] == '-'; from++) {
+        if (strcmp(argv[from], "--") == 0) {
+            from++;
+            break;
+        }
+        if (strcmp(argv[from], "--agent") != 0 || ++from >= argc)
+            return usage("wrap", err);
+        agent = argv[from];
+    }
+    if (from >= argc || (agent && !*agent))
+        return usage("wrap", err);
+    const char *program = argv[from];
+    if (!agent)
+        agent = sig_basename(program);
+
+    if (strcmp(agent, LOGDB_AGENT_USER) == 0) {
+        term_say(err, "the agent name %s means the commands you type; choose another",
+                 LOGDB_AGENT_USER);
+        return 2;
+    }
+    const struct harness *h = wrap_has_row(program, agent);
+    if (h) {
+        term_say(err, "%s reports through its hooks; run 'vade setup %s' and start it as usual",
+                 h->label, h->name);
+        return 2;
+    }
+
+    struct buf self = BUF_INIT, shim = BUF_INIT, session = BUF_INIT, e = BUF_INIT;
+    int status = 1;
+    self_path(argv[0], &self);
+    if (shim_path(self.ptr, &shim) != 0) {
+        term_say(err, "no vade-sh beside %s or on PATH, so nothing would capture %s", self.ptr,
+                 agent);
+    } else {
+        buf_printf(&session, "wrap-%lld-%ld", now_ms(), (long)getpid());
+        fflush(out->f);
+        fflush(err->f);
+        if (shim_wrap(shim.ptr, agent, session.ptr, (const char *const *)(argv + from), &status,
+                      &e) != 0) {
+            term_say(err, "%s", e.ptr);
+            status = 127;
+        } else if (!disabled()) {
+            wrap_end(self.ptr, agent, session.ptr, err);
+        }
+    }
+    buf_free(&self);
+    buf_free(&shim);
+    buf_free(&session);
+    buf_free(&e);
+    return status;
 }
 
 /* vade shell-init, vade setup, vade mcp --------------------------------------- */
@@ -2063,6 +2215,22 @@ static int word_command(const char *w, int nth, int bare)
     return nth > 0 || !lookup_stopword(w);
 }
 
+/* A program to start, on PATH or by path. Any other first word stays a query: vade wrap the tests.
+ */
+static int word_program(const char *w, int nth, int bare)
+{
+    (void)bare;
+    if (nth > 0)
+        return 1;
+    struct buf path = BUF_INIT;
+    struct stat st;
+    self_path(w, &path);
+    int found = strchr(buf_str(&path), '/') && stat(path.ptr, &st) == 0 && S_ISREG(st.st_mode) &&
+                access(path.ptr, X_OK) == 0;
+    buf_free(&path);
+    return found;
+}
+
 /* Spelled like an id, so a mistyped one reaches edit and hears that no entry has it. */
 static int word_id(const char *w, int nth, int bare)
 {
@@ -2286,6 +2454,16 @@ static const struct cli_command commands[] = {
         .run = cmd_setup,
     },
     {
+        .name = "wrap",
+        .group = CLI_SETUP,
+        .usage = "wrap [--agent NAME] <program> [<arg>...]",
+        .summary = "start an agent that has no hooks, and write entries when it exits",
+        .flags = {{"--agent", "NAME",
+                   "the name to log its commands under (default the program's)"}},
+        .fits = word_program,
+        .run = cmd_wrap,
+    },
+    {
         .name = "shell-init",
         .group = CLI_SETUP,
         .usage = "shell-init zsh|bash",
@@ -2352,13 +2530,14 @@ static const struct cli_command commands[] = {
         .name = "hook",
         .group = CLI_PLUMBING,
         .usage = "hook <harness> [--no-agent]\n"
-                 "hook shell [--exit-code N] [--cwd DIR] [--session ID]",
+                 "hook shell [--exit-code N] [--cwd DIR] [--session ID]\n"
+                 "hook wrap --session ID [--cwd DIR]",
         .summary = "handle an agent's or a shell's hook, read on stdin",
         .flags = {{"--no-agent", NULL, "skip the agent's own run at session end"},
                   {"--exit-code", "N", "the status the line exited with"},
                   {"--cwd", "DIR", "the directory it ran in"},
-                  {"--session", "ID", "the shell session it ran in"}},
-        .words = "shell",
+                  {"--session", "ID", "the shell session it ran in, or the vade wrap that ended"}},
+        .words = "shell wrap",
         .dynamic = "harnesses",
         .fits = word_one,
         .run = cmd_hook,
@@ -2385,9 +2564,9 @@ static const struct {
     const char *what;
 } environment[] = {
     {"VADE_HOME", "data directory (default ~/.vade)"},
-    {"VADE_SHELL", "shell that vade-sh runs (default /bin/bash)"},
-    {"VADE_AGENT", "agent name that vade-sh records (default shim)"},
-    {"VADE_SESSION", "session id that vade-sh records"},
+    {"VADE_SHELL", "shell that vade-sh runs (default $SHELL under vade wrap, else /bin/bash)"},
+    {"VADE_AGENT", "agent name that vade-sh records (default shim; vade wrap sets it)"},
+    {"VADE_SESSION", "session id that vade-sh records (vade wrap sets it)"},
     {"VADE_DISABLE=1", "capture nothing; vade digest --once stays silent"},
     {"NO_COLOR", "print to a terminal without colour"},
     {"PAGER", "pager for long text (default less)"},

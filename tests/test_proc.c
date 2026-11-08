@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -123,6 +124,41 @@ static void test_attach(void)
     int rc = proc_attach((const char *const[]){"vade-test-no-such-program", NULL}, &status, &err);
     CHECK(rc == -1 ? strstr(err.ptr, "cannot run vade-test-no-such-program") != NULL
                    : status == 127);
+    buf_free(&err);
+}
+
+/* SIGTERM and SIGHUP reach the child through vade, which outlives it. */
+static void test_attach_signals(void)
+{
+    static const struct {
+        int sig;
+        const char *script;
+    } cases[] = {
+        {SIGTERM, "trap 'exit 42' TERM; kill -TERM $PPID; sleep 2 >/dev/null 2>&1 & wait"},
+        {SIGHUP, "trap 'exit 42' HUP; kill -HUP $PPID; sleep 2 >/dev/null 2>&1 & wait"},
+    };
+    struct buf err = BUF_INIT;
+    int status = -1;
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct sigaction before, after;
+        sigaction(cases[k].sig, NULL, &before);
+        CHECK_INT(proc_attach((const char *const[]){"/bin/sh", "-c", cases[k].script, NULL},
+                              &status, &err),
+                  0);
+        CHECK_INT(status, 42);
+        sigaction(cases[k].sig, NULL, &after);
+        CHECK(after.sa_handler == before.sa_handler);
+    }
+
+    /* Ignored on the way in, as under nohup, it stays ignored for vade and the child. */
+    signal(SIGHUP, SIG_IGN);
+    CHECK_INT(proc_attach((const char *const[]){"/bin/sh", "-c",
+                                                "kill -HUP $$; kill -HUP $PPID; exit 7", NULL},
+                          &status, &err),
+              0);
+    CHECK_INT(status, 7);
+    signal(SIGHUP, SIG_DFL);
+    CHECK_STR(buf_str(&err), "");
     buf_free(&err);
 }
 
@@ -281,6 +317,7 @@ void suite_proc(void)
     RUN(test_large_io);
     RUN(test_errors);
     RUN(test_attach);
+    RUN(test_attach_signals);
     RUN(test_detach);
     RUN(test_detach_errors);
     RUN(test_worker_input);

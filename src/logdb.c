@@ -55,6 +55,11 @@ static const char schema[] =
     "  sig      TEXT    PRIMARY KEY,"
     "  declined INTEGER,"                   /* Unix milliseconds; NULL while it stays queued */
     "  failed   INTEGER NOT NULL DEFAULT 0" /* drafts that came back unusable */
+    ") STRICT, WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS wraps ("
+    "  agent      TEXT    PRIMARY KEY,"
+    "  session_id TEXT    NOT NULL,"
+    "  ended      INTEGER NOT NULL" /* Unix milliseconds */
     ") STRICT, WITHOUT ROWID;";
 
 /* What the queue leaves out, filled by logdb_documented. Temporary, so a read-only log has it too.
@@ -493,6 +498,52 @@ int logdb_agents(sqlite3 *db, agent_fn fn, void *ud, struct buf *err)
         fn(col(st, 0), sqlite3_column_int64(st, 1), sqlite3_column_int64(st, 2), ud);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : fail(db, err, "read agents");
+}
+
+int logdb_wrap_end(sqlite3 *db, const char *agent, const char *session, long long ts_ms,
+                   struct buf *err)
+{
+    static const char sql[] = "INSERT INTO wraps (agent, session_id, ended) VALUES (?1, ?2, ?3)"
+                              " ON CONFLICT (agent) DO UPDATE SET"
+                              " session_id = excluded.session_id, ended = excluded.ended";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare wrap");
+    bind_text(st, 1, agent);
+    bind_text(st, 2, session);
+    sqlite3_bind_int64(st, 3, ts_ms);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "record wrap");
+}
+
+int logdb_session_seen(sqlite3 *db, const char *session, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM captures WHERE session_id = ?1 LIMIT 1", -1, &st,
+                           NULL) != SQLITE_OK)
+        return fail(db, err, "prepare session");
+    bind_text(st, 1, session);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return fail(db, err, "read session");
+    return rc == SQLITE_ROW;
+}
+
+int logdb_wraps(sqlite3 *db, wrap_fn fn, void *ud, struct buf *err)
+{
+    static const char sql[] = "SELECT w.agent, w.ended,"
+                              " EXISTS (SELECT 1 FROM captures c WHERE c.session_id = w.session_id)"
+                              " FROM wraps w ORDER BY w.ended DESC, w.agent";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare wraps");
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+        fn(col(st, 0), sqlite3_column_int64(st, 1), sqlite3_column_int(st, 2), ud);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "read wraps");
 }
 
 void digest_picks_add(struct digest_picks *p, const char *id, const char *fine, const char *example,

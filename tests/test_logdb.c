@@ -394,6 +394,47 @@ static void test_seen_and_readonly(void)
     test_home_end();
 }
 
+static void record_wrap(const char *agent, long long ended_ms, int captured, void *ud)
+{
+    buf_printf(ud, "%s %lld %d\n", agent, ended_ms, captured);
+}
+
+static void test_wraps(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT, rows = BUF_INIT;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    CHECK_INT(logdb_session_seen(db, "w2", &err), 0);
+    CHECK_INT(logdb_wrap_end(db, "aider", "w1", 100, &err), 0);
+    CHECK_INT(logdb_wrap_end(db, "goose", "w2", 200, &err), 0);
+    insert_as(db, 150, "jq .a", "w2", "/tmp", 0);
+    CHECK_INT(logdb_session_seen(db, "w2", &err), 1);
+    CHECK_INT(logdb_wraps(db, record_wrap, &rows, &err), 0);
+    CHECK_STR(rows.ptr, "goose 200 1\naider 100 0\n");
+
+    /* An agent's next wrap replaces its last. */
+    buf_reset(&rows);
+    CHECK_INT(logdb_wrap_end(db, "goose", "w3", 300, &err), 0);
+    CHECK_INT(logdb_wraps(db, record_wrap, &rows, &err), 0);
+    CHECK_STR(rows.ptr, "goose 300 0\naider 100 0\n");
+    CHECK_STR(buf_str(&err), "");
+
+    /* A log from before the table reads as an error the caller can let pass. */
+    sqlite3_exec(db, "DROP TABLE wraps", NULL, NULL, NULL);
+    CHECK_INT(logdb_wraps(db, record_wrap, &rows, &err), -1);
+    CHECK(strstr(err.ptr, "prepare wraps") != NULL);
+    buf_reset(&err);
+    CHECK_INT(logdb_wrap_end(db, "goose", "w4", 400, &err), -1);
+    CHECK(strstr(err.ptr, "prepare wrap") != NULL);
+    buf_reset(&err);
+    sqlite3_exec(db, "DROP TABLE invocations; DROP TABLE captures", NULL, NULL, NULL);
+    CHECK_INT(logdb_session_seen(db, "w2", &err), -1);
+    CHECK(strstr(err.ptr, "prepare session") != NULL);
+    sqlite3_close(db);
+    buf_free(&rows);
+    buf_free(&err);
+}
+
 static void record_user_sig(const char *coarse, const char *fine, void *ud)
 {
     buf_printf(ud, "%s %s\n", coarse, fine);
@@ -533,4 +574,5 @@ void suite_logdb(void)
     RUN(test_user_sigs);
     RUN(test_digest_storage);
     RUN(test_seen_and_readonly);
+    RUN(test_wraps);
 }

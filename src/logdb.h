@@ -9,8 +9,8 @@
 /*
  * log.db: raw captures and the invocations derived from them, plus when each
  * entry was last opened and last answered in the quiz, which entries each
- * week's digest picked, and what authoring learned about queued signatures.
- * Disposable; nothing in it is committed anywhere.
+ * week's digest picked, what authoring learned about queued signatures, and
+ * each agent's last vade wrap. Disposable; nothing in it is committed anywhere.
  */
 
 /* The agent name of commands typed at the user's own shell. */
@@ -105,6 +105,17 @@ int logdb_agent_uses(sqlite3 *db, long long since_ms, queue_fn fn, void *ud, str
 /* Visit each agent with captures, latest first: how many it logged, and when it last did. */
 typedef void (*agent_fn)(const char *agent, long long count, long long last_ms, void *ud);
 int logdb_agents(sqlite3 *db, agent_fn fn, void *ud, struct buf *err);
+
+/* Record that agent's vade wrap under session ended at ts_ms. It replaces the agent's last. */
+int logdb_wrap_end(sqlite3 *db, const char *agent, const char *session, long long ts_ms,
+                   struct buf *err);
+
+/* Whether any capture carries this session id. Returns 1 or 0, or -1 on error. */
+int logdb_session_seen(sqlite3 *db, const char *session, struct buf *err);
+
+/* Visit each agent's last vade wrap, latest first, and whether it left any capture. */
+typedef void (*wrap_fn)(const char *agent, long long ended_ms, int captured, void *ud);
+int logdb_wraps(sqlite3 *db, wrap_fn fn, void *ud, struct buf *err);
 
 /* Visit each signature the user ran without failing, at any time. */
 typedef void (*user_sig_fn)(const char *coarse, const char *fine, void *ud);

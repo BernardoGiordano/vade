@@ -428,6 +428,59 @@ wait_file "$VADE_HOME/authoring.log" "created    nmap/mirror-tree"
 [ ! -e "$VADE_HOME/claude.ran" ] || fail "a Codex session end ran claude"
 ok
 
+# vade wrap, with scripts that stand in for agents with no hooks. This one reads
+# $SHELL, as OpenCode does, and waits to see its command land before it exits.
+cat > "$VADE_HOME/goose" <<AGENT
+#!/bin/sh
+printf '%s %s %s %s\n' "\$VADE_AGENT" "\$VADE_SHELL" "\$(basename "\$SHELL")" "\$*" > "$VADE_HOME/goose.env"
+"\$SHELL" -c 'pgrep -f vade-cli-no-such-process >/dev/null; exit 0'
+i=0
+while [ \$i -lt 50 ] && ! "$VADE" new --all | grep -q pgrep; do
+    sleep 0.1
+    i=\$((i + 1))
+done
+exit 5
+AGENT
+chmod +x "$VADE_HOME/goose"
+set +e; err=$(SHELL=/bin/sh "$VADE" wrap "$VADE_HOME/goose" --flag word 2>&1); rc=$?; set -e
+expect_eq "$rc" 5 "wrap exits with the agent's status"
+expect_eq "$(cat "$VADE_HOME/goose.env")" "goose /bin/sh vade-sh --flag word" \
+    "wrap sets the agent, the real shell and the shim, and passes the arguments on"
+expect_eq "$err" "" "wrap says nothing when the agent's commands land"
+wait_file "$VADE_HOME/authoring.log" "created    pgrep/mirror-tree"
+expect_not "$("$VADE" new --all)" "pgrep" "the wrapped session's queue is drained"
+
+# This one ignores $SHELL, as Codex or pi do, so its commands never reach the shim.
+printf '#!/bin/sh\n/bin/sh -c "pgrep -x vade-cli-hermit >/dev/null"\nexit 0\n' \
+    > "$VADE_HOME/hermit"
+chmod +x "$VADE_HOME/hermit"
+err=$("$VADE" wrap "$VADE_HOME/hermit" 2>&1)
+expect_has "$err" "vade: captured nothing from hermit" "wrap says when nothing reached the shim"
+expect_has "$("$VADE" doctor || true)" "vade wrap captured nothing from hermit" \
+    "doctor says so later"
+
+# SIGTERM to vade wrap reaches the agent, and vade outlives it to end the session.
+printf '#!/bin/sh\n: > "%s/sleeper.up"\nexec sleep 30\n' "$VADE_HOME" > "$VADE_HOME/sleeper"
+chmod +x "$VADE_HOME/sleeper"
+"$VADE" wrap "$VADE_HOME/sleeper" 2>"$VADE_HOME/sleeper.err" &
+pid=$!
+i=0
+while [ ! -e "$VADE_HOME/sleeper.up" ] && [ $i -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+kill -TERM "$pid"
+set +e; wait "$pid"; rc=$?; set -e
+expect_eq "$rc" 143 "wrap passes SIGTERM on and reports how the agent ended"
+expect_has "$(cat "$VADE_HOME/sleeper.err")" "captured nothing from sleeper" \
+    "wrap outlives SIGTERM and ends the session"
+
+set +e; err=$("$VADE" wrap "$VADE_HOME/claude" 2>&1); rc=$?; set -e
+expect_eq "$rc" 2 "wrap refuses a harness with a row"
+expect_has "$err" "run 'vade setup claude-code'" "wrap points at the row's hooks"
+expect_has "$("$VADE" wrap the tests in parallel 2>&1)" "make/parallel-test" \
+    "wrap and words that name no program is a lookup"
+
 # An unknown harness still exits 0, and says so only in the log.
 set +e; err=$(echo '{}' | "$VADE" hook cursor 2>&1 >/dev/null); rc=$?; set -e
 expect_eq "$rc" 0 "an unknown harness exits 0"

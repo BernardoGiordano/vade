@@ -28,8 +28,8 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
 /*
  * Run argv on this process's own stdin, stdout and stderr, as an editor needs,
  * and wait for it. vade ignores SIGINT and SIGQUIT meanwhile, so they reach
- * only the child. *status is as for proc_run. Returns -1 when argv[0] cannot
- * be started.
+ * only the child, and passes SIGTERM and SIGHUP on, so it outlives the child.
+ * *status is as for proc_run. Returns -1 when argv[0] cannot be started.
  */
 int proc_attach(const char *const *argv, int *status, struct buf *err);
 

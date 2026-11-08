@@ -41,14 +41,65 @@ static int is_shim(const char *path)
     return strcmp(sig_basename(p), "vade-sh") == 0;
 }
 
+static int usable_shell(const char *s)
+{
+    return s[0] == '/' && access(s, X_OK) == 0 && !is_shim(s);
+}
+
 const char *shim_real_shell(void)
 {
     const char *s = getenv("VADE_SHELL");
-    if (s && s[0] == '/' && access(s, X_OK) == 0 && !is_shim(s))
+    if (s && usable_shell(s))
         return s;
     if (access("/bin/bash", X_OK) == 0)
         return "/bin/bash";
     return "/bin/sh";
+}
+
+int shim_path(const char *vade, struct buf *out)
+{
+    const char *slash = strrchr(vade, '/');
+    if (slash) {
+        buf_printf(out, "%.*s/vade-sh", (int)(slash - vade), vade);
+        if (access(out->ptr, X_OK) == 0)
+            return 0;
+        buf_reset(out);
+    }
+    self_path("vade-sh", out);
+    if (strchr(buf_str(out), '/') && access(out->ptr, X_OK) == 0)
+        return 0;
+    buf_reset(out);
+    return -1;
+}
+
+int shim_wrap(const char *shim, const char *agent, const char *session, const char *const *argv,
+              int *status, struct buf *err)
+{
+    static const char *const vars[] = {"SHELL", "VADE_SHELL", "VADE_AGENT", "VADE_SESSION"};
+    char *saved[ARRAY_LEN(vars)];
+    for (size_t k = 0; k < ARRAY_LEN(vars); k++) {
+        const char *v = getenv(vars[k]);
+        saved[k] = v ? xstrdup(v) : NULL;
+    }
+
+    /* The shell this person uses goes on running the commands, unless they named another. */
+    const char *shell = getenv("SHELL"), *real = getenv("VADE_SHELL");
+    if (!(real && *real) && shell && usable_shell(shell))
+        setenv("VADE_SHELL", shell, 1);
+    setenv("SHELL", shim, 1);
+    setenv("VADE_AGENT", agent, 1);
+    setenv("VADE_SESSION", session, 1);
+
+    int rc = proc_attach(argv, status, err);
+
+    for (size_t k = 0; k < ARRAY_LEN(vars); k++) {
+        if (saved[k])
+            setenv(vars[k], saved[k], 1);
+        else
+            unsetenv(vars[k]);
+        free(saved[k]);
+    }
+    return rc;
 }
 
 char **shim_argv(int argc, char *const argv[], const char *shell)

@@ -177,6 +177,98 @@ static void test_capture_async(void)
     test_home_end();
 }
 
+static void test_path(void)
+{
+    const char *home = test_home_begin();
+    char *was = xstrdup(getenv("PATH"));
+    struct buf vade = BUF_INIT, out = BUF_INIT, path = BUF_INIT;
+
+    /* Beside this vade comes first. */
+    chmod(test_file("beside/vade-sh", "#!/bin/sh\n"), 0755);
+    chmod(test_file("onpath/vade-sh", "#!/bin/sh\n"), 0755);
+    buf_printf(&path, "%s/onpath", home);
+    setenv("PATH", path.ptr, 1);
+    buf_printf(&vade, "%s/beside/vade", home);
+    CHECK_INT(shim_path(vade.ptr, &out), 0);
+    CHECK(strstr(out.ptr, "/beside/vade-sh") != NULL);
+
+    /* Then PATH, for a vade with no shim beside it or no known directory. */
+    buf_reset(&out);
+    buf_reset(&vade);
+    buf_printf(&vade, "%s/lonely/vade", home);
+    CHECK_INT(shim_path(vade.ptr, &out), 0);
+    CHECK(strstr(out.ptr, "/onpath/vade-sh") != NULL);
+    buf_reset(&out);
+    CHECK_INT(shim_path("vade", &out), 0);
+    CHECK(strstr(out.ptr, "/onpath/vade-sh") != NULL);
+
+    buf_reset(&out);
+    setenv("PATH", "/nonexistent", 1);
+    CHECK_INT(shim_path(vade.ptr, &out), -1);
+    CHECK_STR(buf_str(&out), "");
+
+    setenv("PATH", was, 1);
+    free(was);
+    buf_free(&vade);
+    buf_free(&out);
+    buf_free(&path);
+    test_home_end();
+}
+
+static void test_wrap(void)
+{
+    test_home_begin();
+    char *was = xstrdup(getenv("SHELL") ? getenv("SHELL") : "/bin/sh");
+    char *agent = xstrdup(test_file("agent", "#!/bin/sh\n"
+                                             "printf '%s|%s|%s|%s' \"$SHELL\" \"$VADE_SHELL\" "
+                                             "\"$VADE_AGENT\" \"$VADE_SESSION\" > seen\n"
+                                             "exit 3\n"));
+    chmod(agent, 0755);
+    const char *argv[] = {agent, NULL};
+    struct buf err = BUF_INIT;
+    int status = -1;
+
+    /* The shell this person uses goes on running commands, and nothing outlives the run. */
+    setenv("SHELL", "/bin/sh", 1);
+    CHECK_INT(shim_wrap("/x/vade-sh", "aider", "s1", argv, &status, &err), 0);
+    CHECK_INT(status, 3);
+    char *seen = test_slurp("seen");
+    CHECK_STR(seen, "/x/vade-sh|/bin/sh|aider|s1");
+    free(seen);
+    CHECK_STR(getenv("SHELL"), "/bin/sh");
+    CHECK(getenv("VADE_SHELL") == NULL);
+    CHECK(getenv("VADE_AGENT") == NULL);
+    CHECK(getenv("VADE_SESSION") == NULL);
+
+    /* A shell someone named stays, and what the variables held comes back. */
+    setenv("VADE_SHELL", "/bin/bash", 1);
+    setenv("VADE_AGENT", "outer", 1);
+    CHECK_INT(shim_wrap("/x/vade-sh", "aider", "s2", argv, &status, &err), 0);
+    seen = test_slurp("seen");
+    CHECK_STR(seen, "/x/vade-sh|/bin/bash|aider|s2");
+    free(seen);
+    CHECK_STR(getenv("VADE_SHELL"), "/bin/bash");
+    CHECK_STR(getenv("VADE_AGENT"), "outer");
+    unsetenv("VADE_SHELL");
+    unsetenv("VADE_AGENT");
+
+    /* A $SHELL that is the shim already, as in a nested wrap, is no real shell. */
+    const char *shim = test_file("vade-sh", "#!/bin/sh\n");
+    chmod(shim, 0755);
+    setenv("SHELL", shim, 1);
+    CHECK_INT(shim_wrap("/x/vade-sh", "aider", "s3", argv, &status, &err), 0);
+    seen = test_slurp("seen");
+    CHECK_STR(seen, "/x/vade-sh||aider|s3");
+    free(seen);
+    CHECK_STR(buf_str(&err), "");
+
+    setenv("SHELL", was, 1);
+    free(was);
+    free(agent);
+    buf_free(&err);
+    test_home_end();
+}
+
 void suite_shim(void)
 {
     RUN(test_script);
@@ -184,4 +276,6 @@ void suite_shim(void)
     RUN(test_argv);
     RUN(test_capture_inline);
     RUN(test_capture_async);
+    RUN(test_path);
+    RUN(test_wrap);
 }

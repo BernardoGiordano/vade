@@ -21,6 +21,7 @@
 #define NOTES_MAX    8
 #define ERRORS_SHOWN 3
 #define ERROR_DAYS   7
+#define WRAP_DAYS    7
 
 /* Report ------------------------------------------------------------------- */
 
@@ -357,8 +358,8 @@ static void nothing_captures(struct report *r)
         more(r, "vade looks for %s in %s", h->label, home.ptr);
         buf_free(&home);
     }
-    more(r, "run 'vade shell-init zsh|bash' to log what you type, or point an agent's shell at "
-            "vade-sh");
+    more(r, "run 'vade shell-init zsh|bash' to log what you type, or start an agent with "
+            "'vade wrap <agent>'");
 }
 
 static sqlite3 *json_db(void)
@@ -421,11 +422,29 @@ static void agent_line(const char *agent, long long count, long long last_ms, vo
     a->n++;
 }
 
-static void check_captures(struct report *r, const char *home, int disabled)
+struct wraps {
+    struct report *r;
+    long long since;
+};
+
+/* A recent vade wrap that left no capture. The agent's next run replaces it. */
+static void wrap_line(const char *agent, long long ended_ms, int captured, void *ud)
+{
+    struct wraps *wraps = ud;
+    char when[32];
+    if (captured || ended_ms < wraps->since)
+        return;
+    format_time(ended_ms, when, sizeof when);
+    say(wraps->r, DOCTOR_WARN, "captures", "vade wrap captured nothing from %s on %s", agent, when);
+    more(wraps->r, "if it ran commands, it does not read $SHELL, so vade wrap cannot see them");
+}
+
+static void check_captures(struct report *r, const char *home, int disabled, long long now)
 {
     struct buf path = BUF_INIT, e = BUF_INIT;
     sqlite3 *db = NULL;
     struct agents a = {r, 0};
+    struct wraps wraps = {r, now - WRAP_DAYS * 86400000LL};
     buf_printf(&path, "%s/log.db", home);
     if (disabled)
         say(r, DOCTOR_WARN, "captures",
@@ -437,6 +456,10 @@ static void check_captures(struct report *r, const char *home, int disabled)
         say(r, DOCTOR_FAIL, "captures", "%s: %s", path.ptr, e.ptr);
     else if (a.n == 0)
         say(r, DOCTOR_WARN, "captures", "%s holds no captures yet", path.ptr);
+
+    /* A log no newer vade has written to has no wraps table, which reads as none. */
+    if (db)
+        logdb_wraps(db, wrap_line, &wraps, &e);
     sqlite3_close(db);
     buf_free(&path);
     buf_free(&e);
@@ -705,7 +728,7 @@ enum doctor_level doctor_run(const struct doctor_env *env, struct term *out)
     if (vade_home(&home) != 0) {
         say(&r, DOCTOR_FAIL, "captures", "neither VADE_HOME nor HOME is set");
     } else {
-        check_captures(&r, home.ptr, env->disabled);
+        check_captures(&r, home.ptr, env->disabled, env->now_ms);
         check_base(&r, env->cwd);
         check_config(&r);
         check_resume(&r, env);

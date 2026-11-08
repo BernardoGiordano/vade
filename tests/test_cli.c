@@ -10,6 +10,7 @@
 #include "quiz.h"
 #include "sig.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -736,6 +737,162 @@ static char *wait_file(const char *path, const char *needle)
     return text;
 }
 
+/* A script that stands in for a program, executable, in the fixture home. */
+static void script(const char *rel, const char *text)
+{
+    chmod(test_file(rel, text), 0755);
+}
+
+/* vade wrap, from a vade whose vade-sh is the fixture's. */
+#define WRAP(vade, ...) cli(NULL, (const char *const[]){vade, "wrap", __VA_ARGS__, NULL})
+
+static void test_wrap(void)
+{
+    const char *home = test_home_begin();
+    char *path_was = xstrdup(getenv("PATH"));
+    char *shell_was = xstrdup(getenv("SHELL") ? getenv("SHELL") : "/bin/sh");
+    struct buf vade = BUF_INIT, lonely = BUF_INIT, path = BUF_INIT;
+    buf_printf(&vade, "%s/bin/vade", home);
+    buf_printf(&lonely, "%s/elsewhere/vade", home);
+    buf_printf(&path, "%s/bin:/usr/bin:/bin", home);
+    setenv("PATH", path.ptr, 1);
+    setenv("SHELL", "/bin/sh", 1);
+    script("bin/vade-sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+    script("bin/goose", "#!/bin/sh\nprintf '%s %s' \"$VADE_AGENT\" \"$*\" > seen\nexit 7\n");
+
+    static const char *const bad[][3] = {
+        {"--agent", NULL},
+        {"--bogus", "goose", NULL},
+        {"--agent", "", "goose"},
+        {"--", NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        struct result r = WRAP(vade.ptr, bad[k][0], bad[k][1], bad[k][2]);
+        CHECK_INT(r.rc, 2);
+        CHECK(strstr(r.err, "usage: vade wrap [--agent NAME] <program>") != NULL);
+        result_free(&r);
+    }
+    struct result r = cli(NULL, (const char *const[]){vade.ptr, "wrap", NULL});
+    CHECK_INT(r.rc, 2);
+    result_free(&r);
+    r = WRAP(vade.ptr, "--help");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "--agent NAME") != NULL);
+    result_free(&r);
+
+    /* An agent with a row captures through its hooks, so a wrap would log it twice. */
+    test_file("config.toml", "codex = \"/opt/my-codex\"\n");
+    static const struct {
+        const char *args[3];
+        const char *want;
+    } refused[] = {
+        {{"--", "claude", NULL},
+         "Claude Code reports through its hooks; run 'vade setup "
+         "claude-code'"},
+        {{"--agent", "pi", "goose"}, "vade setup pi"},
+        {{"--", "my-codex", NULL}, "vade setup codex"},
+        {{"--agent", "user", "goose"}, "the agent name user means the commands you type"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(refused); k++) {
+        r = WRAP(vade.ptr, refused[k].args[0], refused[k].args[1], refused[k].args[2]);
+        CHECK_INT(r.rc, 2);
+        CHECK(strstr(r.err, refused[k].want) != NULL);
+        result_free(&r);
+    }
+    unlink("config.toml");
+    CHECK(access("seen", F_OK) != 0);
+
+    /* No shim means nothing could capture, so the agent does not start. */
+    setenv("PATH", "/nonexistent", 1);
+    r = WRAP(lonely.ptr, "--", "goose");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "no vade-sh beside ") != NULL);
+    result_free(&r);
+    setenv("PATH", path.ptr, 1);
+    CHECK(access("seen", F_OK) != 0);
+
+    r = WRAP(vade.ptr, "--", "vade-test-no-such-program");
+    CHECK_INT(r.rc, 127);
+    result_free(&r);
+
+    /* The first word must be a program; anything else is a lookup, and starts nothing. */
+    r = CLI(NULL, "wrap", "the", "tests");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "vade init") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "wrap", "bin");
+    CHECK(strstr(r.err, "usage:") == NULL);
+    CHECK(strstr(r.err, "vade init") != NULL);
+    result_free(&r);
+
+    setenv("VADE_DISABLE", "1", 1);
+    r = WRAP(vade.ptr, "--agent", "gander", "--", "goose", "quiet");
+    CHECK_INT(r.rc, 7);
+    CHECK_STR(r.err, "");
+    char *seen = test_slurp("seen");
+    CHECK_STR(seen, "gander quiet");
+    free(seen);
+    CHECK_INT(count("SELECT COUNT(*) FROM wraps"), 0);
+    unsetenv("VADE_DISABLE");
+
+    /* The agent's arguments and status pass through, and nothing reaching vade-sh is reported. */
+    r = WRAP(vade.ptr, "goose", "now", "--fast");
+    CHECK_INT(r.rc, 7);
+    CHECK_STR(r.out, "");
+    CHECK(strstr(r.err, "vade: captured nothing from goose; if it ran commands, it does not read "
+                        "$SHELL") != NULL);
+    result_free(&r);
+    seen = test_slurp("seen");
+    CHECK_STR(seen, "goose now --fast");
+    free(seen);
+    CHECK(getenv("VADE_AGENT") == NULL);
+    CHECK_STR(getenv("SHELL"), "/bin/sh");
+    CHECK_INT(
+        count("SELECT COUNT(*) FROM wraps WHERE agent = 'goose' AND session_id LIKE 'wrap-%'"), 1);
+    char *log = wait_file("authoring.log", "vade: no knowledge base yet");
+    CHECK(log && strstr(log, " session wrap-"));
+    free(log);
+
+    /* The worker's own door, which vade wrap uses. */
+    r = CLI("", "hook", "wrap", "--session", "w1", "--cwd", home);
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.err, "");
+    result_free(&r);
+    log = wait_file("authoring.log", " session w1\nvade: no knowledge base yet");
+    CHECK(log && strstr(log, " session w1\n"));
+    free(log);
+    test_home_end();
+
+    /* A log that cannot open costs the agent nothing, and doctor finds it in errors.log. */
+    home = test_home_begin();
+    buf_reset(&vade);
+    buf_reset(&path);
+    buf_printf(&vade, "%s/bin/vade", home);
+    buf_printf(&path, "%s/bin:/usr/bin:/bin", home);
+    setenv("PATH", path.ptr, 1);
+    script("bin/vade-sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+    script("bin/goose", "#!/bin/sh\nexit 7\n");
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    mkdir("log.db", 0700);
+    r = WRAP(vade.ptr, "goose");
+    CHECK_INT(r.rc, 7);
+    CHECK(strstr(r.err, "captured nothing") == NULL);
+    result_free(&r);
+    log = wait_file("errors.log", "vade hook wrap: session-end authoring failed");
+    CHECK(log && strstr(log, "vade hook wrap: session-end authoring failed"));
+    CHECK(log && strstr(log, "vade wrap: "));
+    free(log);
+
+    setenv("PATH", path_was, 1);
+    setenv("SHELL", shell_was, 1);
+    free(path_was);
+    free(shell_was);
+    buf_free(&vade);
+    buf_free(&lonely);
+    buf_free(&path);
+    test_home_end();
+}
+
 static void test_hook(void)
 {
     test_home_begin();
@@ -745,6 +902,9 @@ static void test_hook(void)
         {"hook", "claude-code", "--exit-code", "1"},
         {"hook", "shell", "--exit-code", "x"},
         {"hook", "shell", "--no-agent", NULL},
+        {"hook", "wrap", NULL},
+        {"hook", "wrap", "--session", "../x"},
+        {"hook", "wrap", "--exit-code", "1"},
     };
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         struct result r = cli(
@@ -2098,9 +2258,9 @@ static void test_completion_command(void)
     CHECK(strstr(r.out, "help)\n    printf '%s\\n' --all\n") != NULL);
     CHECK(strstr(r.out, " __complete commands\n") != NULL);
     CHECK(strstr(r.out, "--full)\n") != NULL);
-    CHECK(
-        strstr(r.out, "hook)\n    printf '%s\\n' shell --no-agent --exit-code --cwd --session\n") !=
-        NULL);
+    CHECK(strstr(r.out,
+                 "hook)\n    printf '%s\\n' shell wrap --no-agent --exit-code --cwd --session\n") !=
+          NULL);
     CHECK(strstr(r.out, " __complete harnesses\n") != NULL);
     result_free(&r);
     test_home_end();
@@ -2514,6 +2674,10 @@ static int form_argv(const struct cli_command *c, const char *form, size_t n,
         int group = form[k] == '[';
         const char *end = group ? memchr(form + k, ']', n - k) : NULL;
         size_t len = group && end ? (size_t)(end - form - k) + 1 : strcspn(form + k, " ");
+
+        /* An option the form requires reads with what it takes: --session ID. */
+        if (!group && form[k] == '-' && k + len < n && isupper((unsigned char)form[k + len + 1]))
+            len += 1 + strcspn(form + k + len + 1, " ");
         if (len > n - k)
             len = n - k;
         char *el = xstrndup(form + k + group, len - 2 * (size_t)group);
@@ -2553,6 +2717,8 @@ static int form_argv(const struct cli_command *c, const char *form, size_t n,
                     strlist_push(argv, strcmp(f->arg, "N") == 0 ? "1" : "x");
             } else if (!group) {
                 strlist_push(argv, alt);
+                if (arg)
+                    strlist_push(argv, "x");
             }
             alt = bar ? bar + 3 : NULL;
         }
@@ -2632,6 +2798,7 @@ void suite_cli(void)
     RUN(test_examples);
     RUN(test_error_paths);
     RUN(test_hook);
+    RUN(test_wrap);
     RUN(test_shell_init_setup);
     RUN(test_setup);
     RUN(test_setup_codex);

@@ -192,11 +192,33 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
     return rc;
 }
 
+/* The child of proc_attach, while it runs. */
+static volatile sig_atomic_t attached_pid;
+
+static void pass_on(int sig)
+{
+    if (attached_pid > 0)
+        kill((pid_t)attached_pid, sig);
+}
+
+/* Send sig on to the attached child. A signal ignored on the way in stays ignored, as nohup asks.
+ */
+static void pass_on_install(int sig, struct sigaction *old)
+{
+    sigaction(sig, NULL, old);
+    if (old->sa_handler == SIG_IGN)
+        return;
+    struct sigaction pass;
+    memset(&pass, 0, sizeof pass);
+    pass.sa_handler = pass_on;
+    sigaction(sig, &pass, NULL);
+}
+
 int proc_attach(const char *const *argv, int *status, struct buf *err)
 {
-    struct sigaction ign, old_int, old_quit;
+    struct sigaction ign, old_int, old_quit, old_term, old_hup;
     posix_spawnattr_t attr;
-    sigset_t dfl;
+    sigset_t dfl, passed, before;
     pid_t pid = -1, waited;
     int ws = 0;
     *status = -1;
@@ -210,11 +232,23 @@ int proc_attach(const char *const *argv, int *status, struct buf *err)
     sigaddset(&dfl, SIGINT);
     sigaddset(&dfl, SIGQUIT);
     sigaddset(&dfl, SIGPIPE);
+    pass_on_install(SIGTERM, &old_term);
+    pass_on_install(SIGHUP, &old_hup);
+
+    /* These wait until the child's pid is known, and the child starts with the old mask. */
+    sigemptyset(&passed);
+    sigaddset(&passed, SIGTERM);
+    sigaddset(&passed, SIGHUP);
+    sigprocmask(SIG_BLOCK, &passed, &before);
     posix_spawnattr_init(&attr);
     posix_spawnattr_setsigdefault(&attr, &dfl);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    posix_spawnattr_setsigmask(&attr, &before);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
     int rc = posix_spawnp(&pid, argv[0], NULL, &attr, spawn_argv(argv), environ);
     posix_spawnattr_destroy(&attr);
+    if (rc == 0)
+        attached_pid = pid;
+    sigprocmask(SIG_SETMASK, &before, NULL);
     if (rc != 0) {
         buf_printf(err, "cannot run %s: %s", argv[0], strerror(rc));
     } else {
@@ -225,8 +259,11 @@ int proc_attach(const char *const *argv, int *status, struct buf *err)
         else
             *status = WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws);
     }
+    attached_pid = 0;
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGQUIT, &old_quit, NULL);
+    sigaction(SIGTERM, &old_term, NULL);
+    sigaction(SIGHUP, &old_hup, NULL);
     return rc == 0 ? 0 : -1;
 }
 

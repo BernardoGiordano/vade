@@ -5,6 +5,7 @@
 #include "harness.h"
 #include "install.h"
 #include "kb.h"
+#include "logdb.h"
 
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -380,6 +381,52 @@ static void test_captures(void)
     test_home_end();
 }
 
+/* A wrapped agent that never reached vade-sh, in a fixture home. */
+static void test_wrap_captured_nothing(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    int stored = 0;
+    fixture_begin(&f);
+    all_three(&f, "claude/settings.json", VADE_HOOK);
+    healthy();
+
+    CHECK_INT(capture_open(&db, &e), 0);
+    CHECK_INT(logdb_wrap_end(db, "aider", "w1", NOW_MS - DAY_MS, &e), 0);
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_WARN);
+    CHECK(strstr(out, "warn  captures  vade wrap captured nothing from aider on 2025-11-05 14:00\n"
+                      "                if it ran commands, it does not read $SHELL") != NULL);
+    free(out);
+
+    /* A capture in that session clears it, because the agent does read $SHELL. */
+    char cmd[] = "jq .a", agent[] = "aider", session[] = "w1";
+    struct capture c = {cmd, NULL, agent, session, NOW_MS - DAY_MS, 1, 0};
+    CHECK_INT(capture_store(db, &c, &stored, &e), 0);
+    out = run(&f, &lv);
+    CHECK(strstr(out, "vade wrap captured nothing") == NULL);
+    free(out);
+
+    /* So does time: a wrap from over a week ago says nothing about today. */
+    CHECK_INT(logdb_wrap_end(db, "goose", "w2", NOW_MS - 8 * DAY_MS, &e), 0);
+    out = run(&f, &lv);
+    CHECK(strstr(out, "goose") == NULL);
+    free(out);
+
+    /* A log no newer vade has written to has no such table, and that is no finding. */
+    sqlite3_exec(db, "DROP TABLE wraps", NULL, NULL, NULL);
+    out = run(&f, &lv);
+    CHECK(lv != DOCTOR_FAIL);
+    CHECK(strstr(out, "wraps") == NULL);
+    free(out);
+
+    sqlite3_close(db);
+    buf_free(&e);
+    test_home_end();
+}
+
 static void test_base_config(void)
 {
     struct fixture f;
@@ -647,7 +694,7 @@ static void test_harnesses(void)
          DOCTOR_FAIL,
          {"fail  settings  no agent vade can hook is on this machine, and nothing has been "
           "captured\n",
-          "vade looks for Claude Code in ", "vade-sh\n"},
+          "vade looks for Claude Code in ", "'vade wrap <agent>'\n"},
          "setup claude-code"},
 
         /* A found harness with no hooks fails only when nothing else captures. */
@@ -1079,6 +1126,7 @@ void suite_doctor(void)
     RUN(test_opencode_home);
     RUN(test_settings_alone);
     RUN(test_captures);
+    RUN(test_wrap_captured_nothing);
     RUN(test_base_config);
     RUN(test_resume);
     RUN(test_session);
