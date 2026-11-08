@@ -497,9 +497,10 @@ static void test_queue_marks(void)
     buf_free(&err);
 }
 
-static char *swap_secret(const char *text, void *ud)
+static char *swap_secret(const char *text, int command, void *ud)
 {
     struct buf b = BUF_INIT;
+    (void)command;
     (void)ud;
     if (!strstr(text, "hunter2"))
         return NULL;
@@ -533,13 +534,21 @@ static void test_rewrite(void)
     CHECK_INT(logdb_open(path.ptr, &db, &err), 0);
     insert(db, 1, "echo hunter2");
     insert(db, 2, "ls -la");
+    insert_as(db, 3, "make", "s-hunter2", "/src/hunter2-api", 0);
+    CHECK_INT(logdb_wrap_end(db, "hunter2-agent", "s-hunter2", 4, &err), 0);
     digest_picks_add(&in, "echo/x", "echo", "echo hunter2", 1);
     CHECK_INT(logdb_digest_store(db, "2026-W45", &in, &err), 0);
     CHECK(file_holds(path.ptr, "hunter2") || file_holds(wal.ptr, "hunter2"));
 
     CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), 0);
-    CHECK_INT(changed, 3);
+    CHECK_INT(changed, 7);
     CHECK_INT(count(db, "SELECT count(*) FROM captures WHERE command = 'echo <redacted>'"), 1);
+    CHECK_INT(count(db, "SELECT count(*) FROM captures WHERE cwd = '/src/<redacted>-api'"
+                        " AND session_id = 's-<redacted>'"),
+              1);
+    CHECK_INT(count(db, "SELECT count(*) FROM wraps WHERE agent = '<redacted>-agent'"
+                        " AND session_id = 's-<redacted>'"),
+              1);
     CHECK_INT(count(db, "SELECT count(*) FROM invocations WHERE argv = 'echo <redacted>'"), 1);
     CHECK_INT(count(db, "SELECT count(*) FROM digest_picks WHERE example = 'echo <redacted>'"), 1);
     CHECK_INT(count(db, "SELECT count(*) FROM captures WHERE command = 'ls -la'"), 1);
@@ -547,6 +556,15 @@ static void test_rewrite(void)
     CHECK(!file_holds(wal.ptr, "hunter2"));
     CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), 0);
     CHECK_INT(changed, 0);
+
+    /* A text column redact does not know could keep a value, so the log is refused whole. */
+    insert(db, 5, "echo hunter2");
+    sqlite3_exec(db, "ALTER TABLE quiz ADD COLUMN note TEXT", NULL, NULL, NULL);
+    CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), -1);
+    CHECK_STR(buf_str(&err), "quiz.note holds text this vade cannot redact; nothing was rewritten");
+    CHECK_INT(count(db, "SELECT count(*) FROM captures WHERE command = 'echo hunter2'"), 1);
+    sqlite3_exec(db, "ALTER TABLE quiz DROP COLUMN note", NULL, NULL, NULL);
+    buf_reset(&err);
 
     sqlite3_exec(db, "DROP TABLE digest_picks", NULL, NULL, NULL);
     CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), -1);

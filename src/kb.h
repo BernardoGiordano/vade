@@ -49,7 +49,10 @@ int kb_scan(const char *root, struct kb *kb, struct buf *warn, struct buf *err);
 int kb_reindex(struct kb *kb, struct buf *warn, struct buf *err);
 
 void kb_index_text(const struct kb *kb, struct buf *out);
-int kb_index_parse(const char *text, struct kb *kb, struct buf *err);
+
+/* Replace kb's entries with index.tsv's rows. A row whose id is not valid is described in warn
+   and skipped. */
+int kb_index_parse(const char *text, struct kb *kb, struct buf *warn, struct buf *err);
 
 /* The entry with this id in kb, or NULL. */
 const struct entry *kb_get(const struct kb *kb, const char *id);
@@ -58,7 +61,8 @@ int kb_read_entry(const struct kb *kb, const char *id, struct entry *e, struct b
 int kb_write_entry(const struct kb *kb, const struct entry *e, struct buf *err);
 void kb_entry_path(const struct kb *kb, const char *id, struct buf *path);
 
-/* Commit paths, relative to root, when root is inside a git work tree. */
+/* Commit paths, relative to root, when root is inside a git work tree. Outside one, return 0
+   with *committed 0. A git that cannot run is an error, never taken for no repository. */
 int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const char *msg,
               int *committed, struct buf *err);
 

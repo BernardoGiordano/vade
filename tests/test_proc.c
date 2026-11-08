@@ -127,6 +127,33 @@ static void test_attach(void)
     buf_free(&err);
 }
 
+/* A caller that ignores SIGCHLD still gets each child's status, and keeps its own disposition. */
+static void test_ignored_sigchld(void)
+{
+    struct sigaction ign, was, now;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGCHLD, &ign, &was);
+
+    struct run r = run("exit 3", NULL, 10);
+    CHECK_INT(r.rc, 0);
+    CHECK_INT(r.status, 3);
+    CHECK_STR(r.err, "");
+    run_free(&r);
+
+    struct buf err = BUF_INIT;
+    int status = -1;
+    CHECK_INT(proc_attach((const char *const[]){"/bin/sh", "-c", "exit 4", NULL}, &status, &err),
+              0);
+    CHECK_INT(status, 4);
+    CHECK_STR(buf_str(&err), "");
+    buf_free(&err);
+
+    sigaction(SIGCHLD, NULL, &now);
+    CHECK(now.sa_handler == SIG_IGN);
+    sigaction(SIGCHLD, &was, NULL);
+}
+
 /* SIGTERM and SIGHUP reach the child through vade, which outlives it. */
 static void test_attach_signals(void)
 {
@@ -318,6 +345,7 @@ void suite_proc(void)
     RUN(test_errors);
     RUN(test_attach);
     RUN(test_attach_signals);
+    RUN(test_ignored_sigchld);
     RUN(test_detach);
     RUN(test_detach_errors);
     RUN(test_worker_input);

@@ -2196,7 +2196,7 @@ static void test_redact_command(void)
 
     r = CLI("hunter2xyz\n", "redact", "--value");
     CHECK_INT(r.rc, 0);
-    CHECK_STR(r.out, "log.db     4 stored commands rewritten\n"
+    CHECK_STR(r.out, "log.db     4 stored fields rewritten\n"
                      "logs       1 file rewritten\n"
                      "global     1 entry rewritten and committed\n");
     CHECK(strstr(r.err, "still holds the value, and vade does not rewrite history") != NULL);

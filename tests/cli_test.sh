@@ -88,7 +88,7 @@ echo '{"command": "echo hunter2 | sudo -S ls && echo plainvalue42"}' | "$VADE" c
 expect_has "$("$VADE" sig 'echo hunter2 | sudo -S ls')" "echo <redacted> | sudo -S ls" \
     "what feeds sudo -S is redacted"
 out=$(printf 'plainvalue42\n' | "$VADE" redact --value)
-expect_has "$out" "log.db     2 stored commands rewritten" "redact rewrites the log"
+expect_has "$out" "log.db     2 stored fields rewritten" "redact rewrites the log"
 if grep -q plainvalue42 "$VADE_HOME"/log.db*; then fail "redacted value stayed on disk"; fi
 ok
 

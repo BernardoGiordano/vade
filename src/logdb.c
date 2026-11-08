@@ -62,6 +62,49 @@ static const char schema[] =
     "  ended      INTEGER NOT NULL" /* Unix milliseconds */
     ") STRICT, WITHOUT ROWID;";
 
+/*
+ * Every TEXT column of the schema, and what vade redact does with it. A command is rewritten
+ * under today's rules and the values; plain text under the values alone. A signature, an
+ * entry id and a week keep no value, so they stay. logdb_rewrite refuses a log with a TEXT
+ * column missing here.
+ */
+enum stored { STORED_COMMAND, STORED_PLAIN, STORED_KEPT };
+
+static const struct {
+    const char *table;
+    const char *column;
+    enum stored kind;
+    const char *select; /* two key columns, then the text */
+    const char *update; /* ?1 and ?2 the key, ?3 the text */
+} stored[] = {
+    {"captures", "agent", STORED_PLAIN, "SELECT id, 0, agent FROM captures",
+     "UPDATE captures SET agent = ?3 WHERE id = ?1"},
+    {"captures", "session_id", STORED_PLAIN, "SELECT id, 0, session_id FROM captures",
+     "UPDATE captures SET session_id = ?3 WHERE id = ?1"},
+    {"captures", "cwd", STORED_PLAIN, "SELECT id, 0, cwd FROM captures",
+     "UPDATE captures SET cwd = ?3 WHERE id = ?1"},
+    {"captures", "command", STORED_COMMAND, "SELECT id, 0, command FROM captures",
+     "UPDATE captures SET command = ?3 WHERE id = ?1"},
+    {"invocations", "tool", STORED_KEPT, NULL, NULL},
+    {"invocations", "coarse", STORED_KEPT, NULL, NULL},
+    {"invocations", "fine", STORED_KEPT, NULL, NULL},
+    {"invocations", "argv", STORED_COMMAND, "SELECT capture_id, seq, argv FROM invocations",
+     "UPDATE invocations SET argv = ?3 WHERE capture_id = ?1 AND seq = ?2"},
+    {"opened", "id", STORED_KEPT, NULL, NULL},
+    {"quiz", "id", STORED_KEPT, NULL, NULL},
+    {"digests", "week", STORED_KEPT, NULL, NULL},
+    {"digest_picks", "week", STORED_KEPT, NULL, NULL},
+    {"digest_picks", "id", STORED_KEPT, NULL, NULL},
+    {"digest_picks", "fine", STORED_KEPT, NULL, NULL},
+    {"digest_picks", "example", STORED_COMMAND, "SELECT week, pos, example FROM digest_picks",
+     "UPDATE digest_picks SET example = ?3 WHERE week = ?1 AND pos = ?2"},
+    {"queue_marks", "sig", STORED_KEPT, NULL, NULL},
+    {"wraps", "agent", STORED_PLAIN, "SELECT agent, 0, agent FROM wraps",
+     "UPDATE wraps SET agent = ?3 WHERE agent = ?1"},
+    {"wraps", "session_id", STORED_PLAIN, "SELECT agent, 0, session_id FROM wraps",
+     "UPDATE wraps SET session_id = ?3 WHERE agent = ?1"},
+};
+
 /* What the queue leaves out, filled by logdb_documented. Temporary, so a read-only log has it too.
  */
 static const char documented_sql[] =
@@ -732,18 +775,6 @@ int logdb_quiz_last(sqlite3 *db, const char *id, long long *ts_ms, int *streak, 
 
 /* Rewriting what is stored ------------------------------------------------ */
 
-/* Each table that stores command text: select two key columns and the text, update by them. */
-static const struct {
-    const char *select;
-    const char *update; /* ?1 and ?2 the key, ?3 the text */
-} stored_text[] = {
-    {"SELECT id, 0, command FROM captures", "UPDATE captures SET command = ?3 WHERE id = ?1"},
-    {"SELECT capture_id, seq, argv FROM invocations",
-     "UPDATE invocations SET argv = ?3 WHERE capture_id = ?1 AND seq = ?2"},
-    {"SELECT week, pos, example FROM digest_picks",
-     "UPDATE digest_picks SET example = ?3 WHERE week = ?1 AND pos = ?2"},
-};
-
 struct rewrite {
     sqlite3_value *a;
     sqlite3_value *b;
@@ -757,8 +788,8 @@ static int rewrite_table(sqlite3 *db, size_t t, logdb_rewrite_fn fn, void *ud, l
     struct rewrite *v = NULL;
     size_t n = 0, cap = 0;
     int rc = -1, step = SQLITE_DONE;
-    if (sqlite3_prepare_v2(db, stored_text[t].select, -1, &sel, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(db, stored_text[t].update, -1, &upd, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, stored[t].select, -1, &sel, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, stored[t].update, -1, &upd, NULL) != SQLITE_OK) {
         fail(db, err, "prepare rewrite");
         goto done;
     }
@@ -766,7 +797,7 @@ static int rewrite_table(sqlite3 *db, size_t t, logdb_rewrite_fn fn, void *ud, l
     /* Read everything first, so no update runs under the open read. */
     while ((step = sqlite3_step(sel)) == SQLITE_ROW) {
         const char *text = (const char *)sqlite3_column_text(sel, 2);
-        char *next = text ? fn(text, ud) : NULL;
+        char *next = text ? fn(text, stored[t].kind == STORED_COMMAND, ud) : NULL;
         if (!next)
             continue;
         struct rewrite r = {sqlite3_value_dup(sqlite3_column_value(sel, 0)),
@@ -776,7 +807,7 @@ static int rewrite_table(sqlite3 *db, size_t t, logdb_rewrite_fn fn, void *ud, l
         VEC_PUSH(v, n, cap, r);
     }
     if (step != SQLITE_DONE) {
-        fail(db, err, "read stored commands");
+        fail(db, err, "read stored text");
         goto done;
     }
     for (size_t k = 0; k < n; k++) {
@@ -785,7 +816,7 @@ static int rewrite_table(sqlite3 *db, size_t t, logdb_rewrite_fn fn, void *ud, l
         sqlite3_bind_value(upd, 2, v[k].b);
         sqlite3_bind_text(upd, 3, v[k].text, -1, SQLITE_STATIC);
         if (sqlite3_step(upd) != SQLITE_DONE) {
-            fail(db, err, "rewrite a stored command");
+            fail(db, err, "rewrite stored text");
             goto done;
         }
     }
@@ -803,12 +834,47 @@ done:
     return rc;
 }
 
+/* Whether every TEXT column of the log has a row in stored, so redact can leave none behind. */
+static int stored_covers(sqlite3 *db, struct buf *err)
+{
+    static const char sql[] = "SELECT m.name, p.name FROM sqlite_schema AS m,"
+                              " pragma_table_info(m.name) AS p"
+                              " WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+                              " AND p.type = 'TEXT'";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare schema check");
+    int rc = 0, step = SQLITE_DONE;
+    while (rc == 0 && (step = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *table = col(st, 0), *column = col(st, 1);
+        size_t k = 0;
+        while (k < ARRAY_LEN(stored) &&
+               (strcmp(stored[k].table, table) != 0 || strcmp(stored[k].column, column) != 0))
+            k++;
+        if (k == ARRAY_LEN(stored)) {
+            buf_printf(err, "%s.%s holds text this vade cannot redact; nothing was rewritten",
+                       table, column);
+            rc = -1;
+        }
+    }
+    if (rc == 0 && step != SQLITE_DONE)
+        rc = fail(db, err, "read the schema");
+    sqlite3_finalize(st);
+    return rc;
+}
+
 int logdb_rewrite(sqlite3 *db, logdb_rewrite_fn fn, void *ud, long long *changed, struct buf *err)
 {
     *changed = 0;
     if (exec(db, "PRAGMA secure_delete = ON; BEGIN IMMEDIATE", err) != 0)
         return -1;
-    for (size_t t = 0; t < ARRAY_LEN(stored_text); t++) {
+    if (stored_covers(db, err) != 0) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    for (size_t t = 0; t < ARRAY_LEN(stored); t++) {
+        if (stored[t].kind == STORED_KEPT)
+            continue;
         if (rewrite_table(db, t, fn, ud, changed, err) != 0) {
             sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
             return -1;

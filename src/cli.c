@@ -1540,16 +1540,22 @@ static int read_values(FILE *in, struct term *err, struct strlist *values)
     return rc;
 }
 
-/* A stored command with the values taken out and today's rules applied, or NULL when it stays. */
-static char *redact_stored(const char *text, void *ud)
+/* Stored text with the values taken out, and a command under today's rules too, or NULL when it
+   stays. */
+static char *redact_stored(const char *text, int command, void *ud)
 {
     const struct strlist *values = ud;
     struct buf cur = BUF_INIT;
-    struct analysis a;
+    char *r;
     buf_replace_all(text, values, REDACTED, &cur);
-    analyze(cur.ptr, &a);
-    char *r = xstrdup(a.redacted ? a.redacted : REDACTED);
-    analysis_free(&a);
+    if (command) {
+        struct analysis a;
+        analyze(cur.ptr, &a);
+        r = xstrdup(a.redacted ? a.redacted : REDACTED);
+        analysis_free(&a);
+    } else {
+        r = xstrdup(buf_str(&cur));
+    }
     buf_free(&cur);
     if (strcmp(r, text) == 0) {
         free(r);
@@ -1671,7 +1677,7 @@ static int cmd_redact(int argc, char *const argv[], FILE *in, struct term *out, 
         term_say(err, "log.db: %s", buf_str(&e));
         rc = 1;
     } else {
-        redact_report("log.db", rows, "stored command", "stored commands", "", out);
+        redact_report("log.db", rows, "stored field", "stored fields", "", out);
     }
     sqlite3_close(db);
     int logs = redact_logs(&values, err);

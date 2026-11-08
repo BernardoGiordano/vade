@@ -48,7 +48,7 @@ enum harness_promise {
 #define HARNESS_RESUME_WORDS  12
 
 /* The binary, the recipe's words and the NULL after them. */
-#define HARNESS_RESUME_ARGV (HARNESS_RESUME_WORDS + 1)
+#define HARNESS_RESUME_ARGV (1 + HARNESS_RESUME_WORDS + 1)
 
 /* A source is a JSON path into the payload. An event the harness lacks is NULL. */
 struct harness {

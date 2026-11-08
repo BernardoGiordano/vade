@@ -24,13 +24,14 @@ static const char capture[] = "---\n"
 static void test_index_text(void)
 {
     struct kb kb;
-    struct buf text = BUF_INIT, err = BUF_INIT, again = BUF_INIT;
+    struct buf text = BUF_INIT, err = BUF_INIT, warn = BUF_INIT, again = BUF_INIT;
     memset(&kb, 0, sizeof kb);
     static const char index[] =
         KB_INDEX_HEADER "\n"
                         "git/merge-branch\tgit\tmerge two branches|combine\tgit:merge\n"
                         "tshark/remote-capture\ttshark|ssh\t\ttshark::-Y,-r\n";
-    CHECK_INT(kb_index_parse(index, &kb, &err), 0);
+    CHECK_INT(kb_index_parse(index, &kb, &warn, &err), 0);
+    CHECK_STR(buf_str(&warn), "");
     CHECK_INT(kb.n, 2);
     CHECK_STR(kb.ents[0].aliases.v[1], "combine");
     CHECK_INT(kb.ents[1].aliases.n, 0);
@@ -44,14 +45,26 @@ static void test_index_text(void)
                                       KB_INDEX_HEADER "\nx\n"};
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         buf_reset(&err);
-        CHECK_INT(kb_index_parse(bad[k], &kb, &err), -1);
+        CHECK_INT(kb_index_parse(bad[k], &kb, &warn, &err), -1);
         CHECK(strstr(err.ptr, "expected four tab-separated columns") != NULL);
         CHECK_INT(kb.n, 0);
     }
-    CHECK_INT(kb_index_parse("\n\na\tb\tc\td", &kb, &err), 0);
+    CHECK_INT(kb_index_parse("\n\ngit/a\tb\tc\td", &kb, &warn, &err), 0);
     CHECK_INT(kb.n, 1);
+
+    /* An id names a file under the root, so a row that is not an id is skipped. */
+    static const char hostile[] = KB_INDEX_HEADER "\n"
+                                                  "../../../../etc/passwd\tgit\t\tgit\n"
+                                                  "noslash\tgit\t\tgit\n"
+                                                  "git/ok\tgit\t\tgit\n";
+    CHECK_INT(kb_index_parse(hostile, &kb, &warn, &err), 0);
+    CHECK_INT(kb.n, 1);
+    CHECK_STR(kb.ents[0].id, "git/ok");
+    CHECK_STR(buf_str(&warn), "index.tsv line 2: '../../../../etc/passwd' is not an entry id\n"
+                              "index.tsv line 3: 'noslash' is not an entry id\n");
     kb_free(&kb);
     buf_free(&text);
+    buf_free(&warn);
     buf_free(&err);
     buf_free(&again);
 }
@@ -318,6 +331,13 @@ static void test_git(void)
     setenv("PATH", "/dev/null", 1);
     buf_reset(&err);
     CHECK_INT(kb_git_init(root.ptr, &err), -1);
+    CHECK_STR(err.ptr, "git is not installed");
+
+    /* A commit with no git to run is an error, not a tree with nothing to commit. */
+    buf_reset(&err);
+    committed = 1;
+    CHECK_INT(kb_commit(&kb, paths, 2, "m", &committed, &err), -1);
+    CHECK_INT(committed, 0);
     CHECK_STR(err.ptr, "git is not installed");
     setenv("PATH", path, 1);
     free(path);

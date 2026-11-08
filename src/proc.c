@@ -138,6 +138,16 @@ static int pump(const struct proc *p, int *in, int *out, int *errp, struct buf *
     return 0;
 }
 
+/* A caller that ignores SIGCHLD has its children reaped unseen, so restore the default while one
+   runs; its exit status is the answer. */
+static void child_waitable(struct sigaction *old)
+{
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigaction(SIGCHLD, &dfl, old);
+}
+
 int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *status,
              struct buf *err)
 {
@@ -153,10 +163,11 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
     }
 
     /* A child that exits without reading its input must not kill vade with SIGPIPE. */
-    struct sigaction ign, old;
+    struct sigaction ign, old, old_chld;
     memset(&ign, 0, sizeof ign);
     ign.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &ign, &old);
+    child_waitable(&old_chld);
 
     pid_t pid = -1;
     int spawned = spawn_child(p, in, o, e, &pid);
@@ -175,16 +186,22 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
         rc = pump(p, &in[1], &o[0], &e[0], out, errout, err);
         if (rc != 0)
             kill(pid, SIGKILL);
-        int ws;
-        while (waitpid(pid, &ws, 0) < 0 && errno == EINTR)
+        int ws = 0;
+        pid_t waited;
+        while ((waited = waitpid(pid, &ws, 0)) < 0 && errno == EINTR)
             ;
-        if (rc == 0)
+        if (rc == 0 && waited < 0) {
+            buf_printf(err, "wait for %s: %s", p->argv[0], strerror(errno));
+            rc = -1;
+        } else if (rc == 0) {
             *status = WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws);
+        }
     }
     close_fd(&in[1]);
     close_fd(&o[0]);
     close_fd(&e[0]);
     sigaction(SIGPIPE, &old, NULL);
+    sigaction(SIGCHLD, &old_chld, NULL);
     if (!out->ptr)
         buf_put(out, "", 0);
     if (!errout->ptr)
@@ -216,7 +233,7 @@ static void pass_on_install(int sig, struct sigaction *old)
 
 int proc_attach(const char *const *argv, int *status, struct buf *err)
 {
-    struct sigaction ign, old_int, old_quit, old_term, old_hup;
+    struct sigaction ign, old_int, old_quit, old_term, old_hup, old_chld;
     posix_spawnattr_t attr;
     sigset_t dfl, passed, before;
     pid_t pid = -1, waited;
@@ -234,6 +251,7 @@ int proc_attach(const char *const *argv, int *status, struct buf *err)
     sigaddset(&dfl, SIGPIPE);
     pass_on_install(SIGTERM, &old_term);
     pass_on_install(SIGHUP, &old_hup);
+    child_waitable(&old_chld);
 
     /* These wait until the child's pid is known, and the child starts with the old mask. */
     sigemptyset(&passed);
@@ -264,6 +282,7 @@ int proc_attach(const char *const *argv, int *status, struct buf *err)
     sigaction(SIGQUIT, &old_quit, NULL);
     sigaction(SIGTERM, &old_term, NULL);
     sigaction(SIGHUP, &old_hup, NULL);
+    sigaction(SIGCHLD, &old_chld, NULL);
     return rc == 0 ? 0 : -1;
 }
 

@@ -221,7 +221,7 @@ static void split_list(const char *s, size_t n, struct strlist *out)
     }
 }
 
-int kb_index_parse(const char *text, struct kb *kb, struct buf *err)
+int kb_index_parse(const char *text, struct kb *kb, struct buf *warn, struct buf *err)
 {
     clear_entries(kb);
     const char *p = text;
@@ -247,10 +247,17 @@ int kb_index_parse(const char *text, struct kb *kb, struct buf *err)
             struct entry e;
             memset(&e, 0, sizeof e);
             e.id = xstrndup(cols[0], lens[0]);
-            split_list(cols[1], lens[1], &e.tools);
-            split_list(cols[2], lens[2], &e.aliases);
-            split_list(cols[3], lens[3], &e.signatures);
-            VEC_PUSH(kb->ents, kb->n, kb->cap, e);
+
+            /* An id names a file under the root, so a cloned or merged index cannot widen that. */
+            if (entry_valid_id(e.id)) {
+                split_list(cols[1], lens[1], &e.tools);
+                split_list(cols[2], lens[2], &e.aliases);
+                split_list(cols[3], lens[3], &e.signatures);
+                VEC_PUSH(kb->ents, kb->n, kb->cap, e);
+            } else {
+                buf_printf(warn, "index.tsv line %d: '%s' is not an entry id\n", lineno, e.id);
+                free(e.id);
+            }
         }
         p += nl ? n + 1 : n;
     }
@@ -267,7 +274,7 @@ int kb_load(struct kb *kb, const char *root, const char *scope, int project, str
     buf_printf(&path, "%s/index.tsv", root);
     int rc;
     if (read_file(path.ptr, INDEX_MAX_SIZE, &text) == 0) {
-        rc = kb_index_parse(text.ptr, kb, err);
+        rc = kb_index_parse(text.ptr, kb, &warn, err);
     } else if (errno == ENOENT) {
         rc = kb_scan(root, kb, &warn, err);
     } else {
@@ -403,7 +410,14 @@ int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const cha
     struct buf ignored = BUF_INIT;
     int status;
     *committed = 0;
-    if (git_paths(kb->root, in_tree, 2, NULL, 0, &status, &ignored) != 0 || status != 0) {
+
+    /* A git that did not run says nothing about the tree, so only its own answer means no repo. */
+    if (git_paths(kb->root, in_tree, 2, NULL, 0, &status, &ignored) != 0) {
+        buf_puts(err, buf_str(&ignored));
+        buf_free(&ignored);
+        return -1;
+    }
+    if (status != 0) {
         buf_free(&ignored);
         return 0;
     }

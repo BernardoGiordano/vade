@@ -270,6 +270,23 @@ static long long count_commits(const char *root, const char *range)
     return v;
 }
 
+/* Point the branch at what it was pushed to. A push of a bare sha sets no upstream itself. */
+static int track(const char *root, const char *branch, const char *remote, const char *ref,
+                 struct buf *err)
+{
+    struct buf key = BUF_INIT;
+    int status = 0;
+    buf_printf(&key, "branch.%s.remote", branch);
+    int rc = GIT(root, 0, NULL, &status, err, "config", key.ptr, remote);
+    if (rc == 0 && status == 0) {
+        buf_reset(&key);
+        buf_printf(&key, "branch.%s.merge", branch);
+        rc = GIT(root, 0, NULL, &status, err, "config", key.ptr, ref);
+    }
+    buf_free(&key);
+    return rc == 0 && status == 0 ? 0 : -1;
+}
+
 /* Under the write lock: rebase what was fetched, and bring the index up to date. */
 static int integrate(struct author *a, struct kb *kb, const char *remote, struct sync_result *r,
                      struct buf *warn, struct buf *err)
@@ -307,8 +324,8 @@ int sync_run(struct author *a, struct sync_result *r, struct buf *warn, struct b
 {
     struct kb *kb = a->target;
     const char *root = kb->root;
-    char *branch = NULL, *merge = NULL, *clash = NULL;
-    struct buf key = BUF_INIT, ref = BUF_INIT;
+    char *branch = NULL, *merge = NULL, *clash = NULL, *tip = NULL;
+    struct buf key = BUF_INIT, ref = BUF_INIT, range = BUF_INIT;
     int lock = -1, rc = -1, exists = 0, status = 0;
     memset(r, 0, sizeof *r);
 
@@ -349,26 +366,40 @@ int sync_run(struct author *a, struct sync_result *r, struct buf *warn, struct b
             goto done;
     }
 
-    const char *range = exists ? "FETCH_HEAD..HEAD" : "HEAD";
-    if (check_outgoing(root, range, err) != 0)
+    /* Resolve the tip once. The scan and the push then name the same commit, so a commit
+       made between them cannot slip out unscanned. */
+    tip = ASK(root, "rev-parse", "HEAD");
+    if (!tip) {
+        buf_puts(err, "cannot resolve HEAD to a commit");
         goto done;
-    long long ahead = count_commits(root, range);
+    }
+    if (exists)
+        buf_printf(&range, "FETCH_HEAD..%s", tip);
+    else
+        buf_puts(&range, tip);
+    if (check_outgoing(root, range.ptr, err) != 0)
+        goto done;
+    long long ahead = count_commits(root, range.ptr);
     if (ahead > 0) {
         struct buf spec = BUF_INIT;
-        buf_printf(&spec, "HEAD:%s", ref.ptr);
-        int pushed = GIT(root, SYNC_NET_TIMEOUT, NULL, &status, err, "push", "-q", "-u", r->remote,
-                         spec.ptr);
+        buf_printf(&spec, "%s:%s", tip, ref.ptr);
+        int pushed =
+            GIT(root, SYNC_NET_TIMEOUT, NULL, &status, err, "push", "-q", r->remote, spec.ptr);
         buf_free(&spec);
         if (pushed != 0 || status != 0)
             goto done;
         r->pushed = ahead;
+        if (track(root, branch, r->remote, ref.ptr, err) != 0)
+            goto done;
     }
     rc = 0;
 done:
     free(branch);
     free(merge);
     free(clash);
+    free(tip);
     buf_free(&key);
     buf_free(&ref);
+    buf_free(&range);
     return rc;
 }

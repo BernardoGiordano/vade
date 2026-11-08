@@ -117,6 +117,17 @@ static void test_resume_recipes(void)
             CHECK_STR(argv[w], cases[k].argv[w]);
         }
     }
+
+    /* A recipe that fills every word still leaves room for the binary and the NULL. */
+    struct harness full;
+    memset(&full, 0, sizeof full);
+    for (size_t k = 0; k < HARNESS_RESUME_WORDS; k++)
+        full.resume[k] = HARNESS_WORD_PROMPT;
+    const char *argv[HARNESS_RESUME_ARGV];
+    harness_resume_argv(&full, "bin", "ask", "s1", "/scratch", argv);
+    CHECK_STR(argv[0], "bin");
+    CHECK_STR(argv[HARNESS_RESUME_WORDS], "ask");
+    CHECK(argv[HARNESS_RESUME_WORDS + 1] == NULL);
 }
 
 static void test_home(void)

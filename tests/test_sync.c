@@ -4,6 +4,7 @@
 
 #include <stdarg.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define ENTRY_TEXT(id, goal)                                                                       \
@@ -141,6 +142,12 @@ static void test_first_push_and_pull(void)
     sync_result_free(&r);
 
     /* The upstream is set now, and nothing else moves. */
+    struct buf cmd = BUF_INIT;
+    buf_printf(&cmd, "git -C '%s' rev-parse --abbrev-ref '@{upstream}'", kb_of(&w.a));
+    char *upstream = shell_out(cmd.ptr);
+    CHECK(strncmp(upstream, "origin/", 7) == 0);
+    free(upstream);
+    buf_free(&cmd);
     CHECK_INT(sync_at(&w.a, &r, &err), 0);
     CHECK_INT(r.pushed, 0);
     CHECK_INT(r.pulled, 0);
@@ -523,6 +530,76 @@ static void test_secret_gate(void)
     world_close(&w);
 }
 
+/* A commit that lands after the scan stays behind: the push sends the commit that was scanned. */
+static void test_push_names_scanned_commit(void)
+{
+    struct world w;
+    struct sync_result r;
+    struct buf err = BUF_INIT, cmd = BUF_INIT, bin = BUF_INIT, script = BUF_INIT, path = BUF_INIT;
+    world_open(&w);
+
+    /* A git that commits a secret the first time sync counts what it will push. */
+    char *real = shell_out("command -v git");
+    real[strcspn(real, "\n")] = '\0';
+    buf_printf(&bin, "%s/bin", w.root);
+    buf_printf(&script,
+               "#!/bin/sh\n"
+               "case \" $* \" in *' rev-list --count '*)\n"
+               "  if [ ! -e '%s/raced' ]; then\n"
+               "    : > '%s/raced'\n"
+               "    echo 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789' > '%s/raced.txt'\n"
+               "    '%s' -C '%s' add raced.txt && '%s' -C '%s' commit -qm raced\n"
+               "  fi >/dev/null 2>&1 ;;\n"
+               "esac\n"
+               "exec '%s' \"$@\"\n",
+               w.root, w.root, kb_of(&w.a), real, kb_of(&w.a), real, kb_of(&w.a), real);
+    write_at(bin.ptr, "git", script.ptr);
+    buf_printf(&cmd, "%s/git", bin.ptr);
+    CHECK_INT(chmod(cmd.ptr, 0755), 0);
+    char *saved = xstrdup(getenv("PATH"));
+    buf_printf(&path, "%s:%s", bin.ptr, saved);
+    setenv("PATH", path.ptr, 1);
+
+    write_at(kb_of(&w.a), "git/one.md", ENTRY_TEXT("git/one", "First."));
+    CHECK_INT(sync_at(&w.a, &r, &err), 0);
+    CHECK_STR(buf_str(&err), "");
+    CHECK_INT(r.pushed, 1);
+    sync_result_free(&r);
+    setenv("PATH", saved, 1);
+
+    /* The race happened, the remote holds the commit before it, and no secret. */
+    buf_reset(&cmd);
+    buf_printf(&cmd, "git -C '%s' log -1 --format=%%s", kb_of(&w.a));
+    char *subject = shell_out(cmd.ptr);
+    CHECK_STR(subject, "raced\n");
+    free(subject);
+    buf_reset(&cmd);
+    buf_printf(&cmd, "git -C '%s' rev-parse HEAD~1 '@{upstream}' | uniq | wc -l", kb_of(&w.a));
+    char *distinct = shell_out(cmd.ptr);
+    CHECK(atoi(distinct) == 1);
+    free(distinct);
+    buf_reset(&cmd);
+    buf_printf(&cmd, "git --git-dir='%s' log -p --all | grep -c ghp_ || true", w.remote.ptr);
+    char *hits = shell_out(cmd.ptr);
+    CHECK_STR(hits, "0\n");
+    free(hits);
+
+    /* The next sync scans the raced commit and refuses it. */
+    buf_reset(&err);
+    CHECK_INT(sync_at(&w.a, &r, &err), -1);
+    CHECK(strstr(buf_str(&err), "secret-looking text to raced.txt") != NULL);
+    sync_result_free(&r);
+
+    free(real);
+    free(saved);
+    buf_free(&path);
+    buf_free(&script);
+    buf_free(&bin);
+    buf_free(&cmd);
+    buf_free(&err);
+    world_close(&w);
+}
+
 /* The gate reads every pushed file and every commit message, not only entries. */
 static void test_secret_gate_wide(void)
 {
@@ -659,6 +736,7 @@ void suite_sync(void)
     RUN(test_review_clash_keeps_stash);
     RUN(test_outgoing_scan);
     RUN(test_secret_gate);
+    RUN(test_push_names_scanned_commit);
     RUN(test_secret_gate_wide);
     RUN(test_message_scan);
     RUN(test_refusals);

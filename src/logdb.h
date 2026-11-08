@@ -151,12 +151,15 @@ int logdb_digest_claim(sqlite3 *db, const char *week, long long ts_ms, int *clai
                        struct buf *err);
 
 /*
- * Rewrite every stored command: captures, the invocations derived from them and
- * the digest's examples. fn returns the new text, or NULL to keep it. The old
- * text is overwritten on disk, not left in free pages or the WAL. *changed
- * counts the rows rewritten.
+ * Rewrite every stored text that can hold a value: commands, the invocations
+ * derived from them, the digest's examples, and the agent, session and
+ * directory each capture names. fn returns the new text, or NULL to keep it;
+ * command says whether the text is a command line. The old text is
+ * overwritten on disk, not left in free pages or the WAL. *changed counts the
+ * fields rewritten. A log with a text column this vade does not know is
+ * refused whole.
  */
-typedef char *(*logdb_rewrite_fn)(const char *text, void *ud);
+typedef char *(*logdb_rewrite_fn)(const char *text, int command, void *ud);
 int logdb_rewrite(sqlite3 *db, logdb_rewrite_fn fn, void *ud, long long *changed, struct buf *err);
 
 /* Whether week's digest has been shown. *shown stays 0 when the week has none yet. */
