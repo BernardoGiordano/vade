@@ -4,6 +4,7 @@
 #include "config.h"
 #include "draft.h"
 #include "entry.h"
+#include "harness.h"
 #include "kb.h"
 #include "logdb.h"
 #include "proc.h"
@@ -11,7 +12,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -21,139 +21,9 @@
 #define EXAMPLE_MAX    160
 #define LOG_TAIL_MAX   400
 
-void hook_action_free(struct hook_action *a)
-{
-    capture_free(&a->capture);
-    free(a->session_id);
-    free(a->cwd);
-    memset(a, 0, sizeof *a);
-}
-
-/* Claude Code payloads ----------------------------------------------------- */
-
-static const char payload_sql[] =
-    "SELECT json_type(?1), json_extract(?1, '$.hook_event_name'),"
-    " json_extract(?1, '$.tool_name'),"
-    " json_type(?1, '$.session_id'), json_extract(?1, '$.session_id'),"
-    " json_type(?1, '$.cwd'), json_extract(?1, '$.cwd'),"
-    " json_extract(?1, '$.tool_input.run_in_background'),"
-    " json_extract(?1, '$.tool_response.interrupted'),"
-    " json_extract(?1, '$.is_interrupt'),"
-    " json_type(?1, '$.error'), json_extract(?1, '$.error')"
-    " WHERE json_valid(?1)";
-
-/* The capture contract, from the payload and the exit code worked out from it. */
-static const char contract_sql[] =
-    "SELECT json_object('command', json_extract(?1, '$.tool_input.command'),"
-    " 'cwd', json_extract(?1, '$.cwd'), 'session_id', json_extract(?1, '$.session_id'),"
-    " 'agent', 'claude-code', 'exit_code', ?2)";
-
 static const char *col(sqlite3_stmt *st, int i)
 {
     return (const char *)sqlite3_column_text(st, i);
-}
-
-static int is(const char *s, const char *want)
-{
-    return s && strcmp(s, want) == 0;
-}
-
-int hook_exit_code(const char *error, int *code)
-{
-    static const char prefix[] = "Exit code ";
-    if (!error || strncmp(error, prefix, sizeof prefix - 1) != 0)
-        return -1;
-    const char *p = error + sizeof prefix - 1;
-    if (!isdigit((unsigned char)*p))
-        return -1;
-    char *end;
-    errno = 0;
-    long v = strtol(p, &end, 10);
-    if (errno != 0 || v > INT_MAX || (*end && *end != '\n' && *end != '\r'))
-        return -1;
-    *code = (int)v;
-    return 0;
-}
-
-int hook_valid_session(const char *id)
-{
-    size_t n = strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-");
-    return n > 0 && n <= 128 && !id[n] && id[0] != '-';
-}
-
-/* Map one Bash tool event onto the capture contract. failure is PostToolUseFailure. */
-static int bash_capture(sqlite3 *db, sqlite3_stmt *ev, const char *payload, int failure,
-                        struct capture *c, struct buf *err)
-{
-    /*
-     * PostToolUse fires only when the command succeeded. A background command
-     * has not finished yet, and an interrupted one has no exit code.
-     */
-    int has_exit = 0, code = 0;
-    if (!failure)
-        has_exit = !sqlite3_column_int(ev, 7) && !sqlite3_column_int(ev, 8);
-    else if (!sqlite3_column_int(ev, 9) && is(col(ev, 10), "text"))
-        has_exit = hook_exit_code(col(ev, 11), &code) == 0;
-
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, contract_sql, -1, &st, NULL) != SQLITE_OK) {
-        buf_printf(err, "claude-code: %s", sqlite3_errmsg(db));
-        return -1;
-    }
-    sqlite3_bind_text(st, 1, payload, -1, SQLITE_STATIC);
-    if (has_exit)
-        sqlite3_bind_int(st, 2, code);
-    int rc = -1;
-    if (sqlite3_step(st) == SQLITE_ROW)
-        rc = capture_parse_json(db, col(st, 0), c, err);
-    else
-        buf_printf(err, "claude-code: %s", sqlite3_errmsg(db));
-    sqlite3_finalize(st);
-    return rc;
-}
-
-int hook_claude_code(sqlite3 *db, const char *payload, struct hook_action *a, struct buf *err)
-{
-    sqlite3_stmt *st = NULL;
-    memset(a, 0, sizeof *a);
-    if (sqlite3_prepare_v2(db, payload_sql, -1, &st, NULL) != SQLITE_OK) {
-        buf_printf(err, "claude-code: %s", sqlite3_errmsg(db));
-        return -1;
-    }
-    sqlite3_bind_text(st, 1, payload, -1, SQLITE_STATIC);
-    int rc = -1;
-    if (sqlite3_step(st) != SQLITE_ROW) {
-        buf_puts(err, "claude-code: the payload is not valid JSON");
-        goto done;
-    }
-    if (!is(col(st, 0), "object")) {
-        buf_puts(err, "claude-code: the payload must be a JSON object");
-        goto done;
-    }
-    const char *event = col(st, 1);
-    if (is(event, "SessionEnd")) {
-        if (!is(col(st, 3), "text") || !hook_valid_session(col(st, 4))) {
-            buf_puts(err, "claude-code: SessionEnd carries no usable session_id");
-            goto done;
-        }
-        a->kind = HOOK_SESSION_END;
-        a->session_id = xstrdup(col(st, 4));
-        a->cwd = is(col(st, 5), "text") ? xstrdup(col(st, 6)) : NULL;
-        rc = 0;
-    } else if ((is(event, "PostToolUse") || is(event, "PostToolUseFailure")) &&
-               is(col(st, 2), "Bash")) {
-        rc = bash_capture(db, st, payload, is(event, "PostToolUseFailure"), &a->capture, err);
-        a->kind = rc == 0 ? HOOK_CAPTURE : HOOK_IGNORE;
-    } else if (event) {
-        rc = 0;
-    } else {
-        buf_puts(err, "claude-code: the payload has no hook_event_name");
-    }
-done:
-    sqlite3_finalize(st);
-    if (rc != 0)
-        hook_action_free(a);
-    return rc;
 }
 
 /* Shells ------------------------------------------------------------------- */
@@ -524,7 +394,7 @@ int hook_claude_merge(sqlite3 *db, const char *settings, const char *vade, struc
     memset(plan, 0, sizeof *plan);
     buf_puts(&doc, settings ? settings : "{}");
     if (merge_shape(db, doc.ptr, err) != 0 || merge_events(db, doc.ptr, err) != 0 ||
-        doctor_hooks_read(db, doc.ptr, vade, &hs, err) != 0) {
+        doctor_hooks_read(db, harness_named("claude-code"), doc.ptr, vade, &hs, err) != 0) {
         buf_free(&doc);
         return -1;
     }

@@ -2,11 +2,13 @@
 
 #include "capture.h"
 #include "doctor.h"
+#include "harness.h"
 #include "hook.h"
 #include "kb.h"
 
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define DAY_MS 86400000LL
@@ -25,6 +27,7 @@ static void fixture_begin(struct fixture *f)
     snprintf(f->vade, sizeof f->vade, "%s", test_file("bin/vade", "#!/bin/sh\n"));
     snprintf(f->claude, sizeof f->claude, "%s/claude", f->home);
     chmod(f->vade, 0755);
+    setenv("CLAUDE_CONFIG_DIR", f->claude, 1);
 }
 
 /* The links after settings, all healthy: a base, a capture and a session end. */
@@ -60,7 +63,8 @@ static char *run_env(const struct doctor_env *env, enum doctor_level *lv)
 
 static char *run(const struct fixture *f, enum doctor_level *lv)
 {
-    struct doctor_env env = {f->vade, f->claude, f->home, NOW_MS, 0};
+    struct doctor_env env = {f->vade, f->home, NOW_MS, 0};
+    setenv("CLAUDE_CONFIG_DIR", f->claude, 1);
     return run_env(&env, lv);
 }
 
@@ -257,14 +261,30 @@ static void test_settings_files(void)
     free(out);
     test_home_end();
 
-    /* No settings anywhere, and no known Claude Code directory. */
+    /* No Claude Code here says nothing about it. */
     fixture_begin(&f);
     healthy();
-    struct doctor_env env = {f.vade, NULL, NULL, NOW_MS, 0};
+    struct doctor_env env = {f.vade, NULL, NOW_MS, 0};
+    out = run_env(&env, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    CHECK(strstr(out, "settings  ") == NULL);
+    free(out);
+
+    /* A project file shows Claude Code is here, with no known home for the user's file. */
+    const char *was = getenv("HOME");
+    char *saved_home = was ? xstrdup(was) : NULL;
+    test_file(".claude/settings.json", "{}");
+    unsetenv("CLAUDE_CONFIG_DIR");
+    unsetenv("HOME");
+    env.cwd = f.home;
     out = run_env(&env, &lv);
     CHECK_INT(lv, DOCTOR_FAIL);
     CHECK(strstr(out, "setup claude-code' to add vade's hooks to ~/.claude/settings.json\n"));
     free(out);
+    if (saved_home)
+        setenv("HOME", saved_home, 1);
+    free(saved_home);
+    unlink(".claude/settings.json");
 
     /* A settings path that is a directory cannot be read. */
     test_file("claude/settings.json/x", "");
@@ -346,7 +366,7 @@ static void test_captures(void)
     CHECK_INT(capture_store(db, &a, &stored, &e), 0);
     CHECK_INT(capture_store(db, &b, &stored, &e), 0);
     sqlite3_close(db);
-    struct doctor_env env = {f.vade, f.claude, f.home, NOW_MS, 1};
+    struct doctor_env env = {f.vade, f.home, NOW_MS, 1};
     out = run_env(&env, &lv);
     CHECK(strstr(out, "warn  captures  VADE_DISABLE is set here") != NULL);
     const char *user =
@@ -370,7 +390,7 @@ static void test_base_config(void)
     CHECK_INT(lv, DOCTOR_FAIL);
     CHECK(strstr(out, "fail  base      no knowledge base, so session end has nowhere to write; "
                       "run 'vade init'\n") != NULL);
-    CHECK(strstr(out, "ok    config    no model is set, so only the session-end Claude Code run "
+    CHECK(strstr(out, "ok    config    no model is set, so only an agent that resumes its session "
                       "writes entries\n") != NULL);
     free(out);
 
@@ -379,7 +399,7 @@ static void test_base_config(void)
     test_file("config.toml", "model = \"exec:/bin/cat\"\n");
     struct buf app = BUF_INIT;
     buf_printf(&app, "%s/app", f.home);
-    struct doctor_env env = {f.vade, f.claude, app.ptr, NOW_MS, 0};
+    struct doctor_env env = {f.vade, app.ptr, NOW_MS, 0};
     out = run_env(&env, &lv);
     CHECK(strstr(out, "ok    base      app: 0 entries in ") != NULL);
     CHECK(strstr(out, "ok    base      global: 0 entries in ") != NULL);
@@ -404,7 +424,7 @@ static void test_session(void)
         enum doctor_level lv;
         const char *has[4];
     } cases[] = {
-        {NULL, DOCTOR_WARN, {"warn  session   no session has ended through the SessionEnd hook"}},
+        {NULL, DOCTOR_WARN, {"warn  session   no session has ended through a vade hook yet"}},
         {"", DOCTOR_WARN, {"/authoring.log records no session end yet\n"}},
         {"stray line\n", DOCTOR_WARN, {"/authoring.log records no session end yet\n"}},
         {"== 2025-11-06 09:00:00 session s1\nadded      old/one  /p\n"
@@ -551,13 +571,356 @@ static void test_no_home(void)
     char *home = was ? xstrdup(was) : NULL;
     unsetenv("HOME");
     unsetenv("VADE_HOME");
-    char *out = run(&f, &lv);
+    unsetenv("CLAUDE_CONFIG_DIR");
+    unsetenv("CODEX_HOME");
+    struct doctor_env env = {f.vade, f.home, NOW_MS, 0};
+    char *out = run_env(&env, &lv);
     CHECK_INT(lv, DOCTOR_FAIL);
     CHECK(strstr(out, "fail  captures  neither VADE_HOME nor HOME is set\n") != NULL);
+    CHECK(strstr(out, "vade looks for Claude Code in ~/.claude\n") != NULL);
+    CHECK(strstr(out, "vade looks for Codex in ~/.codex\n") != NULL);
     free(out);
     if (home)
         setenv("HOME", home, 1);
     free(home);
+    test_home_end();
+}
+
+#define CODEX_HOOK "@VADE@ hook codex"
+#define GROUP_CMD(matcher, cmd)                                                                    \
+    "[{" matcher "\"hooks\": [{\"type\": \"command\", \"command\": \"" cmd "\"}]}]"
+#define CODEX_POST  "\"PostToolUse\": " GROUP_CMD("\"matcher\": \"Bash\", ", CODEX_HOOK)
+#define CODEX_END   "\"SessionEnd\": " GROUP_CMD("", CODEX_HOOK)
+#define CODEX_HOOKS "{\"hooks\": {" CODEX_POST ", " CODEX_END "}}"
+#define NO_FILE     ""
+
+static void capture_as(const char *agent, long long ts_ms)
+{
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    int stored = 0;
+    char cmd[] = "git status", *who = xstrdup(agent);
+    struct capture c = {cmd, NULL, who, NULL, ts_ms, 1, 0};
+    CHECK_INT(capture_open(&db, &e), 0);
+    CHECK_INT(capture_store(db, &c, &stored, &e), 0);
+    sqlite3_close(db);
+    free(who);
+    buf_free(&e);
+}
+
+/* The links after settings, all healthy, with no capture yet. */
+static void healthy_but_log(void)
+{
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    test_file("authoring.log", "== 2025-11-06 13:00:00 session s1\nnothing to write\n");
+}
+
+/* Put text in a harness's home, or only make the home for NO_FILE. NULL leaves it not there. */
+static void harness_file(const struct fixture *f, const char *dir, const char *file,
+                         const char *text)
+{
+    struct buf rel = BUF_INIT;
+    if (text) {
+        buf_printf(&rel, "%s/%s", dir, *text ? file : ".keep");
+        settings(f, rel.ptr, text);
+    }
+    buf_free(&rel);
+}
+
+/* Which harnesses are here, what their files say and who has captured decide the settings link. */
+static void test_harnesses(void)
+{
+    static const struct {
+        const char *claude, *codex; /* the harness's file; NULL when it is not on this machine */
+        const char *agents[2];      /* who has captured */
+        enum doctor_level lv;
+        const char *has[3];
+        const char *hasnt;
+    } cases[] = {
+        /* The review's fixture home: no harness of ours here, and other agents capture. */
+        {NULL, NULL, {"codex", "pi"}, DOCTOR_OK, {"ok    captures  pi: 1 command"}, "settings"},
+        {NULL, NULL, {"user"}, DOCTOR_OK, {"ok    captures  user: 1 command"}, "settings"},
+        {NULL,
+         NULL,
+         {NULL},
+         DOCTOR_FAIL,
+         {"fail  settings  no agent vade can hook is on this machine, and nothing has been "
+          "captured\n",
+          "vade looks for Claude Code in ", "vade-sh\n"},
+         "setup claude-code"},
+
+        /* A found harness with no hooks fails only when nothing else captures. */
+        {NULL,
+         NO_FILE,
+         {NULL},
+         DOCTOR_FAIL,
+         {"fail  settings  no settings file runs vade hook codex, so Codex's commands are not "
+          "captured\n",
+          "add vade's hooks to ",
+          "\"PostToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", "
+          "\"command\": "},
+         "setup claude-code"},
+        {NULL,
+         NO_FILE,
+         {"pi"},
+         DOCTOR_WARN,
+         {"warn  settings  no settings file runs vade hook codex", "\"SessionEnd\": [{\"hooks\": "},
+         "fail  "},
+        {NULL, NO_FILE, {"codex"}, DOCTOR_FAIL, {"fail  settings  no settings file"}, NULL},
+        {NULL, NO_FILE, {"user"}, DOCTOR_FAIL, {"fail  settings  no settings file"}, NULL},
+        {NO_FILE,
+         NULL,
+         {"pi"},
+         DOCTOR_WARN,
+         {"warn  settings  no settings file runs vade hook "
+          "claude-code",
+          "setup claude-code' to add vade's "
+          "hooks to "},
+         "fail  "},
+        {NO_FILE,
+         CODEX_HOOKS,
+         {NULL},
+         DOCTOR_WARN,
+         {"warn  settings  no settings file runs vade hook claude-code",
+          "hooks.json runs this vade on PostToolUse, SessionEnd\n"},
+         "fail  "},
+        {"{\"hooks\": {\"PostToolUse\": " GROUP_CMD("\"matcher\": \"Bash\", ", VADE_HOOK) "}}",
+         NO_FILE,
+         {NULL},
+         DOCTOR_WARN,
+         {"warn  settings  no settings file runs vade hook codex"},
+         "fail  "},
+
+        /* Broken config fails whoever else captures. */
+        {"{\"disableAllHooks\": true}",
+         NULL,
+         {"pi"},
+         DOCTOR_FAIL,
+         {"fail  settings  ", "sets disableAllHooks, so Claude Code runs no hooks"},
+         NULL},
+        {NULL,
+         "{\"hooks\": {},}",
+         {"pi"},
+         DOCTOR_FAIL,
+         {"hooks.json is not valid JSON, so Codex ignores all of it"},
+         NULL},
+        {NULL,
+         "{\n  \"hooks\": {\n    \"SessionEnd\": [{\"hooks\": [{\"command\": \"/x/v\n",
+         {"pi"},
+         DOCTOR_FAIL,
+         {"at line 3, column 48, so Codex ignores all of it"},
+         NULL},
+        {NULL, "[]", {"pi"}, DOCTOR_FAIL, {"hooks.json holds JSON but not an object"}, NULL},
+        {NULL,
+         "{\"hooks\": {\"PostToolUse\": " GROUP_CMD("\"matcher\": \"Bash\", ",
+                                                    "/nonexistent/vade hook codex") "}}",
+         {"pi"},
+         DOCTOR_FAIL,
+         {"PostToolUse runs /nonexistent/vade, which is not an executable file"},
+         NULL},
+
+        /* What the row says decides what counts. */
+        {NULL,
+         "{\"disableAllHooks\": true}",
+         {"pi"},
+         DOCTOR_WARN,
+         {"hooks.json has no vade hooks"},
+         "disableAllHooks"},
+        {NULL,
+         "{\"hooks\": {\"PostToolUse\": " GROUP_CMD("\"matcher\": \"Bash\", ", VADE_HOOK) "}}",
+         {"pi"},
+         DOCTOR_WARN,
+         {"hooks.json has no vade hooks"},
+         "runs this vade"},
+        {NULL,
+         "{\"hooks\": {\"PostToolUse\": " GROUP_CMD("\"matcher\": \"Edit\", ", CODEX_HOOK) "}}",
+         {"pi"},
+         DOCTOR_WARN,
+         {"the PostToolUse hook that runs vade matches 'Edit', not Bash"},
+         NULL},
+        {NULL,
+         "{\"hooks\": {" CODEX_END "}}",
+         {NULL},
+         DOCTOR_FAIL,
+         {"fail  settings  no PostToolUse hook runs vade, so commands are not captured\n"},
+         "PostToolUseFailure"},
+        {NULL,
+         "{\"hooks\": {" CODEX_END "}}",
+         {"pi"},
+         DOCTOR_WARN,
+         {"warn  settings  no PostToolUse hook runs vade"},
+         "fail  "},
+        {NULL,
+         "{\"hooks\": {" CODEX_POST "}}",
+         {"codex"},
+         DOCTOR_WARN,
+         {"no SessionEnd hook runs vade, so sessions end without writing entries"},
+         "PostToolUseFailure"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct fixture f;
+        enum doctor_level lv;
+        fixture_begin(&f);
+        healthy_but_log();
+        harness_file(&f, "claude", "settings.json", cases[k].claude);
+        harness_file(&f, "codex", "hooks.json", cases[k].codex);
+        for (size_t a = 0; a < 2 && cases[k].agents[a]; a++)
+            capture_as(cases[k].agents[a], NOW_MS);
+        char *out = run(&f, &lv);
+        if (lv != cases[k].lv)
+            test_fail(__FILE__, __LINE__, "case %zu: level %d, want %d\n%s", k, lv, cases[k].lv,
+                      out);
+        for (size_t h = 0; h < 3 && cases[k].has[h]; h++)
+            if (!strstr(out, cases[k].has[h]))
+                test_fail(__FILE__, __LINE__, "case %zu: '%s' not in\n%s", k, cases[k].has[h], out);
+        if (cases[k].hasnt && strstr(out, cases[k].hasnt))
+            test_fail(__FILE__, __LINE__, "case %zu: '%s' in\n%s", k, cases[k].hasnt, out);
+        free(out);
+        test_home_end();
+    }
+}
+
+/* A capture newer than the hook file shows Codex runs that hook. Anything else may be untrusted. */
+static void test_codex_trust(void)
+{
+    static const struct {
+        long long capture_after_s; /* from the file's last change; 0 for no capture */
+        const char *agent;
+        enum doctor_level lv;
+        const char *has;
+    } cases[] = {
+        {0, NULL, DOCTOR_WARN, "warn  settings  Codex skips new or changed hooks until you trust"},
+        {-60, "codex", DOCTOR_WARN, "no Codex command has reached vade since "},
+        {0, "codex", DOCTOR_WARN, "no Codex command has reached vade since "},
+        {60, "pi", DOCTOR_WARN, "no Codex command has reached vade since "},
+        {60, "codex", DOCTOR_OK, "ok    settings  a Codex command reached vade after "},
+    };
+    const time_t changed = (time_t)(NOW_MS / 1000) - 3600;
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct fixture f;
+        enum doctor_level lv;
+        fixture_begin(&f);
+        healthy_but_log();
+        settings(&f, "codex/hooks.json", CODEX_HOOKS);
+        struct timeval when[2] = {{changed, 0}, {changed, 0}};
+        CHECK_INT(utimes("codex/hooks.json", when), 0);
+        if (cases[k].agent)
+            capture_as(cases[k].agent, ((long long)changed + cases[k].capture_after_s) * 1000);
+        char *out = run(&f, &lv);
+        if (lv != cases[k].lv)
+            test_fail(__FILE__, __LINE__, "case %zu: level %d, want %d\n%s", k, lv, cases[k].lv,
+                      out);
+        if (!strstr(out, cases[k].has))
+            test_fail(__FILE__, __LINE__, "case %zu: '%s' not in\n%s", k, cases[k].has, out);
+        if (lv == DOCTOR_WARN)
+            CHECK(strstr(out, "run /hooks in Codex to trust them; vade doctor cannot read that "
+                              "trust itself\n") != NULL);
+        free(out);
+        test_home_end();
+    }
+
+    /* Changing the file, as a moved vade does, asks for trust again. */
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    healthy_but_log();
+    settings(&f, "codex/hooks.json", CODEX_HOOKS);
+    struct timeval when[2] = {{changed, 0}, {changed, 0}};
+    CHECK_INT(utimes("codex/hooks.json", when), 0);
+    capture_as("codex", ((long long)changed + 60) * 1000);
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    free(out);
+    when[0].tv_sec = when[1].tv_sec = changed + 120;
+    CHECK_INT(utimes("codex/hooks.json", when), 0);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_WARN);
+    CHECK(strstr(out, "Codex skips new or changed hooks") != NULL);
+    free(out);
+    test_home_end();
+}
+
+/* The row says where to look: its variable, then its home under $HOME, then the project. */
+static void test_harness_homes(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    healthy_but_log();
+    const char *was = getenv("HOME");
+    char *saved = was ? xstrdup(was) : NULL;
+    const struct harness *codex = harness_named("codex"), *claude = harness_named("claude-code");
+    struct doctor_env env = {f.vade, f.home, NOW_MS, 0};
+    CHECK_INT(doctor_harness(&env, codex), DOCTOR_ABSENT);
+    CHECK_INT(doctor_harness(&env, claude), DOCTOR_ABSENT);
+
+    /* $CODEX_HOME names the home. */
+    test_file("moved/.keep", "");
+    struct buf moved = BUF_INIT;
+    buf_printf(&moved, "%s/moved", f.home);
+    setenv("CODEX_HOME", moved.ptr, 1);
+    CHECK_INT(doctor_harness(&env, codex), DOCTOR_UNHOOKED);
+    settings(&f, "moved/hooks.json", CODEX_HOOKS);
+    CHECK_INT(doctor_harness(&env, codex), DOCTOR_HOOKED);
+    char *out = run_env(&env, &lv);
+    CHECK(strstr(out, "/moved/hooks.json runs this vade on PostToolUse, SessionEnd\n") != NULL);
+    free(out);
+
+    /* Without it, the home is ~/.codex, and the same file under the project is read once. */
+    unsetenv("CODEX_HOME");
+    setenv("HOME", f.home, 1);
+    CHECK_INT(doctor_harness(&env, codex), DOCTOR_ABSENT);
+    settings(&f, ".codex/hooks.json", CODEX_HOOKS);
+    CHECK_INT(doctor_harness(&env, codex), DOCTOR_HOOKED);
+    out = run_env(&env, &lv);
+    const char *first = strstr(out, ".codex/hooks.json runs this vade");
+    CHECK(first && !strstr(first + 1, ".codex/hooks.json runs this vade"));
+    free(out);
+    if (saved)
+        setenv("HOME", saved, 1);
+    else
+        unsetenv("HOME");
+    free(saved);
+
+    /* A project's file shows Codex is here, whatever the home holds. */
+    setenv("CODEX_HOME", "no-such-home", 1);
+    out = run_env(&env, &lv);
+    CHECK(strstr(out, ".codex/hooks.json runs this vade on PostToolUse, SessionEnd\n") != NULL);
+    free(out);
+    CHECK_INT(doctor_harness(&env, codex), DOCTOR_HOOKED);
+    buf_free(&moved);
+    test_home_end();
+}
+
+/* A path that needs quoting is quoted in the hooks doctor shows, and those hooks then pass. */
+static void test_hooks_by_hand(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    healthy_but_log();
+    test_file("codex/.keep", "");
+    struct doctor_env env = {"/opt/my vade", f.home, NOW_MS, 0};
+    char *out = run_env(&env, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "\"command\": \"'/opt/my vade' hook codex\"}]}],\n") != NULL);
+    CHECK(strstr(out, "\"SessionEnd\": [{\"hooks\": [{\"type\": \"command\", \"command\": "
+                      "\"'/opt/my vade' hook codex\"}]}]\n") != NULL);
+    free(out);
+    test_home_end();
+}
+
+/* vade setup checks only the harness it set up, where a hook it lacks always fails. */
+static void test_settings_alone(void)
+{
+    struct fixture f;
+    fixture_begin(&f);
+    healthy_but_log();
+    capture_as("pi", NOW_MS);
+    settings(&f, "codex/hooks.json", CODEX_HOOKS);
+    struct doctor_env env = {f.vade, f.home, NOW_MS, 0};
+    enum doctor_level lv = doctor_settings(&env, harness_named("claude-code"), NULL);
+    CHECK_INT(lv, DOCTOR_FAIL);
     test_home_end();
 }
 
@@ -566,6 +929,11 @@ void suite_doctor(void)
     RUN(test_settings);
     RUN(test_settings_files);
     RUN(test_settings_from_setup);
+    RUN(test_harnesses);
+    RUN(test_codex_trust);
+    RUN(test_harness_homes);
+    RUN(test_hooks_by_hand);
+    RUN(test_settings_alone);
     RUN(test_captures);
     RUN(test_base_config);
     RUN(test_session);

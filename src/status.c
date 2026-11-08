@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "digest.h"
+#include "harness.h"
 #include "kb.h"
 #include "logdb.h"
 #include "quiz.h"
@@ -17,8 +18,10 @@
 #define EXAMPLE_MAX 48
 
 struct status {
-    enum doctor_level chain;    /* doctor's verdict on the whole chain */
-    enum doctor_level settings; /* and on Claude Code's settings alone */
+    enum doctor_level chain;        /* doctor's verdict on the whole chain */
+    int any_harness;                /* some harness is on this machine */
+    const struct harness *unhooked; /* one without vade's hooks, first one vade setup serves */
+    struct buf setup, setup_what;   /* that command for it, and what it does */
     long long captured, yours, last_ms;
     int has_model;
 
@@ -98,8 +101,18 @@ static void gather(const struct doctor_env *env, struct status *s)
     struct config cfg;
     struct buf e = BUF_INIT;
     memset(s, 0, sizeof *s);
-    s->settings = doctor_settings(env, NULL);
     s->chain = doctor_run(env, NULL);
+    for (size_t k = 0; harness_at(k); k++) {
+        const struct harness *h = harness_at(k);
+        enum doctor_presence p = doctor_harness(env, h);
+        s->any_harness |= p != DOCTOR_ABSENT;
+        if (p == DOCTOR_UNHOOKED && (!s->unhooked || (h->setup && !s->unhooked->setup)))
+            s->unhooked = h;
+    }
+    if (s->unhooked && s->unhooked->setup) {
+        buf_printf(&s->setup, "vade %s", s->unhooked->setup);
+        buf_printf(&s->setup_what, "captures the commands %s runs", s->unhooked->label);
+    }
     if (config_load(&cfg, &e) == 0)
         s->has_model = cfg.model != NULL;
     config_free(&cfg);
@@ -118,6 +131,8 @@ static void gather(const struct doctor_env *env, struct status *s)
 
 static void status_free(struct status *s)
 {
+    buf_free(&s->setup);
+    buf_free(&s->setup_what);
     view_free(&s->v);
     kbset_free(&s->kbs);
     buf_free(&s->kb_error);
@@ -204,9 +219,9 @@ static const char *next_step(const struct status *s, const char **what)
         *what = "starts a knowledge base";
         return "vade init";
     }
-    if (s->captured == 0 && s->settings == DOCTOR_FAIL) {
-        *what = "captures the commands Claude Code runs";
-        return "vade setup claude-code";
+    if (s->captured == 0 && s->setup.len) {
+        *what = s->setup_what.ptr;
+        return s->setup.ptr;
     }
     if (s->chain == DOCTOR_FAIL) {
         *what = "says which link of the capture chain fails";
@@ -231,18 +246,33 @@ static const char *next_step(const struct status *s, const char **what)
     return NULL;
 }
 
-/* Nothing captured and nowhere to write: the commands that start vade. */
-static void start_screen(struct term *out)
+/* Nothing captured and nowhere to write: the commands that start vade on this machine. */
+static void start_screen(const struct status *s, struct term *out)
 {
     struct term_table tb;
+    struct buf what = BUF_INIT;
+    int rows = 2;
     term_table_init(&tb, 2);
     tb.indent = 2;
     term_table_add(&tb, (const char *const[]){"vade init", "start a knowledge base"});
-    term_table_add(&tb, (const char *const[]){"vade setup claude-code",
-                                              "capture the commands Claude Code runs"});
-    term_line(out, "vade has nothing yet. Two commands start it:");
+    if (s->setup.len) {
+        buf_printf(&what, "capture the commands %s runs", s->unhooked->label);
+        term_table_add(&tb, (const char *const[]){s->setup.ptr, what.ptr});
+    } else if (s->unhooked) {
+        buf_printf(&what, "say how to capture the commands %s runs", s->unhooked->label);
+        term_table_add(&tb, (const char *const[]){"vade doctor", what.ptr});
+    } else if (!s->any_harness) {
+        term_table_add(&tb,
+                       (const char *const[]){"vade shell-init zsh|bash",
+                                             "print the snippet that logs the commands you type"});
+    } else {
+        rows = 1;
+    }
+    term_line(out, "vade has nothing yet. %s:",
+              rows == 1 ? "One command starts it" : "Two commands start it");
     term_table_print(out, &tb);
     term_table_free(&tb);
+    buf_free(&what);
 }
 
 void status_print(const struct doctor_env *env, struct term *out)
@@ -251,7 +281,7 @@ void status_print(const struct doctor_env *env, struct term *out)
     const char *what = NULL;
     gather(env, &s);
     if (!s.kbs.has_global && !s.kbs.has_project && !s.kb_error.len && s.captured == 0) {
-        start_screen(out);
+        start_screen(&s, out);
     } else {
         capture_line(&s, out);
         base_line(&s, out);

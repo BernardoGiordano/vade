@@ -9,6 +9,7 @@
 /* The hidden command that makes vade the detached worker of vade hook. */
 #define CLI_HOOK_WORKER "__hook-worker"
 
+struct buf;
 struct term;
 
 /*
@@ -46,6 +47,9 @@ struct cli_command {
 
 /* The kth row of the command table, or NULL past the last. */
 const struct cli_command *cli_command(size_t k);
+
+/* c's usage forms as a person reads them, with <harness> spelled out from the harness table. */
+void cli_usage(const struct cli_command *c, struct buf *out);
 
 /* The vade command line, with its streams injectable for tests. */
 int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err);

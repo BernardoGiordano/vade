@@ -7,11 +7,11 @@
 #include <stdio.h>
 
 /*
- * Agent and shell integrations. An adapter maps what a hook receives onto
- * the capture contract, or onto authoring when an agent session ends:
+ * Agent and shell integrations. What a hook receives becomes a capture, or
+ * authoring when an agent session ends:
  *
- *   vade hook claude-code   a Claude Code hook payload on stdin
- *   vade hook shell         a command line typed at an interactive shell
+ *   vade hook <harness>   a hook payload on stdin, mapped through a row of harness.h
+ *   vade hook shell       a command line typed at an interactive shell
  *
  * vade hook never fails its caller. It reads its input, hands the work to a
  * detached process and exits 0; problems go to $VADE_HOME/errors.log.
@@ -19,34 +19,6 @@
 
 #define HOOK_MAX_INPUT     (1u << 24)
 #define HOOK_AGENT_TIMEOUT 600
-
-enum hook_kind {
-    HOOK_IGNORE, /* an event or tool vade has no use for */
-    HOOK_CAPTURE,
-    HOOK_SESSION_END,
-};
-
-struct hook_action {
-    enum hook_kind kind;
-    struct capture capture; /* HOOK_CAPTURE */
-    char *session_id;       /* HOOK_SESSION_END */
-    char *cwd;              /* HOOK_SESSION_END; NULL when the payload has none */
-};
-
-void hook_action_free(struct hook_action *a);
-
-/*
- * Map a Claude Code payload. PostToolUse and PostToolUseFailure on the Bash
- * tool become captures; SessionEnd becomes session-end authoring. db only
- * provides SQLite's JSON functions.
- */
-int hook_claude_code(sqlite3 *db, const char *payload, struct hook_action *a, struct buf *err);
-
-/* The exit code from a PostToolUseFailure error, whose first line reads "Exit code N". */
-int hook_exit_code(const char *error, int *code);
-
-/* A Claude Code session id: letters, digits, '.', '_' and '-', not starting with '-'. */
-int hook_valid_session(const char *id);
 
 /* A command line typed at a shell, without the newline a here-string adds, as a capture. */
 void hook_shell_capture(const char *line, const char *cwd, struct capture *c);
@@ -98,6 +70,7 @@ void hook_agent_prompt(const struct strlist *sigs, const struct strlist *example
  * Code run that resumes the conversation, when agent is set, then the drafting
  * model for what the agent neither wrote nor declined. Both go through the
  * intake in author.c, and each draft's scope picks its base. Reports go to log.
+ * The caller sets agent only for a harness whose row resumes.
  */
 int hook_session_end(const char *session, const char *cwd, int agent, FILE *log);
 

@@ -10,6 +10,7 @@
 #include "doctor.h"
 #include "draft.h"
 #include "entry.h"
+#include "harness.h"
 #include "hook.h"
 #include "kb.h"
 #include "logdb.h"
@@ -1722,31 +1723,35 @@ static FILE *authoring_log(void)
     return f;
 }
 
-/* The detached half of vade hook claude-code. */
-static int hook_claude_work(const char *payload, int agent)
+/* The detached half of vade hook <harness>. */
+static int hook_harness_work(const struct harness *h, const char *payload, int agent)
 {
-    struct hook_action a;
+    struct harness_action a;
     struct buf e = BUF_INIT;
     sqlite3 *db = NULL;
     int stored = 0;
     memset(&a, 0, sizeof a);
     int rc = capture_open(&db, &e);
     if (rc == 0)
-        rc = hook_claude_code(db, payload, &a, &e);
-    if (rc == 0 && a.kind == HOOK_CAPTURE)
+        rc = harness_map(db, h, payload, &a, &e);
+    if (rc == 0 && a.kind == HARNESS_CAPTURE)
         rc = capture_store(db, &a.capture, &stored, &e);
     sqlite3_close(db);
-    if (rc == 0 && a.kind == HOOK_SESSION_END) {
+    if (rc == 0 && a.kind == HARNESS_SESSION_END) {
         FILE *log = authoring_log();
-        rc = hook_session_end(a.session_id, a.cwd, agent, log ? log : stderr);
+        rc = hook_session_end(a.session_id, a.cwd, agent && h->resumes, log ? log : stderr);
         if (log)
             fclose(log);
         if (rc != 0)
             buf_puts(&e, "session-end authoring failed; see authoring.log");
     }
-    if (rc != 0)
-        log_error("vade hook claude-code", buf_str(&e));
-    hook_action_free(&a);
+    if (rc != 0) {
+        struct buf who = BUF_INIT;
+        buf_printf(&who, "vade hook %s", h->name);
+        log_error(who.ptr, buf_str(&e));
+        buf_free(&who);
+    }
+    harness_action_free(&a);
     buf_free(&e);
     return rc;
 }
@@ -1776,20 +1781,21 @@ static int hook_shell_work(const char *line, const char *cwd, const char *sessio
 }
 
 /*
- * vade hook exits 0 whatever happens: Claude Code shows a hook's stderr to
- * the model on exit 2, and a shell prompt must never stall or complain. It
- * hands its input to a worker, which is vade again under CLI_HOOK_WORKER.
+ * vade hook exits 0 whatever happens: an agent may show a hook's stderr to its
+ * model on exit 2, and a shell prompt must never stall or complain. It hands
+ * its input to a worker, which is vade again under CLI_HOOK_WORKER.
  */
 static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
     (void)out;
     const char *adapter = argc > 2 ? argv[2] : "";
-    int claude = strcmp(adapter, "claude-code") == 0, shell = strcmp(adapter, "shell") == 0;
-    int agent = 1, has_exit = 0, code = 0, bad = !claude && !shell;
+    const struct harness *h = harness_named(adapter);
+    int shell = strcmp(adapter, "shell") == 0;
+    int agent = 1, has_exit = 0, code = 0, bad = !h && !shell;
     const char *cwd = NULL, *session = NULL;
     for (int i = 3; i < argc && !bad; i++) {
         char *end;
-        if (claude && strcmp(argv[i], "--no-agent") == 0) {
+        if (h && strcmp(argv[i], "--no-agent") == 0) {
             agent = 0;
         } else if (shell && strcmp(argv[i], "--exit-code") == 0 && i + 1 < argc) {
             long v = strtol(argv[++i], &end, 10);
@@ -1817,8 +1823,8 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, st
         if (rc != 0)
             log_error("vade hook", buf_str(&e));
         else
-            rc = claude ? hook_claude_work(input.ptr, agent)
-                        : hook_shell_work(input.ptr, cwd, session, has_exit, code);
+            rc = h ? hook_harness_work(h, input.ptr, agent)
+                   : hook_shell_work(input.ptr, cwd, session, has_exit, code);
     } else if (read_all(in, HOOK_MAX_INPUT, &input) != 0) {
         log_error("vade hook", "input unreadable or over 16 MiB");
     } else if (!disabled()) {
@@ -1867,15 +1873,6 @@ static int cmd_shell_init(int argc, char *const argv[], FILE *in, struct term *o
 #define SETTINGS_MAX    (16u << 20)
 
 /* $CLAUDE_CONFIG_DIR, or ~/.claude. Left empty when neither is known. */
-static void claude_dir(struct buf *out)
-{
-    const char *dir = getenv("CLAUDE_CONFIG_DIR"), *home = getenv("HOME");
-    if (dir && *dir)
-        buf_puts(out, dir);
-    else if (home && *home)
-        buf_printf(out, "%s/.claude", home);
-}
-
 static void setup_plan(struct term *out, const struct hook_plan *plan, const char *remove,
                        const char *add)
 {
@@ -1990,14 +1987,14 @@ static int setup_claude(const char *self, int yes, FILE *in, struct term *out, s
     struct config cfg;
     struct doctor_env env;
     sqlite3 *db = NULL;
+    const struct harness *harness = harness_named("claude-code");
     const char *claude = "claude";
     char cwd[PATH_MAX];
     int rc = 1, have = 0;
     memset(&plan, 0, sizeof plan);
     memset(&cfg, 0, sizeof cfg);
 
-    claude_dir(&dir);
-    if (!dir.len) {
+    if (harness_home(harness, &dir) != 0) {
         term_say(err, "neither CLAUDE_CONFIG_DIR nor HOME is set, so Claude Code's settings "
                       "cannot be found");
         goto done;
@@ -2043,8 +2040,8 @@ static int setup_claude(const char *self, int yes, FILE *in, struct term *out, s
         goto done;
     rc = setup_mcp(claude, self, add.ptr, out, err) == 0 ? 0 : 1;
 
-    env = (struct doctor_env){self, dir.ptr, getcwd(cwd, sizeof cwd), now_ms(), disabled()};
-    if (doctor_settings(&env, out) == DOCTOR_FAIL)
+    env = (struct doctor_env){self, getcwd(cwd, sizeof cwd), now_ms(), disabled()};
+    if (doctor_settings(&env, harness, out) == DOCTOR_FAIL)
         rc = 1;
     if (rc == 0) {
         const char *sh = getenv("SHELL"), *base = sh ? strrchr(sh, '/') : NULL;
@@ -2112,9 +2109,9 @@ static int cmd_setup(int argc, char *const argv[], FILE *in, struct term *out, s
     return rc;
 }
 
-/* What doctor checks against: this vade, Claude Code's settings and the working directory. */
+/* What doctor checks against: this vade and the working directory. */
 struct checkup {
-    struct buf self, claude;
+    struct buf self;
     char cwd[PATH_MAX];
     struct doctor_env env;
 };
@@ -2123,15 +2120,12 @@ static void checkup_open(struct checkup *k, const char *argv0)
 {
     memset(k, 0, sizeof *k);
     self_path(argv0, &k->self);
-    claude_dir(&k->claude);
-    k->env = (struct doctor_env){k->self.ptr, k->claude.len ? k->claude.ptr : NULL,
-                                 getcwd(k->cwd, sizeof k->cwd), now_ms(), disabled()};
+    k->env = (struct doctor_env){k->self.ptr, getcwd(k->cwd, sizeof k->cwd), now_ms(), disabled()};
 }
 
 static void checkup_close(struct checkup *k)
 {
     buf_free(&k->self);
-    buf_free(&k->claude);
 }
 
 static int cmd_doctor(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
@@ -2531,14 +2525,15 @@ static const struct cli_command commands[] = {
     {
         .name = "hook",
         .group = CLI_PLUMBING,
-        .usage = "hook claude-code [--no-agent]\n"
+        .usage = "hook <harness> [--no-agent]\n"
                  "hook shell [--exit-code N] [--cwd DIR] [--session ID]",
-        .summary = "handle a Claude Code or shell hook, read on stdin",
-        .flags = {{"--no-agent", NULL, "skip the Claude Code run at session end"},
+        .summary = "handle an agent's or a shell's hook, read on stdin",
+        .flags = {{"--no-agent", NULL, "skip the agent's own run at session end"},
                   {"--exit-code", "N", "the status the line exited with"},
                   {"--cwd", "DIR", "the directory it ran in"},
                   {"--session", "ID", "the shell session it ran in"}},
-        .words = "claude-code shell",
+        .words = "shell",
+        .dynamic = "harnesses",
         .fits = word_one,
         .run = cmd_hook,
     },
@@ -2577,6 +2572,15 @@ const struct cli_command *cli_command(size_t k)
     return k < ARRAY_LEN(commands) ? &commands[k] : NULL;
 }
 
+void cli_usage(const struct cli_command *c, struct buf *out)
+{
+    struct buf names = BUF_INIT;
+    for (size_t k = 0; harness_at(k); k++)
+        buf_printf(&names, "%s%s", k ? "|" : "", harness_at(k)->name);
+    buf_replace(c->usage, "<harness>", names.ptr, out);
+    buf_free(&names);
+}
+
 /* Whether word is one of the space-separated words in list. */
 static int listed(const char *list, const char *word)
 {
@@ -2609,13 +2613,15 @@ static int word_help(const char *w, int nth, int bare)
 /* usage: vade and the first form, then each further form under it. */
 static void put_usage(const struct cli_command *c, struct term *t)
 {
-    struct buf b = BUF_INIT;
-    for (const char *p = c->usage; *p;) {
+    struct buf forms = BUF_INIT, b = BUF_INIT;
+    cli_usage(c, &forms);
+    for (const char *p = forms.ptr; *p;) {
         size_t n = strcspn(p, "\n");
-        buf_printf(&b, "%s%.*s\n", p == c->usage ? "usage: vade " : "       vade ", (int)n, p);
+        buf_printf(&b, "%s%.*s\n", p == forms.ptr ? "usage: vade " : "       vade ", (int)n, p);
         p += n + (p[n] == '\n');
     }
     term_line(t, "%s", b.ptr);
+    buf_free(&forms);
     buf_free(&b);
 }
 
@@ -2653,9 +2659,11 @@ static void overview(int all, struct term *out)
         for (size_t k = 0; k < ARRAY_LEN(commands); k++) {
             if ((int)commands[k].group != g)
                 continue;
-            struct buf b = BUF_INIT;
-            brief(commands[k].usage, &b);
+            struct buf forms = BUF_INIT, b = BUF_INIT;
+            cli_usage(&commands[k], &forms);
+            brief(forms.ptr, &b);
             term_table_add(&tb, (const char *const[]){b.ptr, commands[k].summary});
+            buf_free(&forms);
             buf_free(&b);
         }
     }
@@ -2753,6 +2761,9 @@ static int cmd_complete(int argc, char *const argv[], FILE *in, struct term *out
         for (size_t k = 0; k < ARRAY_LEN(commands); k++)
             if (complete_offered(&commands[k]))
                 buf_printf(&words, "%s\n", commands[k].name);
+    } else if (strcmp(kind, "harnesses") == 0) {
+        for (size_t k = 0; harness_at(k); k++)
+            buf_printf(&words, "%s\n", harness_at(k)->name);
     } else if (kbset_open(&kbs, getcwd(cwd, sizeof cwd) ? cwd : NULL, &e) == 0) {
         if (strcmp(kind, "ids") == 0) {
             struct view v;

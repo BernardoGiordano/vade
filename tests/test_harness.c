@@ -1,0 +1,399 @@
+#include "test.h"
+
+#include "harness.h"
+
+#include <stdlib.h>
+
+static sqlite3 *memdb(void)
+{
+    sqlite3 *db = NULL;
+    sqlite3_open(":memory:", &db);
+    return db;
+}
+
+#define BASH(event, extra)                                                                         \
+    "{\"session_id\": \"abc-1\", \"cwd\": \"/src/app\", \"hook_event_name\": \"" event "\","       \
+    " \"tool_name\": \"Bash\", \"tool_input\": {\"command\": \"make -j4 test\"" extra "}"
+
+/*
+ * Shapes a captured run did not show, derived from Codex's docs and the schema in
+ * Codex 0.166. test_codex_captured holds what a real run sent.
+ */
+#define CODEX_COMMON "\"session_id\": \"abc-1\", \"transcript_path\": null, \"cwd\": \"/src/app\""
+#define CODEX_TOOL(event, tool, input, rest)                                                       \
+    "{" CODEX_COMMON ", \"hook_event_name\": \"" event "\", \"model\": \"some-model\","            \
+    " \"turn_id\": \"t1\", \"permission_mode\": \"default\", \"tool_name\": \"" tool "\","         \
+    " \"tool_use_id\": \"c1\", \"tool_input\": " input rest "}"
+#define CODEX_BASH(response)                                                                       \
+    CODEX_TOOL("PostToolUse", "Bash", "{\"command\": \"make -j4 test\"}",                          \
+               ", \"tool_response\": " response)
+
+static void test_table(void)
+{
+    size_t rows = 0;
+    for (; harness_at(rows); rows++) {
+        const struct harness *h = harness_at(rows);
+        CHECK(harness_named(h->name) == h);
+        CHECK(h->label && h->agent && h->event && h->after && h->end && h->tool && h->shell_tool);
+        CHECK(h->command && h->cwd && h->session);
+        CHECK(h->home_env && h->home && h->hooks_file && h->project_files[0]);
+        if (h->exit_rule == HARNESS_EXIT_EVENT_TEXT)
+            CHECK(h->failed && h->exit_from && h->exit_prefix);
+    }
+    CHECK(rows >= 2);
+    CHECK(harness_named("cursor") == NULL);
+    CHECK(harness_named("shell") == NULL);
+    CHECK(harness_named("") == NULL);
+
+    /* Only a row with a resume recipe may reach the headless run. */
+    CHECK_INT(harness_named("claude-code")->resumes, 1);
+    CHECK_INT(harness_named("codex")->resumes, 0);
+}
+
+static void test_home(void)
+{
+    const struct harness *codex = harness_named("codex");
+    char *saved_home = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    char *saved_dir = getenv("CODEX_HOME") ? xstrdup(getenv("CODEX_HOME")) : NULL;
+    struct buf b = BUF_INIT;
+
+    setenv("HOME", "/h", 1);
+    setenv("CODEX_HOME", "/moved", 1);
+    CHECK_INT(harness_home(codex, &b), 0);
+    CHECK_STR(b.ptr, "/moved");
+
+    buf_reset(&b);
+    setenv("CODEX_HOME", "", 1);
+    CHECK_INT(harness_home(codex, &b), 0);
+    CHECK_STR(b.ptr, "/h/.codex");
+
+    buf_reset(&b);
+    unsetenv("CODEX_HOME");
+    unsetenv("HOME");
+    CHECK_INT(harness_home(codex, &b), -1);
+
+    if (saved_home)
+        setenv("HOME", saved_home, 1);
+    if (saved_dir)
+        setenv("CODEX_HOME", saved_dir, 1);
+    free(saved_home);
+    free(saved_dir);
+    buf_free(&b);
+}
+
+static void test_payloads(void)
+{
+    static const struct {
+        const char *harness;
+        const char *payload;
+        enum harness_kind kind;
+        int has_exit;
+        int exit_code;
+    } cases[] = {
+        {"claude-code",
+         BASH("PostToolUse",
+              "") ", \"tool_response\": {\"stdout\": \"ok\", \"interrupted\": false}}",
+         HARNESS_CAPTURE, 1, 0},
+        {"claude-code", BASH("PostToolUse", "") "}", HARNESS_CAPTURE, 1, 0},
+        {"claude-code", BASH("PostToolUse", ", \"run_in_background\": true") "}", HARNESS_CAPTURE,
+         0, 0},
+        {"claude-code", BASH("PostToolUse", "") ", \"tool_response\": {\"interrupted\": true}}",
+         HARNESS_CAPTURE, 0, 0},
+        {"claude-code",
+         BASH("PostToolUseFailure", "") ", \"error\": \"Exit code 2\\nmake: *** [test] Error 1\"}",
+         HARNESS_CAPTURE, 1, 2},
+        {"claude-code",
+         BASH("PostToolUseFailure", "") ", \"error\": \"Command timed out after 2m 0s\"}",
+         HARNESS_CAPTURE, 0, 0},
+        {"claude-code",
+         BASH("PostToolUseFailure", "") ", \"error\": \"Exit code 130\", \"is_interrupt\": true}",
+         HARNESS_CAPTURE, 0, 0},
+        {"claude-code", BASH("PostToolUseFailure", "") ", \"error\": 7}", HARNESS_CAPTURE, 0, 0},
+        {"claude-code",
+         "{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Write\","
+         " \"tool_input\": {\"file_path\": \"/x\"}}",
+         HARNESS_IGNORE, 0, 0},
+        {"claude-code", "{\"hook_event_name\": \"Stop\", \"session_id\": \"abc-1\"}",
+         HARNESS_IGNORE, 0, 0},
+
+        /* PostToolUse fires on a success and a failure alike, so neither records a code. */
+        {"codex", CODEX_BASH("\"ok\""), HARNESS_CAPTURE, 0, 0},
+        {"codex", CODEX_BASH("\"make: *** [test] Error 2\""), HARNESS_CAPTURE, 0, 0},
+        {"codex", CODEX_BASH("{\"stdout\": \"\", \"stderr\": \"boom\"}"), HARNESS_CAPTURE, 0, 0},
+        {"codex", CODEX_BASH("null"), HARNESS_CAPTURE, 0, 0},
+
+        /* Claude Code's failure event and error text mean nothing to this row. */
+        {"codex",
+         CODEX_TOOL("PostToolUseFailure", "Bash", "{\"command\": \"make -j4 test\"}",
+                    ", \"error\": \"Exit code 2\""),
+         HARNESS_IGNORE, 0, 0},
+        {"codex", CODEX_TOOL("PostToolUse", "apply_patch", "{\"command\": \"patch\"}", ""),
+         HARNESS_IGNORE, 0, 0},
+        {"codex", "{" CODEX_COMMON ", \"hook_event_name\": \"Stop\"}", HARNESS_IGNORE, 0, 0},
+    };
+    sqlite3 *db = memdb();
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        const struct harness *h = harness_named(cases[k].harness);
+        struct harness_action a;
+        struct buf err = BUF_INIT;
+        CHECK_INT(harness_map(db, h, cases[k].payload, &a, &err), 0);
+        CHECK_INT(a.kind, cases[k].kind);
+        if (a.kind == HARNESS_CAPTURE) {
+            CHECK_STR(a.capture.command, "make -j4 test");
+            CHECK_STR(a.capture.cwd, "/src/app");
+            CHECK_STR(a.capture.agent, h->agent);
+            CHECK_STR(a.capture.session_id, "abc-1");
+            CHECK_INT(a.capture.has_exit, cases[k].has_exit);
+            CHECK_INT(a.capture.exit_code, cases[k].exit_code);
+        }
+        harness_action_free(&a);
+        buf_free(&err);
+    }
+    sqlite3_close(db);
+}
+
+/*
+ * What Codex 0.166 sent through a hook during one codex exec run, with its paths and
+ * ids replaced. tool_response is the command's output alone, so exit 3 reads as empty.
+ */
+#define CAPTURED_COMMON                                                                            \
+    "{\"session_id\": \"01a1bbf0-0000-7000-8000-000000000000\","                                   \
+    " \"turn_id\": \"01a1bbf0-0000-7000-8000-000000000001\","                                      \
+    " \"transcript_path\": \"/home/u/.codex/sessions/2026/11/08/rollout.jsonl\","                  \
+    " \"cwd\": \"/home/u/work\", "
+#define CAPTURED_POST(command, response)                                                           \
+    CAPTURED_COMMON "\"hook_event_name\": \"PostToolUse\", \"model\": \"gpt-6.1-sol\","            \
+                    " \"permission_mode\": \"bypassPermissions\", \"tool_name\": \"Bash\","        \
+                    " \"tool_input\": {\"command\": \"" command "\"},"                             \
+                    " \"tool_response\": \"" response "\", \"tool_use_id\": \"exec-1\"}"
+
+static void test_codex_captured(void)
+{
+    static const struct {
+        const char *payload, *command;
+    } cases[] = {
+        {CAPTURED_POST("openssl rand -hex 4", "57ec9eaa\\n"), "openssl rand -hex 4"},
+        {CAPTURED_POST("sh -c 'exit 3'", ""), "sh -c 'exit 3'"},
+        {CAPTURED_POST("tar -tf /nonexistent-vade-probe.tar",
+                       "tar: /nonexistent-vade-probe.tar: m: No such file or directory\\n"),
+         "tar -tf /nonexistent-vade-probe.tar"},
+    };
+    const struct harness *h = harness_named("codex");
+    sqlite3 *db = memdb();
+    struct harness_action a;
+    struct buf err = BUF_INIT;
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        CHECK_INT(harness_map(db, h, cases[k].payload, &a, &err), 0);
+        CHECK_INT(a.kind, HARNESS_CAPTURE);
+        CHECK_STR(a.capture.command, cases[k].command);
+        CHECK_STR(a.capture.cwd, "/home/u/work");
+        CHECK_STR(a.capture.session_id, "01a1bbf0-0000-7000-8000-000000000000");
+        CHECK_STR(a.capture.agent, "codex");
+        CHECK_INT(a.capture.has_exit, 0);
+        harness_action_free(&a);
+    }
+
+    CHECK_INT(harness_map(db, h,
+                          "{\"session_id\": \"01a1bbf0-0000-7000-8000-000000000000\","
+                          " \"transcript_path\": \"/home/u/.codex/sessions/rollout.jsonl\","
+                          " \"cwd\": \"/home/u/work\", \"hook_event_name\": \"SessionEnd\","
+                          " \"reason\": \"other\"}",
+                          &a, &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_SESSION_END);
+    CHECK_STR(a.session_id, "01a1bbf0-0000-7000-8000-000000000000");
+    CHECK_STR(a.cwd, "/home/u/work");
+    harness_action_free(&a);
+    buf_free(&err);
+    sqlite3_close(db);
+}
+
+static void test_session_end(void)
+{
+    static const struct {
+        const char *harness;
+        const char *payload;
+        const char *session, *cwd;
+    } cases[] = {
+        {"claude-code",
+         "{\"session_id\": \"9f1c-22\", \"cwd\": \"/src/app\","
+         " \"hook_event_name\": \"SessionEnd\", \"reason\": \"other\"}",
+         "9f1c-22", "/src/app"},
+        {"claude-code", "{\"session_id\": \"s\", \"hook_event_name\": \"SessionEnd\"}", "s", NULL},
+        {"claude-code", "{\"session_id\": \"s\", \"cwd\": 3, \"hook_event_name\": \"SessionEnd\"}",
+         "s", NULL},
+        {"codex",
+         "{\"session_id\": \"019a-22\", \"transcript_path\": null, \"cwd\": \"/src/app\","
+         " \"hook_event_name\": \"SessionEnd\", \"reason\": \"other\"}",
+         "019a-22", "/src/app"},
+    };
+    sqlite3 *db = memdb();
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct harness_action a;
+        struct buf err = BUF_INIT;
+        CHECK_INT(harness_map(db, harness_named(cases[k].harness), cases[k].payload, &a, &err), 0);
+        CHECK_INT(a.kind, HARNESS_SESSION_END);
+        CHECK_STR(a.session_id, cases[k].session);
+        CHECK_STR(a.cwd, cases[k].cwd);
+        harness_action_free(&a);
+        buf_free(&err);
+    }
+    sqlite3_close(db);
+}
+
+static void test_errors(void)
+{
+    static const struct {
+        const char *harness;
+        const char *payload, *err;
+    } cases[] = {
+        {"claude-code", "not json", "claude-code: the payload is not valid JSON"},
+        {"claude-code", "[1]", "claude-code: the payload must be a JSON object"},
+        {"claude-code", "{\"tool_name\": \"Bash\"}",
+         "claude-code: the payload has no hook_event_name"},
+        {"claude-code", "{\"hook_event_name\": \"SessionEnd\"}",
+         "claude-code: SessionEnd carries no usable session_id"},
+        {"claude-code", "{\"hook_event_name\": \"SessionEnd\", \"session_id\": \"--resume\"}",
+         "claude-code: SessionEnd carries no usable session_id"},
+        {"claude-code", "{\"hook_event_name\": \"SessionEnd\", \"session_id\": 4}",
+         "claude-code: SessionEnd carries no usable session_id"},
+        {"claude-code",
+         "{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Bash\", \"tool_input\": {}}",
+         "capture: command must be a string"},
+        {"claude-code",
+         "{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Bash\","
+         " \"tool_input\": {\"command\": \"ls\"}, \"cwd\": 3}",
+         "capture: cwd must be a string"},
+        {"codex", "not json", "codex: the payload is not valid JSON"},
+        {"codex", "[1]", "codex: the payload must be a JSON object"},
+        {"codex", "{\"tool_name\": \"Bash\"}", "codex: the payload has no hook_event_name"},
+        {"codex", "{\"hook_event_name\": \"SessionEnd\", \"session_id\": \"-x\"}",
+         "codex: SessionEnd carries no usable session_id"},
+        {"codex", "{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Bash\"}",
+         "capture: command must be a string"},
+    };
+    sqlite3 *db = memdb();
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct harness_action a;
+        struct buf err = BUF_INIT;
+        CHECK_INT(harness_map(db, harness_named(cases[k].harness), cases[k].payload, &a, &err), -1);
+        CHECK_STR(err.ptr, cases[k].err);
+        CHECK(a.session_id == NULL && a.capture.command == NULL);
+        buf_free(&err);
+    }
+    sqlite3_close(db);
+}
+
+/* The row alone decides the mapping, so a payload of another shape needs only another row. */
+static void test_row_decides(void)
+{
+    static const struct harness row = {
+        .name = "plugin",
+        .agent = "plugin-agent",
+        .event = "$.type",
+        .after = "tool.execute.after",
+        .end = "session.deleted",
+        .tool = "$.tool",
+        .shell_tool = "bash",
+        .command = "$.args.command",
+        .cwd = "$.directory",
+        .session = "$.sessionID",
+    };
+    sqlite3 *db = memdb();
+    struct harness_action a;
+    struct buf err = BUF_INIT;
+
+    CHECK_INT(harness_map(db, &row,
+                          "{\"type\": \"tool.execute.after\", \"tool\": \"bash\","
+                          " \"args\": {\"command\": \"ls -a\"}, \"directory\": \"/w\","
+                          " \"sessionID\": \"p1\"}",
+                          &a, &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_CAPTURE);
+    CHECK_STR(a.capture.command, "ls -a");
+    CHECK_STR(a.capture.cwd, "/w");
+    CHECK_STR(a.capture.session_id, "p1");
+    CHECK_STR(a.capture.agent, "plugin-agent");
+    CHECK_INT(a.capture.has_exit, 0);
+    harness_action_free(&a);
+
+    CHECK_INT(harness_map(db, &row,
+                          "{\"type\": \"tool.execute.after\", \"tool\": \"Bash\","
+                          " \"args\": {\"command\": \"ls -a\"}}",
+                          &a, &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_IGNORE);
+    harness_action_free(&a);
+
+    CHECK_INT(
+        harness_map(db, &row, "{\"type\": \"session.deleted\", \"sessionID\": \"p1\"}", &a, &err),
+        0);
+    CHECK_INT(a.kind, HARNESS_SESSION_END);
+    CHECK_STR(a.session_id, "p1");
+    harness_action_free(&a);
+
+    CHECK_INT(harness_map(db, &row, "{\"hook_event_name\": \"PostToolUse\"}", &a, &err), -1);
+    CHECK_STR(err.ptr, "plugin: the payload has no type");
+    buf_free(&err);
+    sqlite3_close(db);
+}
+
+static void test_exit_text(void)
+{
+    static const struct {
+        const char *in, *prefix;
+        int rc, code;
+    } cases[] = {
+        {"Exit code 1", "Exit code ", 0, 1},
+        {"Exit code 127\ncommand not found", "Exit code ", 0, 127},
+        {"Exit code 0\r\n", "Exit code ", 0, 0},
+        {"Exit code -1", "Exit code ", -1, 0},
+        {"Exit code 3x", "Exit code ", -1, 0},
+        {"Exit code ", "Exit code ", -1, 0},
+        {"Exit code 99999999999", "Exit code ", -1, 0},
+        {"exit code 1", "Exit code ", -1, 0},
+        {"Command timed out", "Exit code ", -1, 0},
+        {NULL, "Exit code ", -1, 0},
+        {"exited with 4", "exited with ", 0, 4},
+        {"Exit code 4", "exited with ", -1, 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        int code = 0;
+        CHECK_INT(harness_exit_text(cases[k].in, cases[k].prefix, &code), cases[k].rc);
+        CHECK_INT(code, cases[k].code);
+    }
+}
+
+static void test_valid_session(void)
+{
+    static const struct {
+        const char *id;
+        int ok;
+    } cases[] = {
+        {"0b1c6f3e-9a2d-4f1e-8c3b-2d4e5f6a7b8c", 1},
+        {"session_1.2", 1},
+        {"", 0},
+        {"-x", 0},
+        {"a b", 0},
+        {"a;rm", 0},
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+         "a"
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++)
+        CHECK_INT(harness_valid_session(cases[k].id), cases[k].ok);
+}
+
+void suite_harness(void)
+{
+    RUN(test_table);
+    RUN(test_home);
+    RUN(test_payloads);
+    RUN(test_codex_captured);
+    RUN(test_session_end);
+    RUN(test_errors);
+    RUN(test_row_decides);
+    RUN(test_exit_text);
+    RUN(test_valid_session);
+}

@@ -14,6 +14,10 @@ unset VADE_SHELL VADE_AGENT VADE_SESSION VADE_DISABLE NO_COLOR ANTHROPIC_API_KEY
     CLAUDE_PROJECT_DIR CLAUDE_CONFIG_DIR
 trap 'rm -rf "$VADE_HOME"' EXIT
 
+# A real Codex on this machine must not show up here.
+CODEX_HOME=$VADE_HOME/no-codex
+export CODEX_HOME
+
 # git must not read the developer's configuration, and needs an identity to commit.
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 GIT_AUTHOR_NAME='vade test' GIT_AUTHOR_EMAIL=test@vade.invalid
@@ -402,6 +406,33 @@ printf '%s\n' "{\"session_id\":\"cs2\",\"cwd\":\"$VADE_HOME\",\"hook_event_name\
     | "$VADE" hook claude-code
 wait_file "$VADE_HOME/authoring.log" "created    dig/mirror-tree"
 
+# Codex hook payloads, shaped like a captured run, land through the row of their own.
+printf '%s\n' '{"session_id":"cx1","turn_id":"t1","transcript_path":"/home/u/.codex/sessions/rollout.jsonl","cwd":"/src","hook_event_name":"PostToolUse","model":"m","permission_mode":"default","tool_name":"Bash","tool_input":{"command":"nmap -sV scanme.example"},"tool_response":"","tool_use_id":"c1"}' \
+    | "$VADE" hook codex
+printf '%s\n' '{"session_id":"cx1","cwd":"/src","hook_event_name":"PostToolUse","tool_name":"apply_patch","tool_input":{"command":"tcpdump -nn"},"tool_response":"ok"}' \
+    | "$VADE" hook codex
+wait_for "nmap::-sV"
+expect_not "$("$VADE" new --all)" "tcpdump" "codex: another tool is ignored"
+set +e; echo 'not json' | "$VADE" hook codex 2>/dev/null; rc=$?; set -e
+expect_eq "$rc" 0 "codex: hook exits 0 on a bad payload"
+wait_file "$VADE_HOME/errors.log" "vade hook codex: codex: the payload is not valid JSON"
+
+# A Codex session has no resume recipe, so its end goes straight to the model.
+printf '#!/bin/sh\necho ran > "$VADE_HOME/claude.ran"\n' > "$VADE_HOME/claude"
+printf '%s\n' "{\"session_id\":\"cx1\",\"transcript_path\":\"/home/u/.codex/sessions/rollout.jsonl\",\"cwd\":\"$VADE_HOME\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"other\"}" \
+    | "$VADE" hook codex
+wait_file "$VADE_HOME/authoring.log" "created    nmap/mirror-tree"
+[ ! -e "$VADE_HOME/claude.ran" ] || fail "a Codex session end ran claude"
+ok
+
+# An unknown harness still exits 0, and says so only in the log.
+set +e; err=$(echo '{}' | "$VADE" hook cursor 2>&1 >/dev/null); rc=$?; set -e
+expect_eq "$rc" 0 "an unknown harness exits 0"
+expect_has "$err" "usage: vade hook claude-code|codex" "usage names the harness rows"
+wait_file "$VADE_HOME/errors.log" "vade hook: unknown adapter or argument"
+expect_eq "$("$VADE" __complete harnesses | tr '\n' ' ')" "claude-code codex " \
+    "completion offers the harness rows"
+
 # The user's own shell, through the bash snippet in an interactive shell.
 expect_has "$("$VADE" shell-init zsh)" "add-zsh-hook preexec" "shell-init zsh"
 if command -v bash >/dev/null 2>&1; then
@@ -445,6 +476,53 @@ mv "$DOC/cut.json" "$DOC/.claude/settings.json"
 set +e; out=$(cd "$DOC" && HOME=$DOC "$VADE" doctor); rc=$?; set -e
 expect_eq "$rc" 1 "doctor fails a settings file copied with its lines cut"
 expect_has "$out" "is not valid JSON at line 9, column 41" "doctor points at the cut line"
+
+# vade doctor checks each harness it finds. This home has none, and Codex and pi have captured.
+HAR=$VADE_HOME/harness-home
+mkdir -p "$HAR/vade"
+in_har() { (cd "$HAR" && HOME=$HAR VADE_HOME=$HAR/vade CODEX_HOME= "$@"); }
+in_har "$VADE" init >/dev/null
+printf '{"command": "git status", "agent": "codex"}' | in_har "$VADE" capture
+printf '{"command": "ls -la", "agent": "pi"}' | in_har "$VADE" capture
+set +e; out=$(in_har "$VADE" doctor); rc=$?; set -e
+expect_eq "$rc" 0 "doctor passes captures from harnesses it does not find"
+expect_not "$out" "settings  " "a harness not on the machine says nothing"
+expect_not "$(in_har "$VADE")" "vade setup" "status names no setup for a harness not here"
+
+# Codex found with no hooks: pi still captures, so doctor warns and shows the hooks to add.
+mkdir -p "$HAR/.codex"
+set +e; out=$(in_har "$VADE" doctor); rc=$?; set -e
+expect_eq "$rc" 0 "a found harness with no hooks only warns while another captures"
+expect_has "$out" "warn  settings  no settings file runs vade hook codex" "doctor names codex"
+expect_has "$out" '"PostToolUse": [{"matcher": "Bash", "hooks":' "doctor shows the hook to add"
+
+# With its hooks in hooks.json, doctor asks for the trust step until a command proves it.
+cat >"$HAR/.codex/hooks.json" <<JSON
+{"hooks": {
+  "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "$VADE hook codex"}]}],
+  "SessionEnd": [{"hooks": [{"type": "command", "command": "$VADE hook codex"}]}]
+}}
+JSON
+out=$(in_har "$VADE" doctor)
+expect_has "$out" "runs this vade on PostToolUse, SessionEnd" "doctor reads the Codex hooks"
+expect_has "$out" "warn  settings  Codex skips new or changed hooks" "doctor warns about trust"
+expect_has "$out" "run /hooks in Codex" "doctor points at the trust step"
+sleep 1
+printf '%s\n' '{"session_id":"t1","cwd":"/src","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"uname -a"},"tool_response":"ok"}' \
+    | in_har "$VADE" hook codex
+i=0
+until case "$(in_har "$VADE" doctor)" in *"a Codex command reached vade after"*) true ;; *) false ;; esac; do
+    [ $i -lt 50 ] || fail "doctor never saw the Codex hook run"
+    sleep 0.1
+    i=$((i + 1))
+done
+ok
+
+# Broken Codex config fails whoever else captures.
+printf '{"hooks": {},}\n' >"$HAR/.codex/hooks.json"
+set +e; out=$(in_har "$VADE" doctor); rc=$?; set -e
+expect_eq "$rc" 1 "doctor fails a hooks.json that does not parse"
+expect_has "$out" "so Codex ignores all of it" "doctor names the harness that ignores it"
 
 # Digest, quiz, sync, completion ------------------------------------------------
 

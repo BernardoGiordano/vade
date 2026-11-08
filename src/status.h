@@ -14,8 +14,8 @@
  *   quiz     the entries due
  *
  * Before there is a knowledge base or a capture, it shows the commands that
- * start vade instead. It writes nothing: log.db opens read-only, and a
- * missing log reads as empty.
+ * start vade on this machine instead. It writes nothing: log.db opens
+ * read-only, and a missing log reads as empty.
  */
 void status_print(const struct doctor_env *env, struct term *out);
 

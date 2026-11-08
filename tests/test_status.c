@@ -42,6 +42,7 @@ static void fixture_begin(struct fixture *f)
     snprintf(f->claude, sizeof f->claude, "%s/claude", f->home);
     snprintf(f->cwd, sizeof f->cwd, "%s", f->home);
     chmod(f->vade, 0755);
+    setenv("CLAUDE_CONFIG_DIR", f->claude, 1);
 }
 
 /* Settings that hook this vade, and a session end on record, so doctor finds the chain sound. */
@@ -78,7 +79,7 @@ static void capture_at(const char *agent, const char *command, long long ts_ms)
 /* What bare vade prints to a terminal without colour. */
 static char *render(const struct fixture *f)
 {
-    struct doctor_env env = {f->vade, f->claude, f->cwd, NOW_MS, 0};
+    struct doctor_env env = {f->vade, f->cwd, NOW_MS, 0};
     struct term t;
     struct buf b = BUF_INIT;
     FILE *out = tmpfile();
@@ -95,6 +96,7 @@ static void test_start(void)
 {
     struct fixture f;
     fixture_begin(&f);
+    test_file("claude/.keep", "");
     char *out = render(&f);
     CHECK_STR(out, "vade has nothing yet. Two commands start it:\n"
                    "  vade init               start a knowledge base\n"
@@ -123,6 +125,73 @@ static void test_start(void)
                    "quiz     nothing due\n"
                    "  vade setup claude-code  captures the commands Claude Code runs\n"
                    "  vade help  lists every command\n");
+    free(out);
+    test_home_end();
+}
+
+/* The start screen and the next step name only what is on this machine. */
+static void test_start_by_harness(void)
+{
+    static const struct {
+        const char *claude, *codex; /* a file in that harness's home; NULL when it is not here */
+        const char *start_has, *start_hasnt;
+        const char *next_has, *next_hasnt;
+    } cases[] = {
+        {NULL, NULL,
+         "Two commands start it:\n"
+         "  vade init                 start a knowledge base\n"
+         "  vade shell-init zsh|bash  print the snippet that logs the commands you type\n",
+         "vade setup", "  vade doctor  says which link of the capture chain fails\n", "vade setup"},
+        {NULL, "codex/.keep",
+         "Two commands start it:\n"
+         "  vade init    start a knowledge base\n"
+         "  vade doctor  say how to capture the commands Codex runs\n",
+         "vade setup", "  vade doctor  says which link of the capture chain fails\n", "vade setup"},
+        {"claude/.keep", "codex/.keep",
+         "  vade setup claude-code  capture the commands Claude Code runs\n", "vade doctor",
+         "  vade setup claude-code  captures the commands Claude Code runs\n", "  vade doctor"},
+        {"claude/.keep", NULL, "  vade setup claude-code  capture the commands Claude Code runs\n",
+         "shell-init", "  vade setup claude-code  captures the commands Claude Code runs\n",
+         "  vade doctor"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct fixture f;
+        fixture_begin(&f);
+        if (cases[k].claude)
+            test_file(cases[k].claude, "");
+        if (cases[k].codex)
+            test_file(cases[k].codex, "");
+        char *out = render(&f);
+        if (!strstr(out, cases[k].start_has) || strstr(out, cases[k].start_hasnt))
+            test_fail(__FILE__, __LINE__, "case %zu start:\n%s", k, out);
+        free(out);
+        test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+        out = render(&f);
+        if (!strstr(out, cases[k].next_has) || strstr(out, cases[k].next_hasnt))
+            test_fail(__FILE__, __LINE__, "case %zu next:\n%s", k, out);
+        free(out);
+        test_home_end();
+    }
+
+    /* Hooks already in place leave only the base to start. */
+    struct fixture f;
+    fixture_begin(&f);
+    sound_chain(&f);
+    char *out = render(&f);
+    CHECK_STR(out, "vade has nothing yet. One command starts it:\n"
+                   "  vade init  start a knowledge base\n"
+                   "  vade help  lists every command\n");
+    free(out);
+    test_home_end();
+
+    /* Captures from agents not found here are no failure, and name nothing to set up. */
+    fixture_begin(&f);
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    capture_at("codex", "git status", NOW_MS - HOUR_MS);
+    capture_at("pi", "ls -la", NOW_MS - 2 * HOUR_MS);
+    out = render(&f);
+    CHECK(strstr(out, "vade doctor finds a failure") == NULL);
+    CHECK(strstr(out, "vade setup") == NULL);
     free(out);
     test_home_end();
 }
@@ -226,6 +295,7 @@ static void test_project_and_broken_log(void)
 void suite_status(void)
 {
     RUN(test_start);
+    RUN(test_start_by_harness);
     RUN(test_stages);
     RUN(test_project_and_broken_log);
 }

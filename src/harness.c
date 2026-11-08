@@ -1,0 +1,248 @@
+#include "harness.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const struct harness harnesses[] = {
+    {
+        .name = "claude-code",
+        .label = "Claude Code",
+        .agent = "claude-code",
+        .event = "$.hook_event_name",
+        .after = "PostToolUse",
+        .failed = "PostToolUseFailure",
+        .end = "SessionEnd",
+        .tool = "$.tool_name",
+        .shell_tool = "Bash",
+        .command = "$.tool_input.command",
+        .cwd = "$.cwd",
+        .session = "$.session_id",
+
+        /* A background command has not finished, and an interrupted one has no code. */
+        .exit_rule = HARNESS_EXIT_EVENT_TEXT,
+        .exit_from = "$.error",
+        .exit_prefix = "Exit code ",
+        .no_exit = {"$.tool_input.run_in_background", "$.tool_response.interrupted",
+                    "$.is_interrupt"},
+        .resumes = 1,
+
+        .home_env = "CLAUDE_CONFIG_DIR",
+        .home = ".claude",
+        .hooks_file = "settings.json",
+        .project_files = {".claude/settings.json", ".claude/settings.local.json"},
+        .disable_key = "$.disableAllHooks",
+        .setup = "setup claude-code",
+    },
+    {
+        .name = "codex",
+        .label = "Codex",
+        .agent = "codex",
+        .event = "$.hook_event_name",
+        .after = "PostToolUse",
+        .end = "SessionEnd",
+        .tool = "$.tool_name",
+        .shell_tool = "Bash",
+        .command = "$.tool_input.command",
+        .cwd = "$.cwd",
+        .session = "$.session_id",
+
+        /* PostToolUse fires on nonzero exits too, and the payload names no exit code. */
+        .exit_rule = HARNESS_EXIT_NONE,
+
+        .home_env = "CODEX_HOME",
+        .home = ".codex",
+        .hooks_file = "hooks.json",
+        .project_files = {".codex/hooks.json"},
+        .trust = "/hooks",
+    },
+};
+
+const struct harness *harness_at(size_t k)
+{
+    return k < ARRAY_LEN(harnesses) ? &harnesses[k] : NULL;
+}
+
+const struct harness *harness_named(const char *name)
+{
+    for (size_t k = 0; k < ARRAY_LEN(harnesses); k++)
+        if (strcmp(name, harnesses[k].name) == 0)
+            return &harnesses[k];
+    return NULL;
+}
+
+int harness_home(const struct harness *h, struct buf *out)
+{
+    const char *dir = getenv(h->home_env), *home = getenv("HOME");
+    if (dir && *dir)
+        buf_puts(out, dir);
+    else if (home && *home)
+        buf_printf(out, "%s/%s", home, h->home);
+    else
+        return -1;
+    return 0;
+}
+
+void harness_action_free(struct harness_action *a)
+{
+    capture_free(&a->capture);
+    free(a->session_id);
+    free(a->cwd);
+    memset(a, 0, sizeof *a);
+}
+
+/* The mapping -------------------------------------------------------------- */
+
+/* The JSON type and value at path ?2 of the payload ?1. No row when ?1 is not JSON. */
+static const char field_sql[] =
+    "SELECT json_type(?1, ?2), json_extract(?1, ?2) WHERE json_valid(?1)";
+
+/* The capture contract, from the row's sources and the exit code worked out from them. */
+static const char contract_sql[] =
+    "SELECT json_object('command', json_extract(?1, ?2), 'cwd', json_extract(?1, ?3),"
+    " 'session_id', json_extract(?1, ?4), 'agent', ?5, 'exit_code', ?6)";
+
+static const char *col(sqlite3_stmt *st, int i)
+{
+    return (const char *)sqlite3_column_text(st, i);
+}
+
+static int is(const char *s, const char *want)
+{
+    return s && want && strcmp(s, want) == 0;
+}
+
+/* Move st onto the value at path and return its text, or NULL when there is none. */
+static const char *field(sqlite3_stmt *st, const char *path)
+{
+    sqlite3_reset(st);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
+    return sqlite3_step(st) == SQLITE_ROW ? col(st, 1) : NULL;
+}
+
+int harness_exit_text(const char *text, const char *prefix, int *code)
+{
+    size_t n = strlen(prefix);
+    if (!text || strncmp(text, prefix, n) != 0)
+        return -1;
+    const char *p = text + n;
+    if (!isdigit((unsigned char)*p))
+        return -1;
+    char *end;
+    errno = 0;
+    long v = strtol(p, &end, 10);
+    if (errno != 0 || v > INT_MAX || (*end && *end != '\n' && *end != '\r'))
+        return -1;
+    *code = (int)v;
+    return 0;
+}
+
+int harness_valid_session(const char *id)
+{
+    size_t n = strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-");
+    return n > 0 && n <= 128 && !id[n] && id[0] != '-';
+}
+
+/* Whether the payload gives the captured command's exit code, under the row's rule. */
+static int exit_code(sqlite3_stmt *st, const struct harness *h, int failed, int *code)
+{
+    for (size_t k = 0; k < HARNESS_NO_EXIT && h->no_exit[k]; k++) {
+        field(st, h->no_exit[k]);
+        if (sqlite3_column_int(st, 1))
+            return 0;
+    }
+    switch (h->exit_rule) {
+    case HARNESS_EXIT_EVENT_TEXT:
+        if (!failed)
+            return 1;
+        field(st, h->exit_from);
+        return is(col(st, 0), "text") && harness_exit_text(col(st, 1), h->exit_prefix, code) == 0;
+    case HARNESS_EXIT_NONE:
+        break;
+    }
+    return 0;
+}
+
+static int map_capture(sqlite3 *db, sqlite3_stmt *fields, const struct harness *h,
+                       const char *payload, int failed, struct capture *c, struct buf *err)
+{
+    int code = 0, has_exit = exit_code(fields, h, failed, &code);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, contract_sql, -1, &st, NULL) != SQLITE_OK) {
+        buf_printf(err, "%s: %s", h->name, sqlite3_errmsg(db));
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, payload, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, h->command, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, h->cwd, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, h->session, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 5, h->agent, -1, SQLITE_STATIC);
+    if (has_exit)
+        sqlite3_bind_int(st, 6, code);
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW)
+        rc = capture_parse_json(db, col(st, 0), c, err);
+    else
+        buf_printf(err, "%s: %s", h->name, sqlite3_errmsg(db));
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static int map_session_end(sqlite3_stmt *fields, const struct harness *h, struct harness_action *a,
+                           struct buf *err)
+{
+    const char *id = field(fields, h->session);
+    if (!is(col(fields, 0), "text") || !harness_valid_session(id)) {
+        buf_printf(err, "%s: %s carries no usable session_id", h->name, h->end);
+        return -1;
+    }
+    a->session_id = xstrdup(id);
+    const char *cwd = field(fields, h->cwd);
+    a->cwd = is(col(fields, 0), "text") ? xstrdup(cwd) : NULL;
+    a->kind = HARNESS_SESSION_END;
+    return 0;
+}
+
+static int map_event(sqlite3 *db, sqlite3_stmt *fields, const struct harness *h,
+                     const char *payload, struct harness_action *a, struct buf *err)
+{
+    const char *event = field(fields, h->event);
+    if (!event) {
+        buf_printf(err, "%s: the payload has no %s", h->name, h->event + strlen("$."));
+        return -1;
+    }
+    int end = is(event, h->end), after = is(event, h->after), failed = is(event, h->failed);
+    if (end)
+        return map_session_end(fields, h, a, err);
+    if (!(after || failed) || !is(field(fields, h->tool), h->shell_tool))
+        return 0;
+    int rc = map_capture(db, fields, h, payload, failed, &a->capture, err);
+    a->kind = rc == 0 ? HARNESS_CAPTURE : HARNESS_IGNORE;
+    return rc;
+}
+
+int harness_map(sqlite3 *db, const struct harness *h, const char *payload, struct harness_action *a,
+                struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    memset(a, 0, sizeof *a);
+    if (sqlite3_prepare_v2(db, field_sql, -1, &st, NULL) != SQLITE_OK) {
+        buf_printf(err, "%s: %s", h->name, sqlite3_errmsg(db));
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, payload, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, "$", -1, SQLITE_STATIC);
+    int rc = -1;
+    if (sqlite3_step(st) != SQLITE_ROW)
+        buf_printf(err, "%s: the payload is not valid JSON", h->name);
+    else if (!is(col(st, 0), "object"))
+        buf_printf(err, "%s: the payload must be a JSON object", h->name);
+    else
+        rc = map_event(db, st, h, payload, a, err);
+    sqlite3_finalize(st);
+    if (rc != 0)
+        harness_action_free(a);
+    return rc;
+}

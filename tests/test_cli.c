@@ -4,6 +4,7 @@
 #include "cli.h"
 #include "config.h"
 #include "entry.h"
+#include "harness.h"
 #include "hook.h"
 #include "kb.h"
 #include "quiz.h"
@@ -68,6 +69,7 @@ static void test_help_version(void)
     /* vade alone says where things stand; on a fresh home, how to start. */
     const char *home = test_home_begin();
     setenv("CLAUDE_CONFIG_DIR", "cc", 1);
+    test_file("cc/.keep", "");
     struct result r = cli(NULL, (const char *const[]){"vade", NULL});
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.out, "vade has nothing yet. Two commands start it:\n"
@@ -818,6 +820,43 @@ static void test_hook(void)
     log = test_slurp("errors.log");
     CHECK(log && strstr(log, "vade hook: input unreadable or over 16 MiB"));
     free(log);
+
+    /* Codex payloads, shaped like a captured run: a command lands with no exit code. */
+    r = CLI("{\"session_id\": \"cx1\", \"transcript_path\": null, \"cwd\": \"/src\","
+            " \"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Bash\","
+            " \"tool_input\": {\"command\": \"make -j8 check\"}, \"tool_response\": \"failed\"}",
+            "hook", "codex");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    CHECK_STR(r.err, "");
+    result_free(&r);
+    CHECK_INT(wait_count("SELECT COUNT(*) FROM captures WHERE agent = 'codex' AND"
+                         " session_id = 'cx1' AND cwd = '/src' AND exit_code IS NULL",
+                         1),
+              1);
+    r = CLI("{\"session_id\": \"cx1\", \"hook_event_name\": \"SessionEnd\", \"reason\": \"other\"}",
+            "hook", "codex", "--no-agent");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    log = wait_file("authoring.log", " session cx1\n");
+    free(log);
+    r = CLI("not json", "hook", "codex");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    log = wait_file("errors.log", "vade hook codex: codex: the payload is not valid JSON");
+    free(log);
+
+    /* Usage and completion name every row of the harness table. */
+    r = CLI(NULL, "hook", "--help");
+    struct result words = CLI(NULL, "__complete", "harnesses");
+    CHECK_INT(words.rc, 0);
+    for (size_t k = 0; harness_at(k); k++) {
+        CHECK(strstr(r.out, harness_at(k)->name) != NULL);
+        CHECK(strstr(words.out, harness_at(k)->name) != NULL);
+    }
+    CHECK(strstr(r.out, "<harness>") == NULL);
+    result_free(&r);
+    result_free(&words);
     test_home_end();
 }
 
@@ -1056,8 +1095,9 @@ static void test_doctor(void)
     struct buf claude = BUF_INIT;
     buf_printf(&claude, "%s/claude", home);
     setenv("HOME", home, 1);
+    test_file(".claude/.keep", "");
 
-    /* Nothing set up: no settings, no log, no base. */
+    /* Claude Code here and nothing set up: no settings, no log, no base. */
     struct result r = CLI(NULL, "doctor");
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.out, "fail  settings  no settings file runs vade hook claude-code") != NULL);
@@ -1842,8 +1882,10 @@ static void test_completion_command(void)
     CHECK(strstr(r.out, "help)\n    printf '%s\\n' --all\n") != NULL);
     CHECK(strstr(r.out, " __complete commands\n") != NULL);
     CHECK(strstr(r.out, "--full)\n") != NULL);
-    CHECK(strstr(r.out, "hook)\n    printf '%s\\n' claude-code shell --no-agent --exit-code --cwd "
-                        "--session\n") != NULL);
+    CHECK(
+        strstr(r.out, "hook)\n    printf '%s\\n' shell --no-agent --exit-code --cwd --session\n") !=
+        NULL);
+    CHECK(strstr(r.out, " __complete harnesses\n") != NULL);
     result_free(&r);
     test_home_end();
 }
@@ -2149,7 +2191,7 @@ static void test_help(void)
     r = CLI(NULL, "help", "--all");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.out, "\nplumbing:\n  capture ") != NULL);
-    CHECK(strstr(r.out, "\n  hook claude-code ") != NULL);
+    CHECK(strstr(r.out, "\n  hook claude-code") != NULL);
     CHECK(strstr(r.out, "__") == NULL);
     result_free(&r);
 
@@ -2176,8 +2218,10 @@ static void test_help(void)
         const struct cli_command *c = cli_command(k);
         if (!c->name || c->group == CLI_HIDDEN || strcmp(c->name, "--") == 0)
             continue;
-        struct buf want = BUF_INIT;
-        buf_printf(&want, "usage: vade %.*s\n", (int)strcspn(c->usage, "\n"), c->usage);
+        struct buf want = BUF_INIT, forms = BUF_INIT;
+        cli_usage(c, &forms);
+        buf_printf(&want, "usage: vade %.*s\n", (int)strcspn(forms.ptr, "\n"), forms.ptr);
+        buf_free(&forms);
         r = cli(NULL, (const char *const[]){"vade", c->name, "--help", NULL});
         struct result named = cli(NULL, (const char *const[]){"vade", "help", c->name, NULL});
         if (r.rc != 0 || strncmp(r.out, want.ptr, want.len) != 0 || strcmp(r.err, "") != 0)
@@ -2316,7 +2360,9 @@ static void test_command_table(void)
             test_fail(__FILE__, __LINE__, "%s: no usage or summary", c->name ? c->name : "query");
         if (!c->name || !c->usage)
             continue;
-        for (const char *p = c->usage; *p;) {
+        struct buf forms = BUF_INIT;
+        cli_usage(c, &forms);
+        for (const char *p = forms.ptr; *p;) {
             size_t n = strcspn(p, "\n");
             struct strlist argv = STRLIST_INIT;
             form_argv(c, p, n, NULL, &argv);
@@ -2326,7 +2372,7 @@ static void test_command_table(void)
         for (size_t j = 0; j < CLI_FLAGS && c->flags[j].name; j++) {
             const struct cli_flag *f = &c->flags[j];
             int shown = 0;
-            for (const char *p = c->usage; *p;) {
+            for (const char *p = forms.ptr; *p;) {
                 size_t n = strcspn(p, "\n");
                 struct strlist argv = STRLIST_INIT;
                 if (form_argv(c, p, n, f, &argv) && !shown) {
@@ -2345,6 +2391,7 @@ static void test_command_table(void)
             if (!shown)
                 test_fail(__FILE__, __LINE__, "%s %s: in no usage form", c->name, f->name);
         }
+        buf_free(&forms);
     }
     unsetenv("VADE_DISABLE");
     unsetenv("CLAUDE_CONFIG_DIR");
