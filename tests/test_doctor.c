@@ -3,7 +3,7 @@
 #include "capture.h"
 #include "doctor.h"
 #include "harness.h"
-#include "hook.h"
+#include "install.h"
 #include "kb.h"
 
 #include <stdlib.h>
@@ -174,15 +174,18 @@ static void test_settings(void)
          {{NULL, NULL, NULL}},
          DOCTOR_FAIL,
          {"has no vade hooks"}},
+        {"{}", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"has no vade hooks"}},
+
+        /* Setup refuses these, and doctor says why in the same words. */
         {"{\"hooks\": [1, 2], \"other\": {\"PostToolUse\": 1}}",
          {{NULL, NULL, NULL}},
          DOCTOR_FAIL,
-         {"has no vade hooks"}},
+         {"has a hooks key that is not an object, so Claude Code cannot read its hooks"}},
         {"{\"hooks\": {\"PostToolUse\": \"x\", \"SessionEnd\": [3]}}",
          {{NULL, NULL, NULL}},
          DOCTOR_FAIL,
-         {"has no vade hooks"}},
-        {"{}", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"has no vade hooks"}},
+         {"has a hooks.PostToolUse key that is not an array, so Claude Code cannot read its "
+          "hooks"}},
         {"[]", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"holds JSON but not an object"}},
         {"{\"disableAllHooks\": true}",
          {{NULL, NULL, NULL}},
@@ -200,7 +203,8 @@ static void test_settings(void)
         {"{\"hooks\": {},}",
          {{NULL, NULL, NULL}},
          DOCTOR_FAIL,
-         {"is not valid JSON, so Claude Code ignores all of it; JSON allows no comments"}},
+         {"is not valid JSON, which allows no comments or trailing commas, so Claude Code ignores "
+          "all of it"}},
         {"{\"a\": 1 \"b\": 2}", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"at line 1, column 9,"}},
         {"", {{NULL, NULL, NULL}}, DOCTOR_FAIL, {"is not valid JSON"}},
     };
@@ -301,13 +305,10 @@ static void test_settings_from_setup(void)
 {
     struct fixture f;
     enum doctor_level lv;
-    sqlite3 *db = NULL;
     struct buf json = BUF_INIT, err = BUF_INIT, cut = BUF_INIT;
     fixture_begin(&f);
     healthy();
-    sqlite3_open(":memory:", &db);
-    CHECK_INT(hook_claude_setup(db, f.vade, 1, &json, &err), 0);
-    sqlite3_close(db);
+    CHECK_INT(install_hooks_json(harness_named("claude-code"), f.vade, &json, &err), 0);
     test_file("claude/settings.json", json.ptr);
     char *out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_OK);
@@ -656,15 +657,13 @@ static void test_harnesses(void)
          DOCTOR_FAIL,
          {"fail  settings  no settings file runs vade hook codex, so Codex's commands are not "
           "captured\n",
-          "add vade's hooks to ",
-          "\"PostToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", "
-          "\"command\": "},
+          "setup codex' to add vade's hooks to "},
          "setup claude-code"},
         {NULL,
          NO_FILE,
          {"pi"},
          DOCTOR_WARN,
-         {"warn  settings  no settings file runs vade hook codex", "\"SessionEnd\": [{\"hooks\": "},
+         {"warn  settings  no settings file runs vade hook codex", "setup codex' to add vade's "},
          "fail  "},
         {NULL, NO_FILE, {"codex"}, DOCTOR_FAIL, {"fail  settings  no settings file"}, NULL},
         {NULL, NO_FILE, {"user"}, DOCTOR_FAIL, {"fail  settings  no settings file"}, NULL},
@@ -702,7 +701,9 @@ static void test_harnesses(void)
          "{\"hooks\": {},}",
          {"pi"},
          DOCTOR_FAIL,
-         {"hooks.json is not valid JSON, so Codex ignores all of it"},
+         {"hooks.json is not valid JSON, which allows no comments or trailing commas, so Codex "
+          "ignores "
+          "all of it"},
          NULL},
         {NULL,
          "{\n  \"hooks\": {\n    \"SessionEnd\": [{\"hooks\": [{\"command\": \"/x/v\n",
@@ -892,21 +893,57 @@ static void test_harness_homes(void)
     test_home_end();
 }
 
-/* A path that needs quoting is quoted in the hooks doctor shows, and those hooks then pass. */
-static void test_hooks_by_hand(void)
+/* A file of vade's own: doctor reads it through the row, whatever its text says. */
+static void test_own_file(void)
 {
+    const struct harness *pi = harness_named("pi");
     struct fixture f;
     enum doctor_level lv;
+    struct buf err = BUF_INIT, older = BUF_INIT;
     fixture_begin(&f);
     healthy_but_log();
-    test_file("codex/.keep", "");
-    struct doctor_env env = {"/opt/my vade", f.home, NOW_MS, 0};
-    char *out = run_env(&env, &lv);
-    CHECK_INT(lv, DOCTOR_FAIL);
-    CHECK(strstr(out, "\"command\": \"'/opt/my vade' hook codex\"}]}],\n") != NULL);
-    CHECK(strstr(out, "\"SessionEnd\": [{\"hooks\": [{\"type\": \"command\", \"command\": "
-                      "\"'/opt/my vade' hook codex\"}]}]\n") != NULL);
+    capture_as("pi", NOW_MS);
+    struct doctor_env env = {f.vade, f.home, NOW_MS, 0};
+
+    /* A home with no plugin names the setup that writes it. */
+    test_file("pi/.keep", "");
+    CHECK_INT(doctor_harness(&env, pi), DOCTOR_UNHOOKED);
+    char *out = run(&f, &lv);
+    CHECK(strstr(out, "no settings file runs vade hook pi, so pi's commands are not captured"));
+    CHECK(strstr(out, "setup pi' to add vade's hooks to ") && strstr(out, "extensions/vade.ts\n"));
     free(out);
+
+    /* What setup writes runs this vade on both events. */
+    sqlite3 *db = NULL;
+    sqlite3_open(":memory:", &db);
+    struct install_plan plan;
+    CHECK_INT(install_plan_hooks(db, pi, NULL, f.vade, &plan, &err), 0);
+    sqlite3_close(db);
+    test_file("pi/extensions/vade.ts", plan.text);
+    CHECK_INT(doctor_harness(&env, pi), DOCTOR_HOOKED);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    CHECK(strstr(out, "extensions/vade.ts runs this vade on tool_result, session_shutdown\n"));
+    free(out);
+
+    /* Older text warns, because new payloads may not reach vade. */
+    buf_printf(&older, "%s// older\n", plan.text);
+    test_file("pi/extensions/vade.ts", older.ptr);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_WARN);
+    CHECK(strstr(out, "extensions/vade.ts is not the text this vade writes; run '") != NULL);
+    free(out);
+
+    /* A file vade did not write is no hook. */
+    test_file("pi/extensions/vade.ts", "export default function () {}\n");
+    CHECK_INT(doctor_harness(&env, pi), DOCTOR_UNHOOKED);
+    out = run(&f, &lv);
+    CHECK(strstr(out, "extensions/vade.ts has no vade hooks") != NULL);
+    free(out);
+
+    install_plan_free(&plan);
+    buf_free(&err);
+    buf_free(&older);
     test_home_end();
 }
 
@@ -932,7 +969,7 @@ void suite_doctor(void)
     RUN(test_harnesses);
     RUN(test_codex_trust);
     RUN(test_harness_homes);
-    RUN(test_hooks_by_hand);
+    RUN(test_own_file);
     RUN(test_settings_alone);
     RUN(test_captures);
     RUN(test_base_config);

@@ -901,7 +901,7 @@ static void test_shell_init_setup(void)
         r = cli(NULL,
                 (const char *const[]){"vade", "setup", bad[k][0], bad[k][1], bad[k][2], NULL});
         CHECK_INT(r.rc, 2);
-        CHECK_STR(r.err, "usage: vade setup claude-code [--yes | --print | --json]\n");
+        CHECK_STR(r.err, "usage: vade setup claude-code|codex|pi [--yes | --print | --json]\n");
         result_free(&r);
     }
 }
@@ -1083,6 +1083,148 @@ static void test_setup(void)
     buf_free(&vade);
     buf_free(&cfg);
     buf_free(&settings);
+    buf_free(&want);
+    test_home_end();
+}
+
+/* vade setup codex merges through the same steps, with Codex's own names and no scope. */
+static void test_setup_codex(void)
+{
+    const char *home = test_home_begin();
+    struct buf vade = BUF_INIT, path = BUF_INIT, want = BUF_INIT;
+    const char *file = test_file("bin/vade", "#!/bin/sh\n");
+    chmod(file, 0755);
+    self_path(file, &vade);
+    chmod(test_file("bin/codex", "#!/bin/sh\necho \"$@\" >> \"$VADE_HOME/codex.log\"\n"), 0755);
+
+    /* A real codex on this machine must not run. */
+    char *saved = xstrdup(getenv("PATH"));
+    buf_printf(&path, "%s/bin:/usr/bin:/bin", home);
+    setenv("PATH", path.ptr, 1);
+    const char *const yes[] = {vade.ptr, "setup", "codex", "--yes", NULL};
+
+    struct result r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "add     PostToolUse hook, for Bash\nadd     SessionEnd hook\n") != NULL);
+    CHECK(strstr(r.out, "run     codex mcp remove vade\n") != NULL);
+    CHECK(strstr(r.out, "added   MCP server vade\n") != NULL);
+    CHECK(strstr(r.out, "runs this vade on PostToolUse, SessionEnd\n") != NULL);
+
+    /* Nothing has run yet, so doctor asks for the trust step. */
+    CHECK(strstr(r.out, "run /hooks in Codex to trust them") != NULL);
+    result_free(&r);
+    buf_printf(&want, "mcp remove vade\nmcp add vade -- %s mcp\n", vade.ptr);
+    char *got = test_slurp("codex.log");
+    CHECK_STR(got, want.ptr);
+    free(got);
+    got = test_slurp("codex/hooks.json");
+    CHECK(got && strstr(got, "\"matcher\": \"Bash\"") && strstr(got, " hook codex\""));
+    free(got);
+
+    /* A second run keeps its hooks. */
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "keep    SessionEnd hook, which runs ") != NULL);
+    CHECK(strstr(r.out, "wrote") == NULL);
+    result_free(&r);
+
+    /* No binary leaves the command to run by hand, and the hooks in place. */
+    chmod("bin/codex", 0644);
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "so vade's MCP server is not registered; run 'codex mcp add vade -- ") !=
+          NULL);
+    result_free(&r);
+
+    r = CLI(NULL, "setup", "codex", "--json");
+    CHECK_INT(r.rc, 0);
+    CHECK(strncmp(r.out, "{\n  \"hooks\": {\n", 15) == 0);
+    CHECK(strstr(r.out, "PostToolUseFailure") == NULL);
+    result_free(&r);
+
+    setenv("PATH", saved, 1);
+    free(saved);
+    buf_free(&vade);
+    buf_free(&path);
+    buf_free(&want);
+    test_home_end();
+}
+
+/* vade setup pi writes a file of its own and a skill, and runs nothing. */
+static void test_setup_pi(void)
+{
+    test_home_begin();
+    struct buf vade = BUF_INIT, want = BUF_INIT;
+    struct stat st;
+    const char *file = test_file("bin/vade", "#!/bin/sh\n");
+    chmod(file, 0755);
+    self_path(file, &vade);
+    const char *const ask[] = {vade.ptr, "setup", "pi", NULL};
+    const char *const yes[] = {vade.ptr, "setup", "pi", "--yes", NULL};
+
+    struct result r = cli("n\n", ask);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.out, "add     tool_result hook, for bash\nadd     session_shutdown hook\n"));
+    CHECK(strstr(r.out, "add     skill vade, at ") && strstr(r.out, "/skills/vade/SKILL.md\n"));
+    CHECK(strstr(r.out, "run  ") == NULL);
+    CHECK_STR(r.err, "vade: setup changed nothing\n");
+    CHECK(access("pi/extensions/vade.ts", F_OK) != 0);
+    result_free(&r);
+
+    r = cli("y\n", ask);
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.err, "");
+    CHECK(strstr(r.out, "/extensions/vade.ts\n") != NULL);
+    CHECK(strstr(r.out, "runs this vade on tool_result, session_shutdown\n") != NULL);
+    CHECK(strstr(r.out, "vade-backup") == NULL);
+    CHECK(stat("pi/extensions/vade.ts", &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK(stat("pi/skills/vade/SKILL.md", &st) == 0);
+    buf_printf(&want, "const vade = \"%s\";\n", vade.ptr);
+    char *got = test_slurp("pi/extensions/vade.ts");
+    CHECK(got && strstr(got, want.ptr) != NULL);
+    free(got);
+    result_free(&r);
+
+    /* With everything in place it has nothing to ask. */
+    r = cli("", ask);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "keep    session_shutdown hook, which runs ") != NULL);
+    CHECK(strstr(r.out, "keep    skill vade, at ") != NULL);
+    CHECK(strstr(r.out, "[y/N]") == NULL);
+    CHECK(strstr(r.out, "wrote") == NULL);
+    result_free(&r);
+
+    /* A stale skill is rewritten in place, and a file of someone else's stays. */
+    test_file("pi/skills/vade/SKILL.md", "<!-- written by vade setup pi -->\nold\n");
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "update  skill vade, at ") != NULL);
+    result_free(&r);
+    got = test_slurp("pi/skills/vade/SKILL.md");
+    CHECK(got && strstr(got, "name: vade\n") != NULL);
+    free(got);
+
+    test_file("pi/extensions/vade.ts", "export default function () {}\n");
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "/extensions/vade.ts was not written by vade, so setup leaves it alone\n"));
+    CHECK_STR(r.out, "");
+    got = test_slurp("pi/extensions/vade.ts");
+    CHECK_STR(got, "export default function () {}\n");
+    free(got);
+    result_free(&r);
+
+    r = CLI(NULL, "setup", "pi", "--print");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "vade setup pi writes this file itself") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "setup", "pi", "--json");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "vade: pi keeps vade's hooks in a file of their own, so there is no JSON to "
+                     "merge\n");
+    result_free(&r);
+
+    buf_free(&vade);
     buf_free(&want);
     test_home_end();
 }
@@ -2182,7 +2324,8 @@ static void test_help(void)
     /* Plumbing waits for --all. */
     r = CLI(NULL, "help");
     CHECK(strstr(r.out, "\nbuild the knowledge base:\n  init [<git-url>]") != NULL);
-    CHECK(strstr(r.out, "  write [<signature>...]  draft entries") != NULL);
+    CHECK(strstr(r.out, "  write [<signature>...]      draft entries") != NULL);
+    CHECK(strstr(r.out, "  setup claude-code|codex|pi  add vade's hooks") != NULL);
     CHECK(strstr(r.out, "\nenvironment:\n  VADE_HOME") != NULL);
     CHECK(strstr(r.out, "plumbing:") == NULL);
     CHECK(strstr(r.out, "\n  capture ") == NULL);
@@ -2417,6 +2560,8 @@ void suite_cli(void)
     RUN(test_hook);
     RUN(test_shell_init_setup);
     RUN(test_setup);
+    RUN(test_setup_codex);
+    RUN(test_setup_pi);
     RUN(test_doctor);
     RUN(test_mcp);
     RUN(test_add_stream);

@@ -80,6 +80,9 @@ int read_all(FILE *f, size_t limit, struct buf *out);
 /* Read the file at path. Returns -1 with errno set, or with errno EFBIG past limit bytes. */
 int read_file(const char *path, size_t limit, struct buf *out);
 
+/* Whether a and b name one file. Returns 0 when either cannot be read. */
+int same_file(const char *a, const char *b);
+
 /* Replace path with data through a temporary file and rename. Returns -1 with errno set. */
 int write_file(const char *path, const char *data, size_t len);
 

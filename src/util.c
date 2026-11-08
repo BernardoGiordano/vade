@@ -240,6 +240,13 @@ int read_file(const char *path, size_t limit, struct buf *out)
     return rc;
 }
 
+int same_file(const char *a, const char *b)
+{
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev &&
+           sa.st_ino == sb.st_ino;
+}
+
 int write_file(const char *path, const char *data, size_t len)
 {
     return write_file_mode(path, data, len, 0644);

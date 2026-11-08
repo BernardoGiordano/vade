@@ -3,7 +3,8 @@
 #include "capture.h"
 #include "config.h"
 #include "digest.h"
-#include "hook.h"
+#include "harness.h"
+#include "install.h"
 #include "kb.h"
 #include "logdb.h"
 #include "status.h"
@@ -51,7 +52,7 @@ static void sound_chain(const struct fixture *f)
     sqlite3 *db = NULL;
     struct buf json = BUF_INIT, err = BUF_INIT;
     sqlite3_open(":memory:", &db);
-    CHECK_INT(hook_claude_setup(db, f->vade, 1, &json, &err), 0);
+    CHECK_INT(install_hooks_json(harness_named("claude-code"), f->vade, &json, &err), 0);
     sqlite3_close(db);
     test_file("claude/settings.json", json.ptr);
     test_file("authoring.log",
@@ -144,9 +145,9 @@ static void test_start_by_harness(void)
          "vade setup", "  vade doctor  says which link of the capture chain fails\n", "vade setup"},
         {NULL, "codex/.keep",
          "Two commands start it:\n"
-         "  vade init    start a knowledge base\n"
-         "  vade doctor  say how to capture the commands Codex runs\n",
-         "vade setup", "  vade doctor  says which link of the capture chain fails\n", "vade setup"},
+         "  vade init         start a knowledge base\n"
+         "  vade setup codex  capture the commands Codex runs\n",
+         "vade doctor", "  vade setup codex  captures the commands Codex runs\n", "  vade doctor"},
         {"claude/.keep", "codex/.keep",
          "  vade setup claude-code  capture the commands Claude Code runs\n", "vade doctor",
          "  vade setup claude-code  captures the commands Claude Code runs\n", "  vade doctor"},

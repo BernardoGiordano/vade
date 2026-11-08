@@ -3,13 +3,11 @@
 #include "author.h"
 #include "config.h"
 #include "harness.h"
+#include "install.h"
 #include "kb.h"
-#include "lex.h"
 #include "logdb.h"
 
-#include <ctype.h>
 #include <errno.h>
-#include <regex.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,13 +78,6 @@ static void format_time(long long ms, char *out, size_t cap)
         snprintf(out, cap, "?");
 }
 
-static int same_file(const char *a, const char *b)
-{
-    struct stat sa, sb;
-    return stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev &&
-           sa.st_ino == sb.st_ino;
-}
-
 /* The end of the file at path, from the first line that starts inside its last cap bytes. */
 static int read_tail(const char *path, size_t cap, struct buf *out)
 {
@@ -114,212 +105,13 @@ static int read_tail(const char *path, size_t cap, struct buf *out)
 
 /* Settings ----------------------------------------------------------------- */
 
-const char *const doctor_events[DOCTOR_EVENTS] = {"PostToolUse", "PostToolUseFailure",
-                                                  "SessionEnd"};
-
-/* Every hook, with its event, its group's matcher and its path. */
-static const char hooks_sql[] =
-    "SELECT e.key, json_type(?1, g.fullkey || '.matcher'),"
-    " json_extract(?1, g.fullkey || '.matcher'), json_extract(?1, h.fullkey || '.type'),"
-    " json_type(?1, h.fullkey || '.command'), json_extract(?1, h.fullkey || '.command'),"
-    " h.fullkey"
-    " FROM json_each(?1, '$.hooks') AS e, json_each(?1, e.fullkey) AS g,"
-    " json_each(?1, g.fullkey || '.hooks') AS h";
-
-/* json_type is evaluated only on valid text, which never gives NULL. ?2 is the off switch. */
-static const char shape_sql[] = "SELECT CASE WHEN json_valid(?1) THEN json_type(?1) END,"
-                                " CASE WHEN json_valid(?1) THEN json_type(?1, ?2) END";
-
-static const char *col(sqlite3_stmt *st, int i)
-{
-    return (const char *)sqlite3_column_text(st, i);
-}
-
-/* What a row calls one of the events vade hooks, or NULL when it has no such event. */
-static const char *event_name(const struct harness *h, enum doctor_event ev)
-{
-    return ev == DOCTOR_POST ? h->after : ev == DOCTOR_FAILURE ? h->failed : h->end;
-}
-
-static int event_index(const struct harness *h, const char *name)
-{
-    for (int k = 0; k < DOCTOR_EVENTS; k++) {
-        const char *ev = event_name(h, (enum doctor_event)k);
-        if (name && ev && strcmp(name, ev) == 0)
-            return k;
-    }
-    return -1;
-}
-
-static int is_assignment(const char *w)
-{
-    size_t n = strspn(w, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
-    return n > 0 && w[n] == '=' && !isdigit((unsigned char)w[0]);
-}
-
-/*
- * The program that a "<vade> hook <harness>" command runs, past any leading
- * assignments, and where it sits in cmd. Returns -1 when cmd is some other command.
- */
-static int vade_hook_program(const char *cmd, const char *harness, struct doctor_hook *h,
-                             int *expands)
-{
-    struct lexed lx;
-    const struct tok *w[3];
-    size_t n = 0;
-    lex(cmd, strlen(cmd), &lx);
-    for (size_t k = 0; k < lx.len && n < 3 && lx.toks[k].kind == TOK_WORD; k++)
-        if (n > 0 || !is_assignment(lx.toks[k].text))
-            w[n++] = &lx.toks[k];
-    int rc = n == 3 && strcmp(w[1]->text, "hook") == 0 && strcmp(w[2]->text, harness) == 0 ? 0 : -1;
-    if (rc == 0) {
-        h->program = xstrdup(w[0]->text);
-        h->start = w[0]->start;
-        h->end = w[0]->end;
-        *expands = w[0]->expands;
-    }
-    lex_free(&lx);
-    return rc;
-}
-
-static enum doctor_runs program_runs(const char *prog, int expands, const char *vade,
-                                     struct buf *path)
-{
-    if (expands) {
-        buf_puts(path, prog);
-        return DOCTOR_RUNS_UNKNOWN;
-    }
-    self_path(prog, path);
-    if (access(path->ptr, X_OK) != 0)
-        return DOCTOR_RUNS_MISSING;
-    return same_file(path->ptr, vade) ? DOCTOR_RUNS_THIS : DOCTOR_RUNS_OTHER;
-}
-
-/* A group's matcher selects the tool. type is the matcher's JSON type, NULL when absent. */
-static int matches_tool(const char *type, const char *m, const char *tool)
-{
-    if (!type || strcmp(type, "null") == 0)
-        return 1;
-    if (strcmp(type, "text") != 0)
-        return 0;
-    if (!*m || strcmp(m, "*") == 0)
-        return 1;
-    struct buf re = BUF_INIT;
-    regex_t rx;
-    int hit = 0;
-    buf_printf(&re, "^(%s)$", m);
-    if (regcomp(&rx, re.ptr, REG_EXTENDED | REG_NOSUB) == 0) {
-        hit = regexec(&rx, tool, 0, NULL, 0) == 0;
-        regfree(&rx);
-    }
-    buf_free(&re);
-    return hit;
-}
-
-void doctor_hooks_free(struct doctor_hooks *hs)
-{
-    for (size_t k = 0; k < hs->n; k++) {
-        free(hs->v[k].at);
-        free(hs->v[k].command);
-        free(hs->v[k].matcher);
-        free(hs->v[k].program);
-        free(hs->v[k].resolved);
-    }
-    free(hs->v);
-    memset(hs, 0, sizeof *hs);
-}
-
-int doctor_hooks_read(sqlite3 *db, const struct harness *harness, const char *settings,
-                      const char *vade, struct doctor_hooks *hs, struct buf *err)
-{
-    memset(hs, 0, sizeof *hs);
-    sqlite3_stmt *st = NULL;
-    int rc = sqlite3_prepare_v2(db, hooks_sql, -1, &st, NULL);
-    if (rc == SQLITE_OK)
-        sqlite3_bind_text(st, 1, settings, -1, SQLITE_STATIC);
-    while (rc == SQLITE_OK && (rc = sqlite3_step(st)) == SQLITE_ROW) {
-        rc = SQLITE_OK;
-        const char *type = col(st, 3), *ctype = col(st, 4), *cmd = col(st, 5);
-        struct doctor_hook h;
-        int ev = event_index(harness, col(st, 0)), expands = 0;
-        memset(&h, 0, sizeof h);
-        if (!type)
-            continue;
-        if (ev < 0 || strcmp(type, "command") != 0 || !ctype || strcmp(ctype, "text") != 0 ||
-            vade_hook_program(cmd, harness->name, &h, &expands) != 0) {
-            hs->others++;
-            continue;
-        }
-        struct buf path = BUF_INIT;
-        h.event = (enum doctor_event)ev;
-        h.bash = ev == DOCTOR_END || matches_tool(col(st, 1), col(st, 2), harness->shell_tool);
-        h.at = xstrdup(col(st, 6));
-        h.command = xstrdup(cmd);
-        h.matcher = xstrdup(col(st, 2) ? col(st, 2) : col(st, 1) ? col(st, 1) : "");
-        h.runs = program_runs(h.program, expands, vade, &path);
-        h.resolved = buf_detach(&path);
-        VEC_PUSH(hs->v, hs->n, hs->cap, h);
-    }
-    if (rc != SQLITE_DONE) {
-        buf_printf(err, "sqlite: %s", sqlite3_errmsg(db));
-        doctor_hooks_free(hs);
-    }
-    sqlite3_finalize(st);
-    return rc == SQLITE_DONE ? 0 : -1;
-}
-
-int doctor_json_error(sqlite3 *db, const char *text, long long *line, long long *column)
-{
-    sqlite3_stmt *st = NULL;
-    long long pos = 0; /* characters from 1; 0 when SQLite cannot say */
-    if (sqlite3_prepare_v2(db, "SELECT json_error_position(?1)", -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, text, -1, SQLITE_STATIC);
-        if (sqlite3_step(st) == SQLITE_ROW)
-            pos = sqlite3_column_int64(st, 0);
-    }
-    sqlite3_finalize(st);
-
-    /*
-     * SQLite lets a string run across lines, and JSON does not. A line cut short
-     * as it was copied leaves its string open at the newline, so that is the error.
-     */
-    const unsigned char *s = (const unsigned char *)text, *open = NULL;
-    int in = 0;
-    for (const unsigned char *p = s; *p && !open; p++) {
-        if (in && *p == '\\' && p[1])
-            p++;
-        else if (*p == '"')
-            in = !in;
-        else if (in && *p < 0x20)
-            open = p;
-    }
-
-    *line = 1;
-    *column = 1;
-    long long at = 1;
-    for (const unsigned char *p = s; *p; p++) {
-        if ((*p & 0xC0) == 0x80)
-            continue;
-        if (p == open || at == pos)
-            return 0;
-        if (*p == '\n') {
-            ++*line;
-            *column = 1;
-        } else {
-            ++*column;
-        }
-        at++;
-    }
-    return at == pos ? 0 : -1;
-}
-
 /* What one harness's files show. */
 struct look {
-    int found;             /* its home or a project file exists */
-    int on[DOCTOR_EVENTS]; /* the events a vade hook covers */
-    struct buf user;       /* its file in its home, as a person would write it */
-    struct buf hooked;     /* the file with a vade hook that changed last */
-    time_t changed;        /* and when */
+    int found;              /* its home or a project file exists */
+    int on[INSTALL_EVENTS]; /* the events a vade hook covers */
+    struct buf user;        /* its file in its home, as a person would write it */
+    struct buf hooked;      /* the file with a vade hook that changed last */
+    time_t changed;         /* and when */
 };
 
 static void look_free(struct look *lk)
@@ -329,41 +121,35 @@ static void look_free(struct look *lk)
 }
 
 /* Report the vade hooks in one file, and mark what they cover. */
-static void settings_hooks(struct report *r, sqlite3 *db, const struct harness *harness,
-                           const char *path, const char *text, const char *vade, struct look *lk)
+static void settings_hooks(struct report *r, const struct harness *harness, const char *path,
+                           const struct install_hooks *hs, const char *vade, struct look *lk)
 {
-    struct doctor_hooks hs;
     struct stat st;
-    struct buf ours = BUF_INIT, e = BUF_INIT;
-    if (doctor_hooks_read(db, harness, text, vade, &hs, &e) != 0) {
-        say(r, DOCTOR_FAIL, "settings", "%s: %s", path, e.ptr);
-        buf_free(&e);
-        return;
-    }
+    struct buf ours = BUF_INIT;
     int marked = 0;
-    for (size_t k = 0; k < hs.n; k++) {
-        const struct doctor_hook *h = &hs.v[k];
-        const char *ev = event_name(harness, h->event);
-        if (!h->bash) {
+    for (size_t k = 0; k < hs->n; k++) {
+        const struct install_hook *h = &hs->v[k];
+        const char *ev = install_event_name(harness, h->event);
+        if (!h->on_shell) {
             say(r, DOCTOR_WARN, "settings", "%s: the %s hook that runs vade matches '%s', not %s",
                 path, ev, h->matcher, harness->shell_tool);
             continue;
         }
         switch (h->runs) {
-        case DOCTOR_RUNS_THIS:
+        case INSTALL_RUNS_THIS:
             marked = lk->on[h->event] = 1;
             buf_printf(&ours, "%s%s", ours.len ? ", " : "", ev);
             break;
-        case DOCTOR_RUNS_OTHER:
+        case INSTALL_RUNS_OTHER:
             marked = lk->on[h->event] = 1;
             say(r, DOCTOR_WARN, "settings", "%s: %s runs %s, not this vade (%s)", path, ev,
                 h->resolved, vade);
             break;
-        case DOCTOR_RUNS_MISSING:
+        case INSTALL_RUNS_MISSING:
             say(r, DOCTOR_FAIL, "settings", "%s: %s runs %s, which is not an executable file", path,
                 ev, h->program);
             break;
-        case DOCTOR_RUNS_UNKNOWN:
+        case INSTALL_RUNS_UNKNOWN:
             marked = lk->on[h->event] = 1;
             say(r, DOCTOR_WARN, "settings", "%s: %s runs %s, which vade doctor cannot resolve",
                 path, ev, h->program);
@@ -372,14 +158,16 @@ static void settings_hooks(struct report *r, sqlite3 *db, const struct harness *
     }
     if (ours.len)
         say(r, DOCTOR_OK, "settings", "%s runs this vade on %s", path, ours.ptr);
-    else if (!hs.n)
+    else if (!hs->n)
         say(r, DOCTOR_OK, "settings", "%s has no vade hooks", path);
+    if (hs->stale)
+        say(r, DOCTOR_WARN, "settings", "%s is not the text this vade writes; run '%s setup %s'",
+            path, vade, harness->name);
     if (marked && stat(path, &st) == 0 && st.st_mtime >= lk->changed) {
         lk->changed = st.st_mtime;
         buf_reset(&lk->hooked);
         buf_puts(&lk->hooked, path);
     }
-    doctor_hooks_free(&hs);
     buf_free(&ours);
 }
 
@@ -387,7 +175,7 @@ static void settings_hooks(struct report *r, sqlite3 *db, const struct harness *
 static void settings_file(struct report *r, sqlite3 *db, const struct harness *h, const char *path,
                           const char *vade, struct look *lk)
 {
-    struct buf text = BUF_INIT;
+    struct buf text = BUF_INIT, why = BUF_INIT;
     if (read_file(path, SETTINGS_MAX, &text) != 0) {
         if (errno != ENOENT && errno != ENOTDIR)
             say(r, DOCTOR_FAIL, "settings", "%s: %s", path, strerror(errno));
@@ -395,38 +183,24 @@ static void settings_file(struct report *r, sqlite3 *db, const struct harness *h
         return;
     }
 
-    sqlite3_stmt *st = NULL;
-    char *type = NULL, *disable = NULL;
-    if (sqlite3_prepare_v2(db, shape_sql, -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, buf_str(&text), -1, SQLITE_STATIC);
-        sqlite3_bind_text(st, 2, h->disable_key, -1, SQLITE_STATIC);
-        if (sqlite3_step(st) == SQLITE_ROW) {
-            type = col(st, 0) ? xstrdup(col(st, 0)) : NULL;
-            disable = col(st, 1) ? xstrdup(col(st, 1)) : NULL;
-        }
-    }
-    sqlite3_finalize(st);
-
-    long long line, column;
-    if (!type && doctor_json_error(db, buf_str(&text), &line, &column) == 0)
-        say(r, DOCTOR_FAIL, "settings",
-            "%s is not valid JSON at line %lld, column %lld, so %s ignores all of it", path, line,
-            column, h->label);
-    else if (!type)
-        say(r, DOCTOR_FAIL, "settings",
-            "%s is not valid JSON, so %s ignores all of it; JSON allows no comments or "
-            "trailing commas",
-            path, h->label);
-    else if (strcmp(type, "object") != 0)
-        say(r, DOCTOR_FAIL, "settings", "%s holds JSON but not an object", path);
-    else if (disable && strcmp(disable, "true") == 0)
+    struct install_hooks hs;
+    int rc = install_read(db, h, buf_str(&text), vade, &hs, &why);
+    if (rc < 0)
+        say(r, DOCTOR_FAIL, "settings", "%s: %s", path, why.ptr);
+    else if (rc == 1)
+        say(r, DOCTOR_FAIL, "settings", "%s %s, so %s ignores all of it", path, why.ptr, h->label);
+    else if (rc == 2)
+        say(r, DOCTOR_FAIL, "settings", "%s %s, so %s cannot read its hooks", path, why.ptr,
+            h->label);
+    else if (hs.disabled)
         say(r, DOCTOR_FAIL, "settings", "%s sets %s, so %s runs no hooks", path,
             h->disable_key + strlen("$."), h->label);
     else
-        settings_hooks(r, db, h, path, text.ptr, vade, lk);
-    free(type);
-    free(disable);
+        settings_hooks(r, h, path, &hs, vade, lk);
+    if (rc == 0)
+        install_hooks_free(&hs);
     buf_free(&text);
+    buf_free(&why);
 }
 
 /* Read the files the row names, reporting each to r. A home that is not there is no finding. */
@@ -491,64 +265,24 @@ static void log_read(const char *self, struct log_seen *seen)
     buf_free(&e);
 }
 
-/* The hooks to add by hand to a harness vade setup does not serve, one key a line. */
-static void hooks_by_hand(struct report *r, sqlite3 *db, const struct doctor_env *env,
-                          const struct harness *h, const struct look *lk)
-{
-    const char *events[DOCTOR_EVENTS], *matchers[DOCTOR_EVENTS];
-    size_t n = 0;
-    for (int ev = 0; ev < DOCTOR_EVENTS; ev++) {
-        if (event_name(h, (enum doctor_event)ev)) {
-            events[n] = event_name(h, (enum doctor_event)ev);
-            matchers[n++] = ev == DOCTOR_END ? NULL : h->shell_tool;
-        }
-    }
-
-    struct buf cmd = BUF_INIT;
-    sqlite3_stmt *st = NULL;
-    shell_quote(env->vade, &cmd);
-    buf_printf(&cmd, " hook %s", h->name);
-    more(r, "add vade's hooks to %s by hand:", lk->user.ptr);
-    if (sqlite3_prepare_v2(db, "SELECT json_quote(?1)", -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, cmd.ptr, -1, SQLITE_STATIC);
-        if (sqlite3_step(st) == SQLITE_ROW) {
-            more(r, "{\"hooks\": {");
-            for (size_t k = 0; k < n; k++) {
-                struct buf match = BUF_INIT;
-                if (matchers[k])
-                    buf_printf(&match, "\"matcher\": \"%s\", ", matchers[k]);
-                more(r, "  \"%s\": [{%s\"hooks\": [{\"type\": \"command\", \"command\": %s}]}]%s",
-                     events[k], buf_str(&match), col(st, 0), k + 1 < n ? "," : "");
-                buf_free(&match);
-            }
-            more(r, "}}");
-        }
-    }
-    sqlite3_finalize(st);
-    buf_free(&cmd);
-}
-
 /* Say which hooks a harness lacks, and how to add them. */
-static void missing_hooks(struct report *r, sqlite3 *db, const struct doctor_env *env,
-                          const struct harness *h, const struct look *lk, enum doctor_level missing)
+static void missing_hooks(struct report *r, const struct doctor_env *env, const struct harness *h,
+                          const struct look *lk, enum doctor_level missing)
 {
-    if (!lk->on[DOCTOR_POST] && !lk->on[DOCTOR_FAILURE] && !lk->on[DOCTOR_END]) {
+    if (!lk->on[INSTALL_AFTER] && !lk->on[INSTALL_FAILED] && !lk->on[INSTALL_END]) {
         say(r, missing, "settings",
             "no settings file runs vade hook %s, so %s's commands are not captured", h->name,
             h->label);
-        if (h->setup)
-            more(r, "run '%s %s' to add vade's hooks to %s", env->vade, h->setup, lk->user.ptr);
-        else
-            hooks_by_hand(r, db, env, h, lk);
+        more(r, "run '%s setup %s' to add vade's hooks to %s", env->vade, h->name, lk->user.ptr);
         return;
     }
-    if (!lk->on[DOCTOR_POST])
+    if (!lk->on[INSTALL_AFTER])
         say(r, missing, "settings", "no %s hook runs vade, so %s are not captured", h->after,
             h->failed ? "commands that succeed" : "commands");
-    if (h->failed && !lk->on[DOCTOR_FAILURE])
+    if (h->failed && !lk->on[INSTALL_FAILED])
         say(r, DOCTOR_WARN, "settings",
             "no %s hook runs vade, so commands that fail are not captured", h->failed);
-    if (h->end && !lk->on[DOCTOR_END])
+    if (h->end && !lk->on[INSTALL_END])
         say(r, DOCTOR_WARN, "settings",
             "no %s hook runs vade, so sessions end without writing entries", h->end);
 }
@@ -583,7 +317,7 @@ static void harness_lines(struct report *r, sqlite3 *db, const struct doctor_env
 {
     struct look lk;
     read_settings(r, db, env, h, &lk);
-    missing_hooks(r, db, env, h, &lk, missing);
+    missing_hooks(r, env, h, &lk, missing);
     trust_line(r, h, &lk);
     look_free(&lk);
 }
@@ -600,7 +334,7 @@ static int captures_elsewhere(sqlite3 *db, const struct doctor_env *env, const s
         if (harness_at(k) == self)
             continue;
         read_settings(&quiet, db, env, harness_at(k), &lk);
-        found = lk.on[DOCTOR_POST] || lk.on[DOCTOR_FAILURE];
+        found = lk.on[INSTALL_AFTER] || lk.on[INSTALL_FAILED];
         look_free(&lk);
     }
     return found;
@@ -643,7 +377,7 @@ static enum doctor_presence presence(sqlite3 *db, const struct doctor_env *env,
     struct look lk;
     read_settings(&quiet, db, env, h, &lk);
     enum doctor_presence p = !lk.found ? DOCTOR_ABSENT
-                             : lk.on[DOCTOR_POST] || lk.on[DOCTOR_FAILURE] || lk.on[DOCTOR_END]
+                             : lk.on[INSTALL_AFTER] || lk.on[INSTALL_FAILED] || lk.on[INSTALL_END]
                                  ? DOCTOR_HOOKED
                                  : DOCTOR_UNHOOKED;
     look_free(&lk);

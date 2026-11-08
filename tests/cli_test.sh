@@ -16,7 +16,8 @@ trap 'rm -rf "$VADE_HOME"' EXIT
 
 # A real Codex on this machine must not show up here.
 CODEX_HOME=$VADE_HOME/no-codex
-export CODEX_HOME
+PI_CODING_AGENT_DIR=$VADE_HOME/no-pi
+export CODEX_HOME PI_CODING_AGENT_DIR
 
 # git must not read the developer's configuration, and needs an identity to commit.
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
@@ -430,7 +431,7 @@ set +e; err=$(echo '{}' | "$VADE" hook cursor 2>&1 >/dev/null); rc=$?; set -e
 expect_eq "$rc" 0 "an unknown harness exits 0"
 expect_has "$err" "usage: vade hook claude-code|codex" "usage names the harness rows"
 wait_file "$VADE_HOME/errors.log" "vade hook: unknown adapter or argument"
-expect_eq "$("$VADE" __complete harnesses | tr '\n' ' ')" "claude-code codex " \
+expect_eq "$("$VADE" __complete harnesses | tr '\n' ' ')" "claude-code codex pi " \
     "completion offers the harness rows"
 
 # The user's own shell, through the bash snippet in an interactive shell.
@@ -463,6 +464,20 @@ expect_has "$(cat "$SET/.claude/settings.json")" '"command": "true"' "setup keep
 expect_has "$(cat "$SET/claude.log")" "mcp add --scope user vade -- " \
     "setup registers the MCP server"
 
+# vade setup pi writes its own files and runs nothing, and doctor reads them back.
+PIH=$VADE_HOME/pi-home
+mkdir -p "$PIH/vade"
+out=$(cd "$PIH" && HOME=$PIH VADE_HOME=$PIH/vade PI_CODING_AGENT_DIR= "$VADE" setup pi --yes)
+expect_has "$out" "runs this vade on tool_result, session_shutdown" "setup checks pi's plugin"
+expect_has "$(cat "$PIH/.pi/agent/skills/vade/SKILL.md")" "name: vade" "setup writes pi's skill"
+expect_has "$(cat "$PIH/.pi/agent/extensions/vade.ts")" 'const vade = "' "the plugin names vade"
+
+# A pi payload reaches the log through its row.
+printf '{"type":"tool_result","toolName":"bash","input":{"command":"od -v /dev/null"},%s}' \
+    '"content":[{"type":"text","text":""}],"isError":false,"cwd":"/tmp","session_id":"pi-1"' |
+    "$VADE" hook pi
+wait_for "od::-v"
+
 # vade doctor reads back the hooks setup prints, in a home of its own.
 DOC=$VADE_HOME/doctor-home
 mkdir -p "$DOC/.claude"
@@ -480,7 +495,7 @@ expect_has "$out" "is not valid JSON at line 9, column 41" "doctor points at the
 # vade doctor checks each harness it finds. This home has none, and Codex and pi have captured.
 HAR=$VADE_HOME/harness-home
 mkdir -p "$HAR/vade"
-in_har() { (cd "$HAR" && HOME=$HAR VADE_HOME=$HAR/vade CODEX_HOME= "$@"); }
+in_har() { (cd "$HAR" && HOME=$HAR VADE_HOME=$HAR/vade CODEX_HOME= PI_CODING_AGENT_DIR= "$@"); }
 in_har "$VADE" init >/dev/null
 printf '{"command": "git status", "agent": "codex"}' | in_har "$VADE" capture
 printf '{"command": "ls -la", "agent": "pi"}' | in_har "$VADE" capture
@@ -489,12 +504,12 @@ expect_eq "$rc" 0 "doctor passes captures from harnesses it does not find"
 expect_not "$out" "settings  " "a harness not on the machine says nothing"
 expect_not "$(in_har "$VADE")" "vade setup" "status names no setup for a harness not here"
 
-# Codex found with no hooks: pi still captures, so doctor warns and shows the hooks to add.
+# Codex found with no hooks: pi still captures, so doctor warns and names the setup to run.
 mkdir -p "$HAR/.codex"
 set +e; out=$(in_har "$VADE" doctor); rc=$?; set -e
 expect_eq "$rc" 0 "a found harness with no hooks only warns while another captures"
 expect_has "$out" "warn  settings  no settings file runs vade hook codex" "doctor names codex"
-expect_has "$out" '"PostToolUse": [{"matcher": "Bash", "hooks":' "doctor shows the hook to add"
+expect_has "$out" "setup codex' to add vade's hooks to" "doctor names the setup to run"
 
 # With its hooks in hooks.json, doctor asks for the trust step until a command proves it.
 cat >"$HAR/.codex/hooks.json" <<JSON

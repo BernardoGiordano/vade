@@ -1,5 +1,7 @@
 #include "harness.h"
 
+#include "install.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -34,7 +36,11 @@ static const struct harness harnesses[] = {
         .hooks_file = "settings.json",
         .project_files = {".claude/settings.json", ".claude/settings.local.json"},
         .disable_key = "$.disableAllHooks",
-        .setup = "setup claude-code",
+
+        .install = HARNESS_MERGE_JSON,
+        .binary = "claude",
+        .mcp_scope = "user",
+        .binary_in_config = 1,
     },
     {
         .name = "codex",
@@ -57,6 +63,39 @@ static const struct harness harnesses[] = {
         .hooks_file = "hooks.json",
         .project_files = {".codex/hooks.json"},
         .trust = "/hooks",
+
+        .install = HARNESS_MERGE_JSON,
+        .binary = "codex",
+    },
+    {
+        .name = "pi",
+        .label = "pi",
+        .agent = "pi",
+        .event = "$.type",
+        .after = "tool_result",
+        .end = "session_shutdown",
+        .tool = "$.toolName",
+        .shell_tool = "bash",
+        .command = "$.input.command",
+
+        /* These two come from the plugin, because pi's events lack them. */
+        .cwd = "$.cwd",
+        .session = "$.session_id",
+
+        /* A timeout or an abort also sets the flag, and its text has no code. */
+        .exit_rule = HARNESS_EXIT_FLAG_TEXT,
+        .exit_flag = "$.isError",
+        .exit_from = "$.content[0].text",
+        .exit_prefix = "Command exited with code ",
+
+        .home_env = "PI_CODING_AGENT_DIR",
+        .home = ".pi/agent",
+        .hooks_file = "extensions/vade.ts",
+
+        .install = HARNESS_OWN_FILE,
+        .plugin = install_pi_extension,
+        .skill_file = "skills/vade/SKILL.md",
+        .skill = install_pi_skill,
     },
 };
 
@@ -145,6 +184,17 @@ int harness_valid_session(const char *id)
     return n > 0 && n <= 128 && !id[n] && id[0] != '-';
 }
 
+/* The last line of text that holds anything. */
+static const char *last_line(const char *text)
+{
+    size_t n = strlen(text);
+    while (n && text[n - 1] == '\n')
+        n--;
+    while (n && text[n - 1] != '\n')
+        n--;
+    return text + n;
+}
+
 /* Whether the payload gives the captured command's exit code, under the row's rule. */
 static int exit_code(sqlite3_stmt *st, const struct harness *h, int failed, int *code)
 {
@@ -159,6 +209,15 @@ static int exit_code(sqlite3_stmt *st, const struct harness *h, int failed, int 
             return 1;
         field(st, h->exit_from);
         return is(col(st, 0), "text") && harness_exit_text(col(st, 1), h->exit_prefix, code) == 0;
+    case HARNESS_EXIT_FLAG_TEXT:
+        field(st, h->exit_flag);
+        if (is(col(st, 0), "false"))
+            return 1;
+        if (!is(col(st, 0), "true"))
+            return 0;
+        field(st, h->exit_from);
+        return is(col(st, 0), "text") &&
+               harness_exit_text(last_line(col(st, 1)), h->exit_prefix, code) == 0;
     case HARNESS_EXIT_NONE:
         break;
     }

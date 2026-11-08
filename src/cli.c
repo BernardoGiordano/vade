@@ -12,6 +12,7 @@
 #include "entry.h"
 #include "harness.h"
 #include "hook.h"
+#include "install.h"
 #include "kb.h"
 #include "logdb.h"
 #include "lookup.h"
@@ -1852,11 +1853,11 @@ static int cmd_shell_init(int argc, char *const argv[], FILE *in, struct term *o
     struct config cfg;
     memset(&cfg, 0, sizeof cfg);
     self_path(argv[0], &self);
-    int rc = hook_shell_init(argv[2], self.ptr, &text);
+    int rc = install_shell_init(argv[2], self.ptr, &text);
 
     /* A broken config.toml must not stop a shell from starting up. */
     if (rc == 0 && config_load(&cfg, &e) == 0 && cfg.digest_shell)
-        hook_shell_digest(self.ptr, &text);
+        install_shell_digest(self.ptr, &text);
     config_free(&cfg);
     if (rc == 0)
         term_raw(out, text.ptr);
@@ -1868,239 +1869,84 @@ static int cmd_shell_init(int argc, char *const argv[], FILE *in, struct term *o
     return rc == 0 ? 0 : 2;
 }
 
-#define SETUP_WORD      6
-#define SETUP_TIMEOUT_S 60
-#define SETTINGS_MAX    (16u << 20)
-
-/* $CLAUDE_CONFIG_DIR, or ~/.claude. Left empty when neither is known. */
-static void setup_plan(struct term *out, const struct hook_plan *plan, const char *remove,
-                       const char *add)
+/* What to do after setup: the shell's own commands, and the rest of the chain. */
+static void setup_hints(struct term *out)
 {
-    for (enum doctor_event ev = DOCTOR_POST; ev < DOCTOR_EVENTS; ev++) {
-        const char *name = doctor_events[ev];
-        if (plan->step[ev] == HOOK_ADD)
-            term_status(out, TONE_GOOD, SETUP_WORD, "add", "%s hook%s", name,
-                        ev == DOCTOR_END ? "" : ", for Bash");
-        else if (plan->step[ev] == HOOK_UPDATE)
-            term_status(out, TONE_GOOD, SETUP_WORD, "update", "%s hook, from %s to this vade", name,
-                        plan->runs[ev]);
-        else
-            term_status(out, TONE_PLAIN, SETUP_WORD, "keep", "%s hook, which runs %s", name,
-                        plan->runs[ev]);
+    const char *sh = getenv("SHELL"), *base = sh ? strrchr(sh, '/') : NULL;
+    base = base ? base + 1 : sh;
+    if (base && (strcmp(base, "zsh") == 0 || strcmp(base, "bash") == 0)) {
+        struct buf cmd = BUF_INIT, what = BUF_INIT;
+        buf_printf(&cmd, "eval \"$(vade shell-init %s)\"", base);
+        buf_printf(&what, "in ~/.%src, logs the commands you type too", base);
+        term_hint(out, cmd.ptr, what.ptr);
+        buf_free(&cmd);
+        buf_free(&what);
     }
-    if (plan->others)
-        term_status(out, TONE_PLAIN, SETUP_WORD, "keep", "%zu other hook%s", plan->others,
-                    plan->others == 1 ? "" : "s");
-    term_status(out, TONE_PLAIN, SETUP_WORD, "run", "%s", remove);
-    term_status(out, TONE_PLAIN, SETUP_WORD, "run", "%s", add);
+    term_hint(out, "vade doctor", "checks the rest of the capture chain");
 }
 
-/* Replace the settings at path with text, keeping its permissions and the old file beside it. */
-static int setup_write(const char *dir, const char *path, const struct buf *old, const char *text,
-                       struct term *out, struct term *err)
+/* Plan h's setup, show it, and with a yes write its hooks, set up its read path and check both. */
+static int setup_harness(const struct harness *h, const char *self, int yes, FILE *in,
+                         struct term *out, struct term *err)
 {
-    struct buf backup = BUF_INIT;
-    struct stat st;
-    char real[PATH_MAX];
-    const char *target = path;
-    mode_t mode = 0600;
-    int rc = 0;
-    if (old) {
-        if (stat(path, &st) == 0)
-            mode = st.st_mode & 0777;
-
-        /* A settings file kept in a dotfiles repository is often a symlink, which stays. */
-        if (realpath(path, real))
-            target = real;
-        buf_printf(&backup, "%s.vade-backup", path);
-        rc = write_file_mode(backup.ptr, old->ptr, old->len, mode);
-        if (rc != 0)
-            term_say(err, "%s: %s", backup.ptr, strerror(errno));
-    } else if (mkdir_p(dir, 0700) != 0) {
-        term_say(err, "%s: %s", dir, strerror(errno));
-        rc = -1;
-    }
-    if (rc == 0 && write_file_mode(target, text, strlen(text), mode) != 0) {
-        term_say(err, "%s: %s", path, strerror(errno));
-        rc = -1;
-    }
-    if (rc == 0 && old)
-        term_status(out, TONE_GOOD, SETUP_WORD, "wrote", "%s, keeping the old file as %s", path,
-                    backup.ptr);
-    else if (rc == 0)
-        term_status(out, TONE_GOOD, SETUP_WORD, "wrote", "%s", path);
-    buf_free(&backup);
-    return rc;
-}
-
-/* Register this vade's MCP server at user scope, replacing any server named vade there. */
-static int setup_mcp(const char *claude, const char *self, const char *add, struct term *out,
-                     struct term *err)
-{
-    const char *remove_argv[] = {claude, "mcp", "remove", "--scope", "user", "vade", NULL};
-    const char *add_argv[] = {claude, "mcp", "add", "--scope", "user",
-                              "vade", "--",  self,  "mcp",     NULL};
-    struct proc p = {remove_argv, NULL, 0, SETUP_TIMEOUT_S};
-    struct buf o = BUF_INIT, eo = BUF_INIT, e = BUF_INIT, why = BUF_INIT;
-    int status = 0;
-
-    /* A first run has no server to remove, so only a missing claude stops here. */
-    int rc = proc_run(&p, &o, &eo, &status, &e);
-    if (rc == 0 && status != 127) {
-        buf_reset(&o);
-        buf_reset(&eo);
-        p.argv = add_argv;
-        rc = proc_run(&p, &o, &eo, &status, &e);
-    }
-    if (rc != 0) {
-        buf_puts(&why, e.ptr);
-    } else if (status == 127) {
-        buf_printf(&why, "cannot run %s", claude);
-    } else if (status != 0) {
-        struct buf *said = eo.len ? &eo : &o;
-        struct buf line = BUF_INIT;
-        while (said->len && isspace((unsigned char)said->ptr[said->len - 1]))
-            said->ptr[--said->len] = '\0';
-        one_line(buf_str(said), 200, &line);
-        buf_printf(&why, "claude mcp add exited with status %d: %s", status, line.ptr);
-        buf_free(&line);
-    }
-    rc = why.len ? -1 : 0;
-    if (rc != 0)
-        term_say(err, "%s, so vade's MCP server is not registered; run '%s' yourself", why.ptr,
-                 add);
-    else
-        term_status(out, TONE_GOOD, SETUP_WORD, "added", "MCP server vade, at user scope");
-    buf_free(&o);
-    buf_free(&eo);
-    buf_free(&e);
-    buf_free(&why);
-    return rc;
-}
-
-/* Merge vade's hooks into Claude Code's user settings, register the MCP server, and check both. */
-static int setup_claude(const char *self, int yes, FILE *in, struct term *out, struct term *err)
-{
-    struct buf dir = BUF_INIT, path = BUF_INIT, text = BUF_INIT, e = BUF_INIT, q = BUF_INIT;
-    struct buf remove = BUF_INIT, add = BUF_INIT;
-    struct hook_plan plan;
-    struct config cfg;
-    struct doctor_env env;
-    sqlite3 *db = NULL;
-    const struct harness *harness = harness_named("claude-code");
-    const char *claude = "claude";
+    struct install_plan plan;
+    struct buf e = BUF_INIT, ask = BUF_INIT;
     char cwd[PATH_MAX];
-    int rc = 1, have = 0;
-    memset(&plan, 0, sizeof plan);
-    memset(&cfg, 0, sizeof cfg);
-
-    if (harness_home(harness, &dir) != 0) {
-        term_say(err, "neither CLAUDE_CONFIG_DIR nor HOME is set, so Claude Code's settings "
-                      "cannot be found");
-        goto done;
+    int rc = 1;
+    if (install_plan_open(h, self, &plan, &e) != 0) {
+        term_say(err, "%s", e.ptr);
+        buf_free(&e);
+        return 1;
     }
-    buf_printf(&path, "%s/settings.json", dir.ptr);
-    have = read_file(path.ptr, SETTINGS_MAX, &text) == 0;
-    if (!have && errno != ENOENT) {
-        term_say(err, "%s: %s", path.ptr, strerror(errno));
-        goto done;
-    }
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        term_say(err, "cannot open SQLite to read JSON");
-        goto done;
-    }
-    if (hook_claude_merge(db, have ? text.ptr : NULL, self, &plan, &e) != 0) {
-        term_say(err, "%s %s, so setup leaves it alone", path.ptr, e.ptr);
-        goto done;
-    }
-
-    if (config_load(&cfg, &e) != 0) {
-        term_say(err, "config.toml: %s; running claude from PATH", e.ptr);
-        config_free(&cfg);
-    }
-    if (cfg.claude)
-        claude = cfg.claude;
-    shell_quote(claude, &q);
-    buf_printf(&remove, "%s mcp remove --scope user vade", q.ptr);
-    buf_printf(&add, "%s mcp add --scope user vade -- ", q.ptr);
-    shell_quote(self, &add);
-    buf_puts(&add, " mcp");
-
-    setup_plan(out, &plan, remove.ptr, add.ptr);
-    buf_reset(&q);
-    if (plan.text)
-        buf_printf(&q, "Write %s and run claude?", path.ptr);
-    else
-        buf_puts(&q, "Run claude?");
-    if (!yes && !term_confirm(out, in, q.ptr)) {
+    install_plan_show(&plan, out, err);
+    install_plan_ask(&plan, &ask);
+    if (ask.len && !yes && !term_confirm(out, in, ask.ptr)) {
         term_say(err, "setup changed nothing");
-        goto done;
+    } else if (install_write(&plan, out, err) == 0) {
+        rc = install_register(&plan, out, err) == 0 ? 0 : 1;
+        struct doctor_env env = {self, getcwd(cwd, sizeof cwd), now_ms(), disabled()};
+        if (doctor_settings(&env, h, out) == DOCTOR_FAIL)
+            rc = 1;
+        if (rc == 0)
+            setup_hints(out);
     }
-    if (plan.text && setup_write(dir.ptr, path.ptr, have ? &text : NULL, plan.text, out, err) != 0)
-        goto done;
-    rc = setup_mcp(claude, self, add.ptr, out, err) == 0 ? 0 : 1;
-
-    env = (struct doctor_env){self, getcwd(cwd, sizeof cwd), now_ms(), disabled()};
-    if (doctor_settings(&env, harness, out) == DOCTOR_FAIL)
-        rc = 1;
-    if (rc == 0) {
-        const char *sh = getenv("SHELL"), *base = sh ? strrchr(sh, '/') : NULL;
-        base = base ? base + 1 : sh;
-        if (base && (strcmp(base, "zsh") == 0 || strcmp(base, "bash") == 0)) {
-            struct buf cmd = BUF_INIT, what = BUF_INIT;
-            buf_printf(&cmd, "eval \"$(vade shell-init %s)\"", base);
-            buf_printf(&what, "in ~/.%src, logs the commands you type too", base);
-            term_hint(out, cmd.ptr, what.ptr);
-            buf_free(&cmd);
-            buf_free(&what);
-        }
-        term_hint(out, "vade doctor", "checks the rest of the capture chain");
-    }
-done:
-    sqlite3_close(db);
-    hook_plan_free(&plan);
-    config_free(&cfg);
-    buf_free(&dir);
-    buf_free(&path);
-    buf_free(&text);
+    install_plan_free(&plan);
     buf_free(&e);
-    buf_free(&q);
-    buf_free(&remove);
-    buf_free(&add);
+    buf_free(&ask);
     return rc;
 }
 
 static int cmd_setup(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
 {
-    int agent = 0, json = 0, print = 0, yes = 0;
-    for (int i = 2; i < argc && agent >= 0; i++) {
-        int *flag = strcmp(argv[i], "claude-code") == 0 ? &agent
-                    : strcmp(argv[i], "--json") == 0    ? &json
-                    : strcmp(argv[i], "--print") == 0   ? &print
-                    : strcmp(argv[i], "--yes") == 0     ? &yes
-                                                        : NULL;
-        if (!flag || *flag)
-            agent = -1;
-        else
+    const struct harness *h = NULL;
+    int json = 0, print = 0, yes = 0, bad = 0;
+    for (int i = 2; i < argc && !bad; i++) {
+        int *flag = strcmp(argv[i], "--json") == 0    ? &json
+                    : strcmp(argv[i], "--print") == 0 ? &print
+                    : strcmp(argv[i], "--yes") == 0   ? &yes
+                                                      : NULL;
+        if (flag) {
+            bad = *flag;
             *flag = 1;
+        } else {
+            h = harness_named(argv[i]);
+            bad = !h;
+        }
     }
-    if (agent != 1 || json + print + yes > 1)
+    if (bad || !h || json + print + yes > 1)
         return usage("setup", err);
     struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
-    sqlite3 *db = NULL;
     int rc = 0;
     self_path(argv[0], &self);
     if (!json && !print) {
-        rc = setup_claude(self.ptr, yes, in, out, err);
+        rc = setup_harness(h, self.ptr, yes, in, out, err);
     } else {
-        rc = sqlite3_open(":memory:", &db) == SQLITE_OK ? 0 : -1;
-        if (rc == 0)
-            rc = hook_claude_setup(db, self.ptr, json, &text, &e);
+        rc = print ? install_steps(h, self.ptr, &text, &e)
+                   : install_hooks_json(h, self.ptr, &text, &e);
         if (rc == 0)
             term_raw(out, text.ptr);
         else
-            term_say(err, "%s", e.len ? e.ptr : "cannot open SQLite");
-        sqlite3_close(db);
+            term_say(err, "%s", e.ptr);
         rc = rc == 0 ? 0 : 1;
     }
     buf_free(&self);
@@ -2450,12 +2296,12 @@ static const struct cli_command commands[] = {
     {
         .name = "setup",
         .group = CLI_SETUP,
-        .usage = "setup claude-code [--yes | --print | --json]",
-        .summary = "add vade's hooks and MCP server to Claude Code",
+        .usage = "setup <harness> [--yes | --print | --json]",
+        .summary = "add vade's hooks and read path to an agent",
         .flags = {{"--yes", NULL, "change the settings without asking"},
                   {"--print", NULL, "show how to set it up by hand"},
                   {"--json", NULL, "print the hooks alone"}},
-        .words = "claude-code",
+        .dynamic = "harnesses",
         .fits = word_one,
         .run = cmd_setup,
     },

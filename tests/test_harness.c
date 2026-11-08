@@ -36,11 +36,18 @@ static void test_table(void)
         CHECK(harness_named(h->name) == h);
         CHECK(h->label && h->agent && h->event && h->after && h->end && h->tool && h->shell_tool);
         CHECK(h->command && h->cwd && h->session);
-        CHECK(h->home_env && h->home && h->hooks_file && h->project_files[0]);
+        CHECK(h->home_env && h->home && h->hooks_file);
         if (h->exit_rule == HARNESS_EXIT_EVENT_TEXT)
             CHECK(h->failed && h->exit_from && h->exit_prefix);
+        if (h->exit_rule == HARNESS_EXIT_FLAG_TEXT)
+            CHECK(h->exit_flag && h->exit_from && h->exit_prefix);
+
+        /* A row can be set up: its hooks have a home, and it has a read path. */
+        if (h->install == HARNESS_OWN_FILE)
+            CHECK(h->plugin != NULL);
+        CHECK(h->binary || (h->skill_file && h->skill));
     }
-    CHECK(rows >= 2);
+    CHECK(rows >= 3);
     CHECK(harness_named("cursor") == NULL);
     CHECK(harness_named("shell") == NULL);
     CHECK(harness_named("") == NULL);
@@ -48,6 +55,7 @@ static void test_table(void)
     /* Only a row with a resume recipe may reach the headless run. */
     CHECK_INT(harness_named("claude-code")->resumes, 1);
     CHECK_INT(harness_named("codex")->resumes, 0);
+    CHECK_INT(harness_named("pi")->resumes, 0);
 }
 
 static void test_home(void)
@@ -202,6 +210,75 @@ static void test_codex_captured(void)
               0);
     CHECK_INT(a.kind, HARNESS_SESSION_END);
     CHECK_STR(a.session_id, "01a1bbf0-0000-7000-8000-000000000000");
+    CHECK_STR(a.cwd, "/home/u/work");
+    harness_action_free(&a);
+    buf_free(&err);
+    sqlite3_close(db);
+}
+
+/* What pi 0.74.2 sent through the plugin vade writes, with only its directory changed. */
+#define PI_FIELDS "\"cwd\":\"/home/u/work\",\"session_id\":\"01a1bbfd-9db7-7b64-8237-c6784803bcf7\""
+#define PI_RESULT(call, command, text, rest)                                                       \
+    "{\"type\":\"tool_result\",\"toolName\":\"bash\",\"toolCallId\":\"" call "\","                 \
+    "\"input\":{\"command\":\"" command "\"},"                                                     \
+    "\"content\":[{\"type\":\"text\",\"text\":\"" text "\"}]," rest "," PI_FIELDS "}"
+
+static void test_pi_captured(void)
+{
+    static const struct {
+        const char *payload, *command;
+        int has_exit, code;
+    } cases[] = {
+        {PI_RESULT("call_0", "printf 'ok\\\\n'", "ok\\n", "\"isError\":false"), "printf 'ok\\n'", 1,
+         0},
+        {PI_RESULT("call_1", "sh -c 'echo no; exit 3'", "no\\n\\n\\nCommand exited with code 3",
+                   "\"details\":{},\"isError\":true"),
+         "sh -c 'echo no; exit 3'", 1, 3},
+
+        /* Shapes the run did not show: a timeout has no code, and output may look like one. */
+        {PI_RESULT("call_2", "sleep 9", "Command timed out after 1 seconds", "\"isError\":true"),
+         "sleep 9", 0, 0},
+        {PI_RESULT("call_3", "cat log", "Command exited with code 9\\nmore\\n",
+                   "\"isError\":false"),
+         "cat log", 1, 0},
+        {PI_RESULT("call_4", "cat log", "Command exited with code 9\\nmore\\n", "\"isError\":true"),
+         "cat log", 0, 0},
+        {PI_RESULT("call_5", "false", "\\nCommand exited with code 1\\n\\n", "\"isError\":true"),
+         "false", 1, 1},
+
+        /* A pi that stops sending the flag leaves the code unknown. */
+        {PI_RESULT("call_6", "ls", "a\\n", "\"details\":{}"), "ls", 0, 0},
+        {PI_RESULT("call_7", "ls", "a\\n", "\"isError\":null"), "ls", 0, 0},
+    };
+    const struct harness *h = harness_named("pi");
+    sqlite3 *db = memdb();
+    struct harness_action a;
+    struct buf err = BUF_INIT;
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        CHECK_INT(harness_map(db, h, cases[k].payload, &a, &err), 0);
+        CHECK_INT(a.kind, HARNESS_CAPTURE);
+        CHECK_STR(a.capture.command, cases[k].command);
+        CHECK_STR(a.capture.cwd, "/home/u/work");
+        CHECK_STR(a.capture.session_id, "01a1bbfd-9db7-7b64-8237-c6784803bcf7");
+        CHECK_STR(a.capture.agent, "pi");
+        if (a.capture.has_exit != cases[k].has_exit || a.capture.exit_code != cases[k].code)
+            test_fail(__FILE__, __LINE__, "case %zu: exit %d %d, want %d %d", k, a.capture.has_exit,
+                      a.capture.exit_code, cases[k].has_exit, cases[k].code);
+        harness_action_free(&a);
+    }
+
+    /* Another tool is ignored, and session_shutdown ends the session. */
+    CHECK_INT(harness_map(db, h, "{\"type\":\"tool_result\",\"toolName\":\"read\"," PI_FIELDS "}",
+                          &a, &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_IGNORE);
+    harness_action_free(&a);
+    CHECK_INT(harness_map(db, h,
+                          "{\"type\":\"session_shutdown\",\"reason\":\"quit\"," PI_FIELDS "}", &a,
+                          &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_SESSION_END);
+    CHECK_STR(a.session_id, "01a1bbfd-9db7-7b64-8237-c6784803bcf7");
     CHECK_STR(a.cwd, "/home/u/work");
     harness_action_free(&a);
     buf_free(&err);
@@ -391,6 +468,7 @@ void suite_harness(void)
     RUN(test_home);
     RUN(test_payloads);
     RUN(test_codex_captured);
+    RUN(test_pi_captured);
     RUN(test_session_end);
     RUN(test_errors);
     RUN(test_row_decides);

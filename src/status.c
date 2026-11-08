@@ -20,7 +20,7 @@
 struct status {
     enum doctor_level chain;        /* doctor's verdict on the whole chain */
     int any_harness;                /* some harness is on this machine */
-    const struct harness *unhooked; /* one without vade's hooks, first one vade setup serves */
+    const struct harness *unhooked; /* the first one without vade's hooks */
     struct buf setup, setup_what;   /* that command for it, and what it does */
     long long captured, yours, last_ms;
     int has_model;
@@ -106,11 +106,11 @@ static void gather(const struct doctor_env *env, struct status *s)
         const struct harness *h = harness_at(k);
         enum doctor_presence p = doctor_harness(env, h);
         s->any_harness |= p != DOCTOR_ABSENT;
-        if (p == DOCTOR_UNHOOKED && (!s->unhooked || (h->setup && !s->unhooked->setup)))
+        if (p == DOCTOR_UNHOOKED && !s->unhooked)
             s->unhooked = h;
     }
-    if (s->unhooked && s->unhooked->setup) {
-        buf_printf(&s->setup, "vade %s", s->unhooked->setup);
+    if (s->unhooked) {
+        buf_printf(&s->setup, "vade setup %s", s->unhooked->name);
         buf_printf(&s->setup_what, "captures the commands %s runs", s->unhooked->label);
     }
     if (config_load(&cfg, &e) == 0)
@@ -258,9 +258,6 @@ static void start_screen(const struct status *s, struct term *out)
     if (s->setup.len) {
         buf_printf(&what, "capture the commands %s runs", s->unhooked->label);
         term_table_add(&tb, (const char *const[]){s->setup.ptr, what.ptr});
-    } else if (s->unhooked) {
-        buf_printf(&what, "say how to capture the commands %s runs", s->unhooked->label);
-        term_table_add(&tb, (const char *const[]){"vade doctor", what.ptr});
     } else if (!s->any_harness) {
         term_table_add(&tb,
                        (const char *const[]){"vade shell-init zsh|bash",

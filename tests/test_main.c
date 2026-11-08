@@ -61,6 +61,11 @@ const char *test_home_begin(void)
     char codex[1100];
     snprintf(codex, sizeof codex, "%s/codex", home);
     setenv("CODEX_HOME", codex, 1);
+
+    /* Nor a real pi. */
+    char pi[1100];
+    snprintf(pi, sizeof pi, "%s/pi", home);
+    setenv("PI_CODING_AGENT_DIR", pi, 1);
     if (!getcwd(saved_cwd, sizeof saved_cwd) || chdir(home) != 0) {
         perror("chdir");
         exit(2);
@@ -75,6 +80,7 @@ void test_home_end(void)
     nftw(home, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
     unsetenv("VADE_HOME");
     unsetenv("CODEX_HOME");
+    unsetenv("PI_CODING_AGENT_DIR");
     unsetenv("CLAUDE_CONFIG_DIR");
 }
 
@@ -127,6 +133,7 @@ int main(int argc, char *argv[])
     unsetenv("CLAUDE_PROJECT_DIR");
     unsetenv("CLAUDE_CONFIG_DIR");
     unsetenv("CODEX_HOME");
+    unsetenv("PI_CODING_AGENT_DIR");
 
     /* git must not read the developer's configuration, and needs an identity to commit. */
     setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
@@ -156,6 +163,7 @@ int main(int argc, char *argv[])
     suite_author();
     suite_harness();
     suite_hook();
+    suite_install();
     suite_mcp();
     suite_worth();
     suite_digest();

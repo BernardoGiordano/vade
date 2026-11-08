@@ -7,13 +7,21 @@
  * The harness table. Each row holds what varies between the agents vade hooks
  * into, and one mapping turns a row and a payload into a capture or a session
  * end. vade hook, its worker, its usage, its completion, vade doctor and bare
- * vade all read the table, so a new harness is one row.
+ * vade all read the table, and src/install.c takes from it how to set a row up,
+ * so a new harness is one row and any text it installs.
  */
 
 /* How a row learns the exit code of a command it captures. */
 enum harness_exit {
     HARNESS_EXIT_NONE,       /* the payload does not say */
     HARNESS_EXIT_EVENT_TEXT, /* the after event means 0; the failed event's text gives the code */
+    HARNESS_EXIT_FLAG_TEXT,  /* a false flag means 0; when true, the text's last line gives it */
+};
+
+/* How a row holds vade's hooks. */
+enum harness_install {
+    HARNESS_MERGE_JSON, /* beside other hooks, in a JSON file it shares */
+    HARNESS_OWN_FILE,   /* a plugin that vade writes, alone in its file */
 };
 
 #define HARNESS_NO_EXIT       3
@@ -38,6 +46,7 @@ struct harness {
     const char *session;
 
     enum harness_exit exit_rule;
+    const char *exit_flag;                /* source of the flag that says the command failed */
     const char *exit_from;                /* source of the text that gives the code */
     const char *exit_prefix;              /* what comes before the code in that text */
     const char *no_exit[HARNESS_NO_EXIT]; /* sources that, when true, rule out a code */
@@ -50,8 +59,17 @@ struct harness {
     const char *project_files[HARNESS_PROJECT_FILES]; /* such files under a project */
     const char *disable_key; /* the setting in that file that turns every hook off */
 
-    const char *setup; /* the vade command that adds its hooks; NULL when that is by hand */
     const char *trust; /* where a person trusts a hook it otherwise skips; NULL for no such step */
+
+    enum harness_install install;
+    const char *plugin; /* HARNESS_OWN_FILE: the text of that file */
+
+    /* It reads over MCP when binary is set, and through a skill otherwise. */
+    const char *binary;     /* the program whose mcp commands register vade's server */
+    const char *mcp_scope;  /* the scope it registers at; NULL for its default */
+    int binary_in_config;   /* config.toml's claude setting replaces binary */
+    const char *skill_file; /* the file in its home that holds the skill */
+    const char *skill;      /* the text of that file */
 };
 
 /* The kth row of the table, or NULL past the last. */
