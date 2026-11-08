@@ -57,7 +57,11 @@ static void test_table(void)
     }
     CHECK(rows >= 4);
     CHECK(harness_named("cursor") == NULL);
+
+    /* vade hook reads these words itself, so no row may take one. */
     CHECK(harness_named("shell") == NULL);
+    CHECK(harness_named("wrap") == NULL);
+    CHECK(harness_named("contract") == NULL);
     CHECK(harness_named("") == NULL);
 }
 

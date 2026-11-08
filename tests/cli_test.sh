@@ -428,6 +428,20 @@ wait_file "$VADE_HOME/authoring.log" "created    nmap/mirror-tree"
 [ ! -e "$VADE_HOME/claude.ran" ] || fail "a Codex session end ran claude"
 ok
 
+# An integration with no row sends the capture contract itself, and ends its own
+# session. No row describes it, so the drafting model writes.
+printf '%s\n' '{"command":"tcpdump -nn -i any port 53","cwd":"/src","exit_code":0,"agent":"goose","session_id":"g1"}' \
+    | "$VADE" hook contract
+wait_for "tcpdump::"
+set +e; printf '%s\n' '{"event":"tool.start"}' | "$VADE" hook contract 2>/dev/null; rc=$?; set -e
+expect_eq "$rc" 0 "contract: hook exits 0 on an event it does not know"
+wait_file "$VADE_HOME/errors.log" "vade hook contract: contract: unknown event 'tool.start'"
+printf '%s\n' "{\"event\":\"session_end\",\"session_id\":\"g1\",\"cwd\":\"$VADE_HOME\"}" \
+    | "$VADE" hook contract
+wait_file "$VADE_HOME/authoring.log" "created    tcpdump/mirror-tree"
+[ ! -e "$VADE_HOME/claude.ran" ] || fail "a contract session end ran claude"
+ok
+
 # vade wrap, with scripts that stand in for agents with no hooks. This one reads
 # $SHELL, as OpenCode does, and waits to see its command land before it exits.
 cat > "$VADE_HOME/goose" <<AGENT

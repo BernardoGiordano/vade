@@ -37,6 +37,89 @@ void hook_shell_capture(const char *line, const char *cwd, struct capture *c)
     c->ts_ms = now_ms();
 }
 
+/* The contract adapter ----------------------------------------------------- */
+
+#define CONTRACT_COMMAND "command"
+#define CONTRACT_END     "session_end"
+
+/* The event name and the fields a session end carries. No row when the payload is not an object. */
+static const char contract_sql[] =
+    "SELECT json_type(?1, '$.event'), json_extract(?1, '$.event'),"
+    " json_type(?1, '$.session_id'), json_extract(?1, '$.session_id'),"
+    " json_type(?1, '$.cwd'), json_extract(?1, '$.cwd')"
+    " WHERE json_valid(?1) AND json_type(?1) = 'object'";
+
+/* The JSON type of result column i, with "absent" for a key the payload leaves out. */
+static const char *type_at(sqlite3_stmt *st, int i)
+{
+    const unsigned char *t = sqlite3_column_text(st, i);
+    return t ? (const char *)t : "absent";
+}
+
+static int is_text(sqlite3_stmt *st, int i)
+{
+    return strcmp(type_at(st, i), "text") == 0;
+}
+
+static int is_missing(sqlite3_stmt *st, int i)
+{
+    const char *t = type_at(st, i);
+    return strcmp(t, "absent") == 0 || strcmp(t, "null") == 0;
+}
+
+static int contract_end(sqlite3_stmt *st, struct harness_action *a, struct buf *err)
+{
+    if (!is_text(st, 2) || !harness_valid_session((const char *)sqlite3_column_text(st, 3))) {
+        buf_puts(err, "contract: session_end carries no usable session_id");
+        return -1;
+    }
+    a->session_id = xstrdup((const char *)sqlite3_column_text(st, 3));
+    if (is_text(st, 4))
+        a->cwd = xstrdup((const char *)sqlite3_column_text(st, 5));
+    a->kind = HARNESS_SESSION_END;
+    return 0;
+}
+
+static int contract_capture(sqlite3 *db, const char *payload, struct harness_action *a,
+                            struct buf *err)
+{
+    int rc = capture_parse_json(db, payload, &a->capture, err);
+    a->kind = rc == 0 ? HARNESS_CAPTURE : HARNESS_IGNORE;
+    return rc;
+}
+
+int hook_contract_parse(sqlite3 *db, const char *payload, struct harness_action *a, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    memset(a, 0, sizeof *a);
+    if (sqlite3_prepare_v2(db, contract_sql, -1, &st, NULL) != SQLITE_OK) {
+        buf_printf(err, "contract: %s", sqlite3_errmsg(db));
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, payload, -1, SQLITE_STATIC);
+
+    /* No row means the payload is not an object, which the contract's own parser reports. */
+    int row = sqlite3_step(st) == SQLITE_ROW;
+    int rc = -1;
+    if (!row || is_missing(st, 0))
+        rc = contract_capture(db, payload, a, err);
+    else if (!is_text(st, 0))
+        buf_puts(err, "contract: event must be a string");
+    else {
+        const char *event = (const char *)sqlite3_column_text(st, 1);
+        if (strcmp(event, CONTRACT_END) == 0)
+            rc = contract_end(st, a, err);
+        else if (strcmp(event, CONTRACT_COMMAND) == 0)
+            rc = contract_capture(db, payload, a, err);
+        else
+            buf_printf(err, "contract: unknown event '%s'", event);
+    }
+    sqlite3_finalize(st);
+    if (rc != 0)
+        harness_action_free(a);
+    return rc;
+}
+
 /* Session-end authoring ---------------------------------------------------- */
 
 static const char agent_intro[] =

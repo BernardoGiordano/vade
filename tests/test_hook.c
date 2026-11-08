@@ -30,6 +30,91 @@ static void test_shell_capture(void)
     }
 }
 
+static sqlite3 *memdb(void)
+{
+    sqlite3 *db = NULL;
+    sqlite3_open(":memory:", &db);
+    return db;
+}
+
+/* What an integration with no row sends, already shaped like the capture contract. */
+static void test_contract(void)
+{
+    sqlite3 *db = memdb();
+    struct harness_action a;
+    struct buf err = BUF_INIT;
+
+    /* A payload with no event is a capture, which is what vade capture takes. */
+    CHECK_INT(hook_contract_parse(db,
+                                  "{\"command\": \"rg --files -g '*.c'\", \"cwd\": \"/src\","
+                                  " \"exit_code\": 0, \"agent\": \"goose\","
+                                  " \"session_id\": \"g1\", \"timestamp\": 1762437120}",
+                                  &a, &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_CAPTURE);
+    CHECK_STR(a.capture.command, "rg --files -g '*.c'");
+    CHECK_STR(a.capture.cwd, "/src");
+    CHECK_STR(a.capture.agent, "goose");
+    CHECK_STR(a.capture.session_id, "g1");
+    CHECK_INT(a.capture.has_exit, 1);
+    CHECK_INT(a.capture.exit_code, 0);
+    CHECK_INT(a.capture.ts_ms, 1762437120000LL);
+    harness_action_free(&a);
+
+    /* The event that names a capture, and a null one, say the same thing. */
+    CHECK_INT(hook_contract_parse(db, "{\"event\": \"command\", \"command\": \"ls -1\"}", &a, &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_CAPTURE);
+    CHECK_STR(a.capture.agent, "unknown");
+    harness_action_free(&a);
+    CHECK_INT(hook_contract_parse(db, "{\"event\": null, \"command\": \"ls -1\"}", &a, &err), 0);
+    CHECK_INT(a.kind, HARNESS_CAPTURE);
+    harness_action_free(&a);
+
+    /* A session end carries the session to author and the directory to author it in. */
+    CHECK_INT(hook_contract_parse(
+                  db, "{\"event\": \"session_end\", \"session_id\": \"g1\", \"cwd\": \"/src\"}", &a,
+                  &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_SESSION_END);
+    CHECK_STR(a.session_id, "g1");
+    CHECK_STR(a.cwd, "/src");
+    CHECK(a.capture.command == NULL);
+    harness_action_free(&a);
+
+    CHECK_INT(
+        hook_contract_parse(db, "{\"event\": \"session_end\", \"session_id\": \"g1\"}", &a, &err),
+        0);
+    CHECK_INT(a.kind, HARNESS_SESSION_END);
+    CHECK_STR(a.cwd, NULL);
+    harness_action_free(&a);
+
+    static const struct {
+        const char *json, *err;
+    } bad[] = {
+        {"{\"event\": \"session_end\"}", "contract: session_end carries no usable session_id"},
+        {"{\"event\": \"session_end\", \"session_id\": 7}",
+         "contract: session_end carries no usable session_id"},
+        {"{\"event\": \"session_end\", \"session_id\": \"../x\"}",
+         "contract: session_end carries no usable session_id"},
+        {"{\"event\": \"tool.start\", \"command\": \"ls\"}",
+         "contract: unknown event 'tool.start'"},
+        {"{\"event\": 7, \"command\": \"ls\"}", "contract: event must be a string"},
+        {"{\"event\": \"command\"}", "capture: command must be a string"},
+        {"not json", "capture: input is not valid JSON"},
+        {"[1]", "capture: input must be a JSON object"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
+        buf_reset(&err);
+        CHECK_INT(hook_contract_parse(db, bad[k].json, &a, &err), -1);
+        CHECK_STR(buf_str(&err), bad[k].err);
+        CHECK_INT(a.kind, HARNESS_IGNORE);
+        CHECK(a.session_id == NULL && a.capture.command == NULL);
+    }
+    buf_free(&err);
+    sqlite3_close(db);
+}
+
 static void test_agent_prompt(void)
 {
     struct strlist sigs = STRLIST_INIT, examples = STRLIST_INIT;
@@ -545,6 +630,7 @@ static void test_session_end_project(void)
 void suite_hook(void)
 {
     RUN(test_shell_capture);
+    RUN(test_contract);
     RUN(test_agent_prompt);
     RUN(test_session_end);
     RUN(test_session_end_bounds_bad_drafts);

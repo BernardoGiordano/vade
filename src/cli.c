@@ -1721,29 +1721,30 @@ static int session_end(const char *session, const char *cwd, const struct harnes
     return rc;
 }
 
-/* The detached half of vade hook <harness>. */
-static int hook_harness_work(const struct harness *h, const char *payload, int agent)
+/*
+ * The detached half of vade hook <harness> and of vade hook contract. A NULL h
+ * is the contract, which names no harness, so the drafting model authors.
+ */
+static int hook_payload_work(const struct harness *h, const char *payload, int agent)
 {
     struct harness_action a;
-    struct buf e = BUF_INIT;
+    struct buf e = BUF_INIT, who = BUF_INIT;
     sqlite3 *db = NULL;
     int stored = 0;
     memset(&a, 0, sizeof a);
+    buf_printf(&who, "vade hook %s", h ? h->name : "contract");
     int rc = capture_open(&db, &e);
     if (rc == 0)
-        rc = harness_map(db, h, payload, &a, &e);
+        rc = h ? harness_map(db, h, payload, &a, &e) : hook_contract_parse(db, payload, &a, &e);
     if (rc == 0 && a.kind == HARNESS_CAPTURE)
         rc = capture_store(db, &a.capture, &stored, &e);
     sqlite3_close(db);
     if (rc == 0 && a.kind == HARNESS_SESSION_END)
         rc = session_end(a.session_id, a.cwd, agent ? h : NULL, &e);
-    if (rc != 0) {
-        struct buf who = BUF_INIT;
-        buf_printf(&who, "vade hook %s", h->name);
+    if (rc != 0)
         log_error(who.ptr, buf_str(&e));
-        buf_free(&who);
-    }
     harness_action_free(&a);
+    buf_free(&who);
     buf_free(&e);
     return rc;
 }
@@ -1804,7 +1805,8 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, st
     const char *adapter = argc > 2 ? argv[2] : "";
     const struct harness *h = harness_named(adapter);
     int shell = strcmp(adapter, "shell") == 0, wrap = strcmp(adapter, "wrap") == 0;
-    int agent = 1, has_exit = 0, code = 0, bad = !h && !shell && !wrap;
+    int contract = strcmp(adapter, "contract") == 0;
+    int agent = 1, has_exit = 0, code = 0, bad = !h && !shell && !wrap && !contract;
     const char *cwd = NULL, *session = NULL;
     for (int i = 3; i < argc && !bad; i++) {
         char *end;
@@ -1838,9 +1840,9 @@ static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, st
         if (rc != 0)
             log_error("vade hook", buf_str(&e));
         else
-            rc = h      ? hook_harness_work(h, input.ptr, agent)
-                 : wrap ? hook_wrap_work(session, cwd)
-                        : hook_shell_work(input.ptr, cwd, session, has_exit, code);
+            rc = h || contract ? hook_payload_work(h, input.ptr, agent)
+                 : wrap        ? hook_wrap_work(session, cwd)
+                               : hook_shell_work(input.ptr, cwd, session, has_exit, code);
     } else if (read_all(in, HOOK_MAX_INPUT, &input) != 0) {
         log_error("vade hook", "input unreadable or over 16 MiB");
     } else if (!disabled()) {
@@ -2530,6 +2532,7 @@ static const struct cli_command commands[] = {
         .name = "hook",
         .group = CLI_PLUMBING,
         .usage = "hook <harness> [--no-agent]\n"
+                 "hook contract\n"
                  "hook shell [--exit-code N] [--cwd DIR] [--session ID]\n"
                  "hook wrap --session ID [--cwd DIR]",
         .summary = "handle an agent's or a shell's hook, read on stdin",
@@ -2537,7 +2540,7 @@ static const struct cli_command commands[] = {
                   {"--exit-code", "N", "the status the line exited with"},
                   {"--cwd", "DIR", "the directory it ran in"},
                   {"--session", "ID", "the shell session it ran in, or the vade wrap that ended"}},
-        .words = "shell wrap",
+        .words = "shell wrap contract",
         .dynamic = "harnesses",
         .fits = word_one,
         .run = cmd_hook,

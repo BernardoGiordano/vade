@@ -905,6 +905,8 @@ static void test_hook(void)
         {"hook", "wrap", NULL},
         {"hook", "wrap", "--session", "../x"},
         {"hook", "wrap", "--exit-code", "1"},
+        {"hook", "contract", "--no-agent", NULL},
+        {"hook", "contract", "--session", "s1"},
     };
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         struct result r = cli(
@@ -1004,6 +1006,33 @@ static void test_hook(void)
     CHECK_INT(r.rc, 0);
     result_free(&r);
     log = wait_file("errors.log", "vade hook codex: codex: the payload is not valid JSON");
+    free(log);
+
+    /* The contract adapter: an integration with no row gets a capture and an ending. */
+    r = CLI("{\"command\": \"tar -czf out.tgz src\", \"cwd\": \"/src\","
+            " \"exit_code\": 0, \"agent\": \"goose\", \"session_id\": \"g1\"}",
+            "hook", "contract");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    CHECK_STR(r.err, "");
+    result_free(&r);
+    CHECK_INT(wait_count("SELECT COUNT(*) FROM captures WHERE agent = 'goose' AND"
+                         " session_id = 'g1' AND cwd = '/src' AND exit_code = 0",
+                         1),
+              1);
+
+    r = CLI("{\"event\": \"session_end\", \"session_id\": \"g1\"}", "hook", "contract");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    log = wait_file("authoring.log", " session g1\n");
+    CHECK(log && strstr(log, " session g1\n"));
+    free(log);
+
+    r = CLI("{\"event\": \"tool.start\"}", "hook", "contract");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    log = wait_file("errors.log", "vade hook contract: contract: unknown event 'tool.start'");
+    CHECK(log && strstr(log, "vade hook contract: contract: unknown event 'tool.start'"));
     free(log);
 
     /* Usage and completion name every row of the harness table. */
@@ -2258,9 +2287,8 @@ static void test_completion_command(void)
     CHECK(strstr(r.out, "help)\n    printf '%s\\n' --all\n") != NULL);
     CHECK(strstr(r.out, " __complete commands\n") != NULL);
     CHECK(strstr(r.out, "--full)\n") != NULL);
-    CHECK(strstr(r.out,
-                 "hook)\n    printf '%s\\n' shell wrap --no-agent --exit-code --cwd --session\n") !=
-          NULL);
+    CHECK(strstr(r.out, "hook)\n    printf '%s\\n' shell wrap contract --no-agent --exit-code "
+                        "--cwd --session\n") != NULL);
     CHECK(strstr(r.out, " __complete harnesses\n") != NULL);
     result_free(&r);
     test_home_end();
