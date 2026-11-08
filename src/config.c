@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include "harness.h"
 #include "toml.h"
 
 #include <errno.h>
@@ -25,8 +26,16 @@ const char config_template[] =
     "# model_timeout = 120\n"
     "# curl = \"curl\"\n"
     "\n"
-    "# The Claude Code binary that writes entries when a Claude Code session ends.\n"
+    "# The program vade runs for each agent, to resume a session when it ends and to\n"
+    "# register its MCP server.\n"
     "# claude = \"claude\"\n"
+    "# codex = \"codex\"\n"
+    "# pi = \"pi\"\n"
+    "# opencode = \"opencode\"\n"
+    "\n"
+    "# Resume a session when it ends, for an agent that can do so with no tools, hooks\n"
+    "# or MCP, and without saving a session. Otherwise only the model above drafts.\n"
+    "# resume = true\n"
     "\n"
     "# Write entries without committing them, so you can review the diff first.\n"
     "# review = false\n"
@@ -40,10 +49,10 @@ void config_defaults(struct config *c)
 {
     memset(c, 0, sizeof *c);
     c->curl = xstrdup("curl");
-    c->claude = xstrdup("claude");
     c->model_max_tokens = 8192;
     c->model_timeout = 120;
     c->project_review = 1;
+    c->resume = 1;
 }
 
 void config_free(struct config *c)
@@ -52,8 +61,8 @@ void config_free(struct config *c)
     free(c->model_url);
     free(c->model_key_env);
     free(c->curl);
-    free(c->claude);
     free(c->digest_file);
+    strlist_free(&c->binaries);
     memset(c, 0, sizeof *c);
 }
 
@@ -70,18 +79,27 @@ static const struct key keys[] = {
     KEY("model_url", TOML_STRING, model_url),
     KEY("model_key_env", TOML_STRING, model_key_env),
     KEY("curl", TOML_STRING, curl),
-    KEY("claude", TOML_STRING, claude),
     KEY("digest_file", TOML_STRING, digest_file),
     KEY("model_max_tokens", TOML_INT, model_max_tokens),
     KEY("model_timeout", TOML_INT, model_timeout),
     KEY("review", TOML_BOOL, review),
     KEY("project_review", TOML_BOOL, project_review),
     KEY("digest_shell", TOML_BOOL, digest_shell),
+    KEY("resume", TOML_BOOL, resume),
 };
 
 static const char *type_name(enum toml_type t)
 {
     return t == TOML_STRING ? "a string" : t == TOML_INT ? "an integer" : "true or false";
+}
+
+/* Whether a row of the harness table runs a program called name. */
+static int is_binary(const char *name)
+{
+    for (size_t k = 0; harness_at(k); k++)
+        if (strcmp(harness_at(k)->binary, name) == 0)
+            return 1;
+    return 0;
 }
 
 static int apply(const struct toml_kv *kv, struct config *c, struct buf *err)
@@ -90,6 +108,15 @@ static int apply(const struct toml_kv *kv, struct config *c, struct buf *err)
     for (size_t i = 0; i < ARRAY_LEN(keys) && !k; i++)
         if (strcmp(keys[i].name, kv->key) == 0)
             k = &keys[i];
+    if (!k && is_binary(kv->key)) {
+        if (kv->type != TOML_STRING) {
+            buf_printf(err, "line %d: %s must be %s", kv->line, kv->key, type_name(TOML_STRING));
+            return -1;
+        }
+        strlist_push(&c->binaries, kv->key);
+        strlist_push(&c->binaries, kv->str);
+        return 0;
+    }
     if (!k) {
         buf_printf(err, "line %d: unknown key '%s'", kv->line, kv->key);
         return -1;
@@ -160,4 +187,12 @@ int config_load(struct config *c, struct buf *err)
     buf_free(&path);
     buf_free(&text);
     return rc;
+}
+
+const char *config_binary(const struct config *c, const char *binary)
+{
+    for (size_t k = 0; k + 1 < c->binaries.n; k += 2)
+        if (strcmp(c->binaries.v[k], binary) == 0)
+            return c->binaries.v[k + 1];
+    return binary;
 }

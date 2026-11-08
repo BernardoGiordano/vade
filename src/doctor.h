@@ -12,6 +12,7 @@
  *   captures   log.db holds captures, from which agents, and how recently
  *   base       a knowledge base exists for authoring to write to
  *   config     config.toml parses, and which model drafts
+ *   resume     each hooked harness: which promises keep it from resuming a session
  *   session    what the last session end wrote to authoring.log
  *   errors     what errors.log recorded in the last week
  *

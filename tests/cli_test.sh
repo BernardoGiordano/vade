@@ -480,6 +480,23 @@ printf '{"type":"tool_result","toolName":"bash","input":{"command":"od -v /dev/n
     "$VADE" hook pi
 wait_for "od::-v"
 
+# pi's session end runs its row's recipe through the binary config.toml names.
+cat > "$VADE_HOME/fake-pi" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$@" > "$VADE_HOME/pi.argv"
+echo NONE
+FAKE
+chmod +x "$VADE_HOME/fake-pi"
+printf 'pi = "%s/fake-pi"\n' "$VADE_HOME" >> "$VADE_HOME/config.toml"
+printf '{"type":"session_shutdown","reason":"quit","cwd":"%s","session_id":"pi-1"}' "$VADE_HOME" |
+    "$VADE" hook pi
+wait_file "$VADE_HOME/authoring.log" "declined   -                             od::-v"
+expect_has "$(cat "$VADE_HOME/pi.argv")" "--fork
+pi-1
+--session-dir" "pi resumes through its recipe"
+expect_has "$(cat "$VADE_HOME/pi.argv")" "--no-tools
+--no-extensions" "pi's recipe keeps its promises"
+
 # vade setup opencode writes its plugin, and registers its server with add alone.
 OCH=$VADE_HOME/opencode-home
 mkdir -p "$OCH/vade" "$OCH/bin"

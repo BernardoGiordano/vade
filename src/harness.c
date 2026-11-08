@@ -29,7 +29,11 @@ static const struct harness harnesses[] = {
         .exit_prefix = "Exit code ",
         .no_exit = {"$.tool_input.run_in_background", "$.tool_response.interrupted",
                     "$.is_interrupt"},
-        .resumes = 1,
+
+        .resume = {"-p", HARNESS_WORD_PROMPT, "--resume", HARNESS_WORD_SESSION, "--fork-session",
+                   "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--settings",
+                   "{\"disableAllHooks\":true}"},
+        .promises = HARNESS_PROMISES,
 
         .home_env = "CLAUDE_CONFIG_DIR",
         .home = ".claude",
@@ -40,7 +44,6 @@ static const struct harness harnesses[] = {
         .install = HARNESS_MERGE_JSON,
         .binary = "claude",
         .mcp_scope = "user",
-        .binary_in_config = 1,
     },
     {
         .name = "codex",
@@ -57,6 +60,15 @@ static const struct harness harnesses[] = {
 
         /* PostToolUse fires on nonzero exits too, and the payload names no exit code. */
         .exit_rule = HARNESS_EXIT_NONE,
+
+        /*
+         * Tools such as web_search stay, and config.toml's MCP servers start, even with
+         * mcp_servers={}. --ignore-user-config stops them, but a session on a provider
+         * named in that file then cannot resume.
+         */
+        .resume = {"exec", "resume", "--ephemeral", "--disable", "hooks", "--disable", "shell_tool",
+                   "--skip-git-repo-check", HARNESS_WORD_SESSION, HARNESS_WORD_PROMPT},
+        .promises = HARNESS_NO_HOOKS | HARNESS_NO_SAVE,
 
         .home_env = "CODEX_HOME",
         .home = ".codex",
@@ -88,12 +100,21 @@ static const struct harness harnesses[] = {
         .exit_from = "$.content[0].text",
         .exit_prefix = "Command exited with code ",
 
+        /*
+         * --no-session starts with an empty conversation, so the fork goes to a scratch
+         * directory instead. pi has no MCP of its own, and --no-extensions stops any added.
+         */
+        .resume = {"-p", "--fork", HARNESS_WORD_SESSION, "--session-dir", HARNESS_WORD_SCRATCH,
+                   "--no-tools", "--no-extensions", HARNESS_WORD_PROMPT},
+        .promises = HARNESS_PROMISES,
+
         .home_env = "PI_CODING_AGENT_DIR",
         .home = ".pi/agent",
         .hooks_file = "extensions/vade.ts",
 
         .install = HARNESS_OWN_FILE,
         .plugin = install_pi_extension,
+        .binary = "pi",
         .skill_file = "skills/vade/SKILL.md",
         .skill = install_pi_skill,
     },
@@ -117,6 +138,10 @@ static const struct harness harnesses[] = {
         /* A timeout or an abort leaves it null. */
         .exit_rule = HARNESS_EXIT_FIELD,
         .exit_from = "$.metadata.exit",
+
+        /* --pure stops plugins alone, and no flag stops the rest. The fork is a new session. */
+        .resume = {"run", "--pure", "-s", HARNESS_WORD_SESSION, "--fork", HARNESS_WORD_PROMPT},
+        .promises = HARNESS_NO_HOOKS,
 
         .home_env = "OPENCODE_CONFIG_DIR",
         .home = ".config/opencode",
@@ -185,6 +210,50 @@ static const char *col(sqlite3_stmt *st, int i)
 static int is(const char *s, const char *want)
 {
     return s && want && strcmp(s, want) == 0;
+}
+
+/* The recipe --------------------------------------------------------------- */
+
+int harness_resumes(const struct harness *h)
+{
+    return (h->promises & HARNESS_PROMISES) == HARNESS_PROMISES;
+}
+
+void harness_unkept(const struct harness *h, struct buf *out)
+{
+    static const struct {
+        enum harness_promise promise;
+        const char *can;
+    } words[] = {
+        {HARNESS_NO_TOOLS, "run tools"},
+        {HARNESS_NO_HOOKS, "run hooks"},
+        {HARNESS_NO_MCP, "start MCP servers"},
+        {HARNESS_NO_SAVE, "save a session"},
+    };
+    size_t left = 0;
+    for (size_t k = 0; k < ARRAY_LEN(words); k++)
+        left += !(h->promises & words[k].promise);
+    for (size_t k = 0; k < ARRAY_LEN(words); k++) {
+        if (h->promises & words[k].promise)
+            continue;
+        left--;
+        buf_printf(out, "%s%s", words[k].can, left > 1 ? ", " : left == 1 ? " and " : "");
+    }
+}
+
+void harness_resume_argv(const struct harness *h, const char *binary, const char *prompt,
+                         const char *session, const char *scratch, const char **argv)
+{
+    size_t n = 0;
+    argv[n++] = binary;
+    for (size_t k = 0; k < HARNESS_RESUME_WORDS && h->resume[k]; k++) {
+        const char *word = h->resume[k];
+        argv[n++] = is(word, HARNESS_WORD_PROMPT)    ? prompt
+                    : is(word, HARNESS_WORD_SESSION) ? session
+                    : is(word, HARNESS_WORD_SCRATCH) ? scratch
+                                                     : word;
+    }
+    argv[n] = NULL;
 }
 
 /* Move st onto the value at path and return its text, or NULL when there is none. */

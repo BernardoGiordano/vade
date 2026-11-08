@@ -25,8 +25,30 @@ enum harness_install {
     HARNESS_OWN_FILE,   /* a plugin that vade writes, alone in its file */
 };
 
+/*
+ * What a recipe that resumes a session holds to. vade runs a recipe only when
+ * all of them hold, so the run can read the conversation and reply, and nothing else.
+ */
+enum harness_promise {
+    HARNESS_NO_TOOLS = 1 << 0, /* the model is offered no tool */
+    HARNESS_NO_HOOKS = 1 << 1, /* no hook or plugin runs */
+    HARNESS_NO_MCP = 1 << 2,   /* no MCP server starts */
+    HARNESS_NO_SAVE = 1 << 3,  /* the harness keeps no new session */
+};
+
+#define HARNESS_PROMISES (HARNESS_NO_TOOLS | HARNESS_NO_HOOKS | HARNESS_NO_MCP | HARNESS_NO_SAVE)
+
+/* Words of a recipe that each run fills in. */
+#define HARNESS_WORD_PROMPT  "@PROMPT@"
+#define HARNESS_WORD_SESSION "@SESSION@"
+#define HARNESS_WORD_SCRATCH "@SCRATCH@" /* a private directory that vade removes after the run */
+
 #define HARNESS_NO_EXIT       3
 #define HARNESS_PROJECT_FILES 2
+#define HARNESS_RESUME_WORDS  12
+
+/* The binary, the recipe's words and the NULL after them. */
+#define HARNESS_RESUME_ARGV (HARNESS_RESUME_WORDS + 1)
 
 /* A source is a JSON path into the payload. An event the harness lacks is NULL. */
 struct harness {
@@ -52,7 +74,8 @@ struct harness {
     const char *exit_prefix;              /* what comes before the code in that text */
     const char *no_exit[HARNESS_NO_EXIT]; /* sources that, when true, rule out a code */
 
-    int resumes; /* vade can resume a session headless when it ends */
+    const char *resume[HARNESS_RESUME_WORDS]; /* the arguments that resume a session headless */
+    unsigned promises;                        /* the harness_promise values they hold to */
 
     const char *home_env;                             /* the variable that moves its home */
     const char *home;                                 /* its home under $HOME otherwise */
@@ -66,10 +89,9 @@ struct harness {
     enum harness_install install;
     const char *plugin; /* HARNESS_OWN_FILE: the text of that file */
 
-    /* It reads over MCP when binary is set, and through a skill otherwise. */
-    const char *binary;     /* the program whose mcp commands register vade's server */
+    /* It reads through a skill when skill_file is set, and over MCP otherwise. */
+    const char *binary;     /* the program vade runs, and the config.toml key that replaces it */
     const char *mcp_scope;  /* the scope it registers at; NULL for its default */
-    int binary_in_config;   /* config.toml's claude setting replaces binary */
     int mcp_replaces;       /* its mcp add replaces a server, and it has no mcp remove */
     const char *skill_file; /* the file in its home that holds the skill */
     const char *skill;      /* the text of that file */
@@ -83,6 +105,16 @@ const struct harness *harness_named(const char *name);
 
 /* The directory that holds h's files. Returns -1 when neither its variable nor HOME is set. */
 int harness_home(const struct harness *h, struct buf *out);
+
+/* Whether h's recipe holds to every promise, so vade may run it when a session ends. */
+int harness_resumes(const struct harness *h);
+
+/* What h's recipe could still do, as in "run tools and start MCP servers". */
+void harness_unkept(const struct harness *h, struct buf *out);
+
+/* Fill argv, of HARNESS_RESUME_ARGV slots, with h's recipe. It points at its arguments. */
+void harness_resume_argv(const struct harness *h, const char *binary, const char *prompt,
+                         const char *session, const char *scratch, const char **argv);
 
 enum harness_kind {
     HARNESS_IGNORE, /* an event or tool vade has no use for */

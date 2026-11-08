@@ -484,6 +484,49 @@ static void check_config(struct report *r)
     buf_free(&e);
 }
 
+/* Resume ------------------------------------------------------------------- */
+
+/* What writes a harness's entries when a session ends, and which promise keeps it from resuming. */
+static void resume_line(struct report *r, const struct harness *h, const struct config *cfg)
+{
+    if (cfg->resume && harness_resumes(h)) {
+        say(r, DOCTOR_OK, "resume",
+            "%s can resume a session with no tools, hooks or MCP, and saves nothing", h->label);
+        return;
+    }
+    struct buf why = BUF_INIT;
+    if (harness_resumes(h)) {
+        buf_puts(&why, "config.toml sets resume = false");
+    } else {
+        buf_printf(&why, "a resumed %s session could still ", h->label);
+        harness_unkept(h, &why);
+    }
+    if (cfg->model) {
+        say(r, DOCTOR_OK, "resume", "%s, so the model alone drafts %s's entries", why.ptr,
+            h->label);
+    } else {
+        say(r, DOCTOR_WARN, "resume", "%s, and no model is set, so %s's sessions write no entries",
+            why.ptr, h->label);
+        more(r, "set model in config.toml to draft them");
+    }
+    buf_free(&why);
+}
+
+/* A config.toml that cannot be read says nothing here; the config link reports it. */
+static void check_resume(struct report *r, const struct doctor_env *env)
+{
+    struct config cfg;
+    struct buf e = BUF_INIT;
+    sqlite3 *db = json_db();
+    int readable = config_load(&cfg, &e) == 0;
+    for (size_t k = 0; db && readable && harness_at(k); k++)
+        if (presence(db, env, harness_at(k)) == DOCTOR_HOOKED)
+            resume_line(r, harness_at(k), &cfg);
+    config_free(&cfg);
+    sqlite3_close(db);
+    buf_free(&e);
+}
+
 /* Session end -------------------------------------------------------------- */
 
 /* The outcome named by the first n bytes of line, as author.c logs it, or -1. */
@@ -665,6 +708,7 @@ enum doctor_level doctor_run(const struct doctor_env *env, struct term *out)
         check_captures(&r, home.ptr, env->disabled);
         check_base(&r, env->cwd);
         check_config(&r);
+        check_resume(&r, env);
         check_session(&r, home.ptr);
         check_errors(&r, home.ptr, env->now_ms);
     }

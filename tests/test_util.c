@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void test_buf(void)
 {
@@ -87,6 +88,20 @@ static void test_mkdir_p(void)
     CHECK_INT(mkdir_p(p.ptr, 0700), 0);
     CHECK_INT(mkdir_p("/dev/null/x", 0700), -1);
     buf_free(&p);
+    test_home_end();
+}
+
+static void test_remove_tree(void)
+{
+    test_home_begin();
+    test_file("tree/a/b/deep", "x");
+    test_file("tree/top", "x");
+    test_file("outside", "x");
+    CHECK_INT(symlink("../outside", "tree/link"), 0);
+    remove_tree("tree");
+    CHECK(access("tree", F_OK) != 0);
+    CHECK(access("outside", F_OK) == 0);
+    remove_tree("no-such-tree");
     test_home_end();
 }
 
@@ -255,6 +270,7 @@ void suite_util(void)
     RUN(test_strings);
     RUN(test_vade_home);
     RUN(test_mkdir_p);
+    RUN(test_remove_tree);
     RUN(test_write_file);
     RUN(test_read_all);
     RUN(test_shell_quote);

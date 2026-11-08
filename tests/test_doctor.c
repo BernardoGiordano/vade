@@ -802,6 +802,7 @@ static void test_codex_trust(void)
         enum doctor_level lv;
         fixture_begin(&f);
         healthy_but_log();
+        test_file("config.toml", "model = \"exec:/bin/cat\"\n");
         settings(&f, "codex/hooks.json", CODEX_HOOKS);
         struct timeval when[2] = {{changed, 0}, {changed, 0}};
         CHECK_INT(utimes("codex/hooks.json", when), 0);
@@ -825,6 +826,7 @@ static void test_codex_trust(void)
     enum doctor_level lv;
     fixture_begin(&f);
     healthy_but_log();
+    test_file("config.toml", "model = \"exec:/bin/cat\"\n");
     settings(&f, "codex/hooks.json", CODEX_HOOKS);
     struct timeval when[2] = {{changed, 0}, {changed, 0}};
     CHECK_INT(utimes("codex/hooks.json", when), 0);
@@ -837,6 +839,65 @@ static void test_codex_trust(void)
     out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_WARN);
     CHECK(strstr(out, "Codex skips new or changed hooks") != NULL);
+    free(out);
+    test_home_end();
+}
+
+/* Each hooked harness says what writes its entries, and which promises keep it from resuming. */
+static void test_resume(void)
+{
+    static const char claude_hooks[] =
+        "{\"hooks\": {\"SessionEnd\": " GROUP_CMD("", VADE_HOOK) "}}";
+    static const struct {
+        const char *rel, *hooks;
+        const char *config;
+        const char *has;
+    } cases[] = {
+        {"claude/settings.json", claude_hooks, "",
+         "ok    resume    Claude Code can resume a session with no tools, hooks or MCP, and saves "
+         "nothing\n"},
+        {"claude/settings.json", claude_hooks, "resume = false\n",
+         "warn  resume    config.toml sets resume = false, and no model is set, so Claude Code's "
+         "sessions write no entries\n"},
+        {"claude/settings.json", claude_hooks, "resume = false\nmodel = \"exec:/bin/cat\"\n",
+         "ok    resume    config.toml sets resume = false, so the model alone drafts Claude "
+         "Code's entries\n"},
+        {"codex/hooks.json", CODEX_HOOKS, "",
+         "warn  resume    a resumed Codex session could still run tools and start MCP servers, "
+         "and no model is set, so Codex's sessions write no entries\n"},
+        {"codex/hooks.json", CODEX_HOOKS, "model = \"exec:/bin/cat\"\n",
+         "ok    resume    a resumed Codex session could still run tools and start MCP servers, so "
+         "the model alone drafts Codex's entries\n"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct fixture f;
+        enum doctor_level lv;
+        fixture_begin(&f);
+        healthy();
+        settings(&f, cases[k].rel, cases[k].hooks);
+        test_file("config.toml", cases[k].config);
+        char *out = run(&f, &lv);
+        if (!strstr(out, cases[k].has))
+            test_fail(__FILE__, __LINE__, "case %zu: '%s' not in\n%s", k, cases[k].has, out);
+        free(out);
+        test_home_end();
+    }
+
+    /* A harness that is only on the machine has hooks to fix first, and a broken config says so. */
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    healthy();
+    test_file("codex/.keep", "");
+    all_three(&f, "claude/settings.json", VADE_HOOK);
+    char *out = run(&f, &lv);
+    CHECK(strstr(out, "resume    Claude Code can resume") != NULL);
+    CHECK(strstr(out, "resume    a resumed Codex") == NULL);
+    free(out);
+    test_file("config.toml", "bogus = 1\n");
+    out = run(&f, &lv);
+    CHECK(strstr(out, "fail  config") != NULL);
+    CHECK(strstr(out, "resume    ") == NULL);
     free(out);
     test_home_end();
 }
@@ -977,6 +1038,7 @@ static void test_opencode_home(void)
     CHECK_INT(install_plan_hooks(db, opencode, NULL, f.vade, &plan, &err), 0);
     sqlite3_close(db);
     test_file("xdg/opencode/plugins/vade.ts", plan.text);
+    test_file("config.toml", "model = \"exec:/bin/cat\"\n");
     CHECK_INT(doctor_harness(&env, opencode), DOCTOR_HOOKED);
     out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_OK);
@@ -1018,6 +1080,7 @@ void suite_doctor(void)
     RUN(test_settings_alone);
     RUN(test_captures);
     RUN(test_base_config);
+    RUN(test_resume);
     RUN(test_session);
     RUN(test_errors);
     RUN(test_no_home);

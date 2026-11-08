@@ -47,8 +47,9 @@ static void test_table(void)
         /* A row can be set up: its hooks have a home, and it has a read path. */
         if (h->install == HARNESS_OWN_FILE)
             CHECK(h->plugin != NULL);
-        CHECK(h->binary || (h->skill_file && h->skill));
-        CHECK(!h->mcp_replaces || h->binary);
+        CHECK(h->binary != NULL);
+        CHECK(!h->skill_file == !h->skill);
+        CHECK(!h->mcp_replaces || !h->skill_file);
 
         /* A plugin sends the events its row maps. */
         if (h->plugin)
@@ -58,12 +59,60 @@ static void test_table(void)
     CHECK(harness_named("cursor") == NULL);
     CHECK(harness_named("shell") == NULL);
     CHECK(harness_named("") == NULL);
+}
 
-    /* Only a row with a resume recipe may reach the headless run. */
-    CHECK_INT(harness_named("claude-code")->resumes, 1);
-    CHECK_INT(harness_named("codex")->resumes, 0);
-    CHECK_INT(harness_named("pi")->resumes, 0);
-    CHECK_INT(harness_named("opencode")->resumes, 0);
+/* Each row's recipe word for word, and which promises keep it from running. */
+static void test_resume_recipes(void)
+{
+    static const struct {
+        const char *name;
+        int resumes;
+        const char *unkept;
+        const char *argv[HARNESS_RESUME_ARGV];
+    } cases[] = {
+        {"claude-code",
+         1,
+         "",
+         {"bin", "-p", "ask", "--resume", "s1", "--fork-session", "--no-session-persistence",
+          "--tools", "", "--strict-mcp-config", "--settings", "{\"disableAllHooks\":true}"}},
+        {"codex",
+         0,
+         "run tools and start MCP servers",
+         {"bin", "exec", "resume", "--ephemeral", "--disable", "hooks", "--disable", "shell_tool",
+          "--skip-git-repo-check", "s1", "ask"}},
+        {"pi",
+         1,
+         "",
+         {"bin", "-p", "--fork", "s1", "--session-dir", "/scratch", "--no-tools", "--no-extensions",
+          "ask"}},
+        {"opencode",
+         0,
+         "run tools, start MCP servers and save a session",
+         {"bin", "run", "--pure", "-s", "s1", "--fork", "ask"}},
+    };
+    size_t rows = 0;
+    while (harness_at(rows))
+        rows++;
+    CHECK_INT((int)rows, (int)ARRAY_LEN(cases));
+
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        const struct harness *h = harness_named(cases[k].name);
+        const char *argv[HARNESS_RESUME_ARGV];
+        struct buf unkept = BUF_INIT;
+        CHECK_INT(harness_resumes(h), cases[k].resumes);
+        harness_unkept(h, &unkept);
+        CHECK_STR(buf_str(&unkept), cases[k].unkept);
+        buf_free(&unkept);
+
+        harness_resume_argv(h, "bin", "ask", "s1", "/scratch", argv);
+        for (size_t w = 0; w < HARNESS_RESUME_ARGV; w++) {
+            if (!cases[k].argv[w] || !argv[w]) {
+                CHECK(cases[k].argv[w] == argv[w]);
+                break;
+            }
+            CHECK_STR(argv[w], cases[k].argv[w]);
+        }
+    }
 }
 
 static void test_home(void)
@@ -596,6 +645,7 @@ static void test_valid_session(void)
 void suite_harness(void)
 {
     RUN(test_table);
+    RUN(test_resume_recipes);
     RUN(test_home);
     RUN(test_payloads);
     RUN(test_codex_captured);

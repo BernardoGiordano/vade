@@ -13,13 +13,14 @@ struct config {
     char *model_url;     /* endpoint override, as for a local OpenAI-compatible server */
     char *model_key_env; /* environment variable holding the API key */
     char *curl;          /* curl binary used for API calls */
-    char *claude;        /* Claude Code binary the session-end hook runs */
     char *digest_file;   /* where vade digest also writes its text; NULL if unset */
+    struct strlist binaries; /* in pairs: a harness row's binary, then what replaces it */
     long long model_max_tokens;
     long long model_timeout; /* seconds */
     int review;              /* write global entries without committing them */
     int project_review;      /* the same for project knowledge bases */
     int digest_shell;        /* the first interactive shell of the week prints the digest */
+    int resume;              /* a session that ends may run its harness's resume recipe */
 };
 
 /* The file vade init writes: every key, commented out, with its default. */
@@ -33,5 +34,8 @@ int config_parse(const char *text, struct config *c, struct buf *err);
 
 /* Load $VADE_HOME/config.toml, or the defaults when it does not exist. */
 int config_load(struct config *c, struct buf *err);
+
+/* What config.toml's key named binary holds, or binary itself. */
+const char *config_binary(const struct config *c, const char *binary);
 
 #endif

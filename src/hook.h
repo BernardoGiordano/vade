@@ -23,20 +23,24 @@
 void hook_shell_capture(const char *line, const char *cwd, struct capture *c);
 
 /*
- * The request for entries that the session-end Claude Code run receives.
- * existing lists the entries it must not repeat and may be empty; project says
- * the session's repository has a base of its own.
+ * The request for entries that a resumed session receives. existing lists the
+ * entries it must not repeat and may be empty; project says the session's
+ * repository has a base of its own.
  */
 void hook_agent_prompt(const struct strlist *sigs, const struct strlist *examples,
                        const char *existing, int project, struct buf *out);
 
+struct harness;
+
 /*
- * Author what one finished session left undocumented: first a headless Claude
- * Code run that resumes the conversation, when agent is set, then the drafting
- * model for what the agent neither wrote nor declined. Both go through the
- * intake in author.c, and each draft's scope picks its base. Reports go to log.
- * The caller sets agent only for a harness whose row resumes.
+ * Author what one finished session left undocumented: first a headless run of
+ * h's recipe that resumes the conversation, then the drafting model for what
+ * that run neither wrote nor declined. Both go through the intake in author.c,
+ * and each draft's scope picks its base. Reports go to log.
+ *
+ * The recipe runs only when every promise in h's row holds and config.toml
+ * allows it. A NULL h leaves it out, and the model alone drafts.
  */
-int hook_session_end(const char *session, const char *cwd, int agent, FILE *log);
+int hook_session_end(const char *session, const char *cwd, const struct harness *h, FILE *log);
 
 #endif

@@ -28,7 +28,6 @@
 #include "worth.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1024,25 +1023,6 @@ static int cmd_add(int argc, char *const argv[], FILE *in, struct term *out, str
 
 /* vade edit ---------------------------------------------------------------- */
 
-/* Remove dir and the files in it, which may include an editor's backups. */
-static void remove_dir(const char *dir)
-{
-    DIR *d = opendir(dir);
-    struct dirent *de;
-    struct buf path = BUF_INIT;
-    while (d && (de = readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        buf_reset(&path);
-        buf_printf(&path, "%s/%s", dir, de->d_name);
-        unlink(path.ptr);
-    }
-    if (d)
-        closedir(d);
-    rmdir(dir);
-    buf_free(&path);
-}
-
 /* Put text in a file named after entry id, in a new directory of its own. */
 static int edit_file(const char *id, const char *text, struct buf *dir, struct buf *file,
                      struct term *err)
@@ -1168,7 +1148,7 @@ static int cmd_edit(int argc, char *const argv[], FILE *in, struct term *out, st
             term_say(err, "%s is unchanged; the edit is kept in %s", id, file.ptr);
     }
     if (dir.len && !keep)
-        remove_dir(dir.ptr);
+        remove_tree(dir.ptr);
     view_free(&v);
     ctx_close(&c);
     buf_free(&path);
@@ -1740,7 +1720,7 @@ static int hook_harness_work(const struct harness *h, const char *payload, int a
     sqlite3_close(db);
     if (rc == 0 && a.kind == HARNESS_SESSION_END) {
         FILE *log = authoring_log();
-        rc = hook_session_end(a.session_id, a.cwd, agent && h->resumes, log ? log : stderr);
+        rc = hook_session_end(a.session_id, a.cwd, agent ? h : NULL, log ? log : stderr);
         if (log)
             fclose(log);
         if (rc != 0)

@@ -1,8 +1,10 @@
 #include "test.h"
 
 #include "config.h"
+#include "harness.h"
 
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -42,7 +44,8 @@ static void test_values(void)
     config_defaults(&c);
     CHECK(c.model == NULL);
     CHECK_STR(c.curl, "curl");
-    CHECK_STR(c.claude, "claude");
+    CHECK_STR(config_binary(&c, "claude"), "claude");
+    CHECK_INT(c.resume, 1);
     CHECK_INT(c.model_max_tokens, 8192);
     CHECK_INT(c.model_timeout, 120);
     CHECK_INT(c.review, 0);
@@ -60,11 +63,14 @@ static void test_values(void)
     CHECK_INT(config_parse("model = 'openai:llama3.2'\nmodel_url = \"http://localhost:1/v1\"\n"
                            "model_key_env = \"K\"\ncurl = \"/opt/curl\"\nmodel_max_tokens = 100\n"
                            "model_timeout = 9\nreview = true\nproject_review = false\n"
-                           "claude = \"/opt/claude\"\n"
+                           "claude = \"/opt/claude\"\npi = \"/opt/pi\"\nresume = false\n"
                            "digest_file = \"~/d.md\"\ndigest_shell = true\n",
                            &c, &err),
               0);
-    CHECK_STR(c.claude, "/opt/claude");
+    CHECK_STR(config_binary(&c, "claude"), "/opt/claude");
+    CHECK_STR(config_binary(&c, "pi"), "/opt/pi");
+    CHECK_STR(config_binary(&c, "codex"), "codex");
+    CHECK_INT(c.resume, 0);
     CHECK_STR(c.digest_file, "~/d.md");
     CHECK_INT(c.digest_shell, 1);
     CHECK_STR(c.model, "openai:llama3.2");
@@ -81,6 +87,23 @@ static void test_values(void)
     config_defaults(&c);
     CHECK_INT(config_parse(config_template, &c, &err), 0);
     CHECK(c.model == NULL);
+    CHECK_INT(c.resume, 1);
+    config_free(&c);
+
+    /* The template names the program of every row, and only a row's program is a key. */
+    for (size_t k = 0; harness_at(k); k++) {
+        struct buf line = BUF_INIT;
+        buf_printf(&line, "# %s = \"%s\"\n", harness_at(k)->binary, harness_at(k)->binary);
+        CHECK(strstr(config_template, line.ptr) != NULL);
+        buf_free(&line);
+    }
+    config_defaults(&c);
+    buf_reset(&err);
+    CHECK_INT(config_parse("pi = 3\n", &c, &err), -1);
+    CHECK_STR(err.ptr, "line 1: pi must be a string");
+    buf_reset(&err);
+    CHECK_INT(config_parse("cursor = \"/opt/cursor\"\n", &c, &err), -1);
+    CHECK_STR(err.ptr, "line 1: unknown key 'cursor'");
     config_free(&c);
     buf_free(&err);
 }

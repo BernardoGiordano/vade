@@ -72,6 +72,9 @@ int vade_home(struct buf *out);
 /* Create path and any missing parents. Returns 0, or -1 with errno set. */
 int mkdir_p(const char *path, mode_t mode);
 
+/* Remove path and all it holds, as far as it can, without following a symbolic link. */
+void remove_tree(const char *path);
+
 long long now_ms(void);
 
 /* Read f to EOF. Returns -1 on a read error or when the input exceeds limit bytes. */

@@ -888,17 +888,12 @@ static void plan_mcp(const struct harness *h, const char *vade, struct install_p
 {
     struct buf remove = BUF_INIT, add = BUF_INIT, e = BUF_INIT, note = BUF_INIT;
     struct config cfg;
-    const char *binary = h->binary;
-    memset(&cfg, 0, sizeof cfg);
-    if (h->binary_in_config) {
-        if (config_load(&cfg, &e) != 0) {
-            buf_printf(&note, "config.toml: %s; running %s from PATH", e.ptr, h->binary);
-            plan->note = buf_detach(&note);
-            config_free(&cfg);
-        }
-        if (cfg.claude)
-            binary = cfg.claude;
+    if (config_load(&cfg, &e) != 0) {
+        buf_printf(&note, "config.toml: %s; running %s from PATH", e.ptr, h->binary);
+        plan->note = buf_detach(&note);
+        config_free(&cfg);
     }
+    const char *binary = config_binary(&cfg, h->binary);
     mcp_lines(h, binary, vade, &remove, &add);
     plan->binary = xstrdup(binary);
     plan->remove = h->mcp_replaces ? NULL : buf_detach(&remove);
@@ -940,10 +935,10 @@ int install_plan_open(const struct harness *h, const char *vade, struct install_
     plan->path = xstrdup(path.ptr);
     plan->old = have ? xstrdup(buf_str(&text)) : NULL;
     rc = 0;
-    if (h->binary)
-        plan_mcp(h, vade, plan);
-    else
+    if (h->skill_file)
         rc = plan_skill(h, home.ptr, vade, plan, err);
+    else
+        plan_mcp(h, vade, plan);
     if (rc != 0)
         install_plan_free(plan);
 done:
@@ -1146,13 +1141,13 @@ static void steps_explain(const struct harness *h, struct buf *out)
                    h->shell_tool);
     else
         buf_printf(out, "The %s hook logs every %s command.", h->after, h->shell_tool);
-    if (h->resumes)
+    if (harness_resumes(h))
         buf_printf(out,
                    " When a session ends, the\n"
                    "%s hook resumes it in a headless %s run that writes entries\n"
                    "for what it left undocumented, then drafts the rest with the configured "
                    "model.\n"
-                   "Add --no-agent to that hook's command to skip the %s run.\n",
+                   "Set resume = false in config.toml to skip the %s run.\n",
                    h->end, h->label, h->label);
     else
         buf_printf(out,
@@ -1199,13 +1194,7 @@ static void steps_owned(const struct harness *h, const char *plugin, const char 
                "vade setup %s writes this file itself. To add it by hand, save it as\n"
                "~/%s/%s:\n\n%s\n",
                h->name, h->home, h->hooks_file, plugin);
-    if (h->binary) {
-        struct buf remove = BUF_INIT, add = BUF_INIT;
-        mcp_lines(h, h->binary, vade, &remove, &add);
-        buf_printf(out, "Then let %s read the knowledge base:\n\n  %s\n\n", h->label, add.ptr);
-        buf_free(&remove);
-        buf_free(&add);
-    } else {
+    if (h->skill_file) {
         struct buf skill = BUF_INIT;
         skill_text(h, vade, &skill);
         buf_printf(out,
@@ -1213,6 +1202,12 @@ static void steps_owned(const struct harness *h, const char *plugin, const char 
                    "~/%s/%s:\n\n%s\n",
                    h->label, h->home, h->skill_file, skill.ptr);
         buf_free(&skill);
+    } else {
+        struct buf remove = BUF_INIT, add = BUF_INIT;
+        mcp_lines(h, h->binary, vade, &remove, &add);
+        buf_printf(out, "Then let %s read the knowledge base:\n\n  %s\n\n", h->label, add.ptr);
+        buf_free(&remove);
+        buf_free(&add);
     }
     buf_printf(out, "and check that its hooks run this vade:\n\n  %s doctor\n\n", quoted);
     steps_explain(h, out);

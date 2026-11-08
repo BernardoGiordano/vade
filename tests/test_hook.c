@@ -1,5 +1,6 @@
 #include "test.h"
 
+#include "harness.h"
 #include "hook.h"
 #include "kb.h"
 
@@ -105,7 +106,8 @@ static char *session_end(const char *session, int agent, int *rc)
     char path[1024];
     snprintf(path, sizeof path, "%s/session.log", getenv("VADE_HOME"));
     FILE *log = fopen(path, "w");
-    *rc = hook_session_end(session, getenv("VADE_HOME"), agent, log);
+    *rc = hook_session_end(session, getenv("VADE_HOME"),
+                           agent ? harness_named("claude-code") : NULL, log);
     fclose(log);
     return test_slurp(path);
 }
@@ -275,7 +277,7 @@ static void test_session_end(void)
     free(log);
 
     FILE *f = fopen("session.log", "w");
-    CHECK_INT(hook_session_end("s3", "/nonexistent/dir", 0, f), -1);
+    CHECK_INT(hook_session_end("s3", "/nonexistent/dir", NULL, f), -1);
     fclose(f);
     log = test_slurp("session.log");
     CHECK(strstr(log, "cannot enter /nonexistent/dir") != NULL);
@@ -363,6 +365,119 @@ static void test_session_end_agent_decides(void)
     test_home_end();
 }
 
+/*
+ * The fake binary records its arguments, and what is in its scratch directory when
+ * the recipe names one, and leaves a file there as a harness's fork would.
+ */
+static const char fake_agent[] = "#!/bin/sh\n"
+                                 "printf '%s\\n' \"$@\" > \"$VADE_HOME/agent.argv\"\n"
+                                 "while [ $# -gt 1 ]; do\n"
+                                 "  if [ \"$1\" = --session-dir ]; then\n"
+                                 "    printf '%s' \"$2\" > \"$VADE_HOME/scratch\"\n"
+                                 "    mkdir \"$2/deep\" && echo fork > \"$2/deep/fork.jsonl\"\n"
+                                 "  fi\n"
+                                 "  shift\n"
+                                 "done\n"
+                                 "echo NONE\n";
+
+static const char pv_entry[] = "---\nid: pv/copy\ntools: [pv]\n---\n## Goal\nG\n## Commands\nC\n"
+                               "## Why these flags\nW\n## Gotchas\nX\n";
+
+/* One session end under row name, with a fake of its binary and a model that drafts. */
+static char *recipe_end(const char *home, const char *name, const char *extra, int *rc)
+{
+    const struct harness *h = harness_named(name);
+    struct buf cfg = BUF_INIT, bin = BUF_INIT;
+    char path[1024];
+    buf_printf(&bin, "bin/%s", h->binary);
+    chmod(test_file(bin.ptr, fake_agent), 0755);
+    chmod(test_file("model", model_script), 0755);
+    test_file("model.reply", pv_entry);
+    buf_printf(&cfg, "%s = \"%s/%s\"\nmodel = \"exec:'%s/model'\"\n%s", h->binary, home, bin.ptr,
+               home, extra);
+    test_file("config.toml", cfg.ptr);
+    capture_into_log("pv a", "s1");
+    snprintf(path, sizeof path, "%s/session.log", home);
+    FILE *log = fopen(path, "w");
+    *rc = hook_session_end("s1", home, h, log);
+    fclose(log);
+    buf_free(&cfg);
+    buf_free(&bin);
+    return test_slurp(path);
+}
+
+/* A recipe runs only when its promises all hold, and the model takes over otherwise. */
+static void test_session_end_recipes(void)
+{
+    static const struct {
+        const char *name;
+        int runs;
+        const char *words;
+    } cases[] = {
+        {"claude-code", 1, "--resume\ns1\n--fork-session\n"},
+        {"pi", 1, "--fork\ns1\n--session-dir\n"},
+        {"codex", 0, NULL},
+        {"opencode", 0, NULL},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        const char *home = test_home_begin();
+        int rc;
+        test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+        char *log = recipe_end(home, cases[k].name, "", &rc);
+        CHECK_INT(rc, 0);
+        CHECK_INT(access("agent.argv", F_OK) == 0, cases[k].runs);
+        CHECK_INT(strstr(log, "asking ") != NULL, cases[k].runs);
+        CHECK_INT(strstr(log, "created    pv/copy") != NULL, !cases[k].runs);
+        free(log);
+        if (cases[k].runs) {
+            char *argv = test_slurp("agent.argv");
+            CHECK(argv && strstr(argv, cases[k].words) != NULL);
+            free(argv);
+        }
+        test_home_end();
+    }
+
+    /* The directory that pi forks into does not outlive the run. */
+    const char *home = test_home_begin();
+    int rc;
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    char *log = recipe_end(home, "pi", "", &rc);
+    free(log);
+    char *scratch = test_slurp("scratch");
+    CHECK(scratch && strstr(scratch, "/vade-resume-") != NULL);
+    CHECK(scratch && access(scratch, F_OK) != 0);
+    free(scratch);
+    test_home_end();
+
+    /* config.toml turns the run off for any row, and the model drafts. */
+    home = test_home_begin();
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    log = recipe_end(home, "pi", "resume = false\n", &rc);
+    CHECK_INT(rc, 0);
+    CHECK(access("agent.argv", F_OK) != 0);
+    CHECK(strstr(log, "created    pv/copy") != NULL);
+    free(log);
+    test_home_end();
+
+    /* A scratch directory that cannot be made is reported, and the model still drafts. */
+    const char *was = getenv("TMPDIR");
+    char *saved = was ? xstrdup(was) : NULL;
+    home = test_home_begin();
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
+    setenv("TMPDIR", "/nonexistent/tmp", 1);
+    log = recipe_end(home, "pi", "", &rc);
+    if (saved)
+        setenv("TMPDIR", saved, 1);
+    else
+        unsetenv("TMPDIR");
+    CHECK(strstr(log, "vade: /nonexistent/tmp/vade-resume-") != NULL);
+    CHECK(strstr(log, "created    pv/copy") != NULL);
+    CHECK(access("agent.argv", F_OK) != 0);
+    free(log);
+    free(saved);
+    test_home_end();
+}
+
 static void test_session_end_project(void)
 {
     const char *home = test_home_begin();
@@ -386,7 +501,7 @@ static void test_session_end_project(void)
     char path[1024];
     snprintf(path, sizeof path, "%s/session.log", home);
     FILE *f = fopen(path, "w");
-    rc = hook_session_end("s1", project.ptr, 1, f);
+    rc = hook_session_end("s1", project.ptr, harness_named("claude-code"), f);
     fclose(f);
     CHECK_INT(rc, 0);
     CHECK_INT(chdir(home), 0);
@@ -418,7 +533,7 @@ static void test_session_end_project(void)
     capture_into_log("tar -cf a.tar a", "s1");
     snprintf(path, sizeof path, "%s/session.log", home);
     f = fopen(path, "w");
-    rc = hook_session_end("s1", project.ptr, 1, f);
+    rc = hook_session_end("s1", project.ptr, harness_named("claude-code"), f);
     fclose(f);
     CHECK_INT(rc, 0);
     CHECK_INT(chdir(home), 0);
@@ -434,5 +549,6 @@ void suite_hook(void)
     RUN(test_session_end);
     RUN(test_session_end_bounds_bad_drafts);
     RUN(test_session_end_agent_decides);
+    RUN(test_session_end_recipes);
     RUN(test_session_end_project);
 }

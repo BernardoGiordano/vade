@@ -462,7 +462,8 @@ static void test_plan_open(void)
     CHECK(strstr(steps.ptr, "~/.pi/agent/skills/vade/SKILL.md:\n") != NULL);
     CHECK(strstr(steps.ptr, "const vade = \"/opt/my vade\";\n") != NULL);
     CHECK(strstr(steps.ptr, "name: vade\n") != NULL);
-    CHECK(strstr(steps.ptr, "drafts entries for what it left undocumented") != NULL);
+    CHECK(strstr(steps.ptr, "resumes it in a headless pi run") != NULL);
+    CHECK(strstr(steps.ptr, "Set resume = false in config.toml to skip the pi run.") != NULL);
     buf_reset(&err);
     buf_reset(&steps);
     CHECK_INT(install_hooks_json(harness_named("pi"), "/opt/my vade", &steps, &err), -1);
@@ -496,7 +497,16 @@ static void test_plan_open(void)
     CHECK(strstr(steps.ptr, "~/.codex/hooks.json, or a project's .codex/hooks.json") != NULL);
     CHECK(strstr(steps.ptr, "run /hooks in Codex") != NULL);
     CHECK(strstr(steps.ptr, "  codex mcp add vade -- '/opt/my vade' mcp\n") != NULL);
-    CHECK(strstr(steps.ptr, "--no-agent") == NULL);
+    CHECK(strstr(steps.ptr, "hook drafts entries for what it left undocumented") != NULL);
+    CHECK(strstr(steps.ptr, "resume = false") == NULL);
+
+    /* config.toml's key for a row's program replaces it there too. */
+    test_file("config.toml", "codex = \"/opt/codex\"\n");
+    CHECK_INT(install_plan_open(harness_named("codex"), "/opt/my vade", &plan, &err), 0);
+    CHECK_STR(plan.binary, "/opt/codex");
+    CHECK_STR(plan.add, "/opt/codex mcp add vade -- '/opt/my vade' mcp");
+    install_plan_free(&plan);
+    unlink("config.toml");
     unsetenv("CODEX_HOME");
 
     /* OpenCode keeps a plugin of its own and reads over MCP, with nothing to remove. */

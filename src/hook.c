@@ -4,6 +4,7 @@
 #include "config.h"
 #include "draft.h"
 #include "entry.h"
+#include "harness.h"
 #include "kb.h"
 #include "logdb.h"
 #include "proc.h"
@@ -127,14 +128,48 @@ static void log_tail(struct term *log, const char *what, const struct buf *text)
     buf_free(&clean);
 }
 
-/* Resume the session headless, without tools, hooks or MCP, and take the entries it writes. */
+/* Run h's recipe in a scratch directory that does not outlive it. */
+static int resume_run(const struct harness *h, const char *binary, const char *session,
+                      const char *prompt, struct buf *out, struct buf *errout, int *status,
+                      struct buf *err)
+{
+    struct buf scratch = BUF_INIT;
+    const char *tmp = getenv("TMPDIR");
+    buf_printf(&scratch, "%s/vade-resume-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(scratch.ptr)) {
+        buf_printf(err, "%s: %s", scratch.ptr, strerror(errno));
+        buf_free(&scratch);
+        return -1;
+    }
+    const char *argv[HARNESS_RESUME_ARGV];
+    harness_resume_argv(h, binary, prompt, session, scratch.ptr, argv);
+    struct proc p = {argv, NULL, 0, HOOK_AGENT_TIMEOUT};
+
+    /* Should the run's own hooks fire anyway, they must not capture or author again. */
+    const char *was = getenv("VADE_DISABLE");
+    char *saved = was ? xstrdup(was) : NULL;
+    setenv("VADE_DISABLE", "1", 1);
+    int rc = proc_run(&p, out, errout, status, err);
+    if (saved)
+        setenv("VADE_DISABLE", saved, 1);
+    else
+        unsetenv("VADE_DISABLE");
+    free(saved);
+    remove_tree(scratch.ptr);
+    buf_free(&scratch);
+    return rc;
+}
+
+/* Resume the session headless through h's recipe, and take the entries it writes. */
 static void agent_entries(struct author *a, sqlite3 *db, const struct config *cfg,
-                          const char *session, const struct worth_list *q, struct term *log)
+                          const struct harness *h, const char *session, const struct worth_list *q,
+                          struct term *log)
 {
     struct buf prompt = BUF_INIT, out = BUF_INIT, errout = BUF_INIT, e = BUF_INIT;
     struct buf existing = BUF_INIT;
     struct strlist sigs = STRLIST_INIT, examples = STRLIST_INIT, tools = STRLIST_INIT;
     struct view v;
+    const char *binary = config_binary(cfg, h->binary);
     for (size_t k = 0; k < q->n; k++) {
         strlist_add(&tools, q->v[k].tool);
         if (k < AGENT_MAX_SIGS) {
@@ -147,39 +182,15 @@ static void agent_entries(struct author *a, sqlite3 *db, const struct config *cf
     view_free(&v);
     hook_agent_prompt(&sigs, &examples, buf_str(&existing), a->kbs->has_project, &prompt);
 
-    const char *argv[] = {cfg->claude,
-                          "-p",
-                          prompt.ptr,
-                          "--resume",
-                          session,
-                          "--fork-session",
-                          "--no-session-persistence",
-                          "--tools",
-                          "",
-                          "--strict-mcp-config",
-                          "--settings",
-                          "{\"disableAllHooks\":true}",
-                          NULL};
-    struct proc p = {argv, NULL, 0, HOOK_AGENT_TIMEOUT};
     int status = 0;
+    int rc = resume_run(h, binary, session, prompt.ptr, &out, &errout, &status, &e);
 
-    /* Should the run's own hooks fire anyway, they must not capture or author again. */
-    const char *was = getenv("VADE_DISABLE");
-    char *saved = was ? xstrdup(was) : NULL;
-    setenv("VADE_DISABLE", "1", 1);
-    int rc = proc_run(&p, &out, &errout, &status, &e);
-    if (saved)
-        setenv("VADE_DISABLE", saved, 1);
-    else
-        unsetenv("VADE_DISABLE");
-    free(saved);
-
-    term_line(log, "asking %s for entries on %zu signature%s", cfg->claude, sigs.n,
+    term_line(log, "asking %s for entries on %zu signature%s", binary, sigs.n,
               sigs.n == 1 ? "" : "s");
     if (rc != 0) {
         term_say(log, "%s", e.ptr);
     } else if (status != 0) {
-        buf_printf(&e, "%s exited with status %d", cfg->claude, status);
+        buf_printf(&e, "%s exited with status %d", binary, status);
         log_tail(log, e.ptr, &errout);
     } else if (author_reply(a, db, buf_str(&out), &sigs, log) == 0) {
         log_tail(log, "no entries", &out);
@@ -213,7 +224,7 @@ static int model_entries(struct author *a, sqlite3 *db, const char *session, str
     return rc;
 }
 
-int hook_session_end(const char *session, const char *cwd, int agent, FILE *f)
+int hook_session_end(const char *session, const char *cwd, const struct harness *h, FILE *f)
 {
     struct term t, *log = &t;
     char when[32], today[16];
@@ -263,8 +274,8 @@ int hook_session_end(const char *session, const char *cwd, int agent, FILE *f)
             .review_project = cfg.project_review,
             .route = 1,
         };
-        if (agent)
-            agent_entries(&a, db, &cfg, session, &q, log);
+        if (h && cfg.resume && harness_resumes(h))
+            agent_entries(&a, db, &cfg, h, session, &q, log);
         buf_reset(&e);
         int m = model_init(&model, &cfg, &e);
         has_model = m == 0;
