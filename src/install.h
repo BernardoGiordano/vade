@@ -88,7 +88,7 @@ struct install_plan {
     char *skill_text; /* the skill; NULL when nothing changes */
 
     char *binary;       /* the program that registers the server; NULL for a skill */
-    char *remove, *add; /* the commands it runs, as a person would type them */
+    char *remove, *add; /* the commands it runs, as a person would type them; remove may be NULL */
     char *note;         /* a warning that does not stop setup */
 };
 
@@ -128,6 +128,7 @@ int install_hooks_json(const struct harness *h, const char *vade, struct buf *ou
 /* Text a row points at. @VADE@ stands for vade's path. */
 extern const char install_pi_extension[];
 extern const char install_pi_skill[];
+extern const char install_opencode_plugin[];
 
 /* Shells ------------------------------------------------------------------- */
 

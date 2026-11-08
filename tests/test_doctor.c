@@ -947,6 +947,50 @@ static void test_own_file(void)
     test_home_end();
 }
 
+/* OpenCode's plugin reads the same way, from a home that XDG_CONFIG_HOME moves. */
+static void test_opencode_home(void)
+{
+    const struct harness *opencode = harness_named("opencode");
+    struct fixture f;
+    enum doctor_level lv;
+    struct buf err = BUF_INIT, xdg = BUF_INIT;
+    fixture_begin(&f);
+    healthy_but_log();
+    capture_as("opencode", NOW_MS);
+    struct doctor_env env = {f.vade, f.home, NOW_MS, 0};
+    buf_printf(&xdg, "%s/xdg", f.home);
+    unsetenv("OPENCODE_CONFIG_DIR");
+    setenv("XDG_CONFIG_HOME", xdg.ptr, 1);
+    CHECK_INT(doctor_harness(&env, opencode), DOCTOR_ABSENT);
+
+    test_file("xdg/opencode/.keep", "");
+    CHECK_INT(doctor_harness(&env, opencode), DOCTOR_UNHOOKED);
+    char *out = run(&f, &lv);
+    CHECK(strstr(out, "no settings file runs vade hook opencode, so OpenCode's commands are not"));
+    CHECK(strstr(out, "setup opencode' to add vade's hooks to ") &&
+          strstr(out, "/xdg/opencode/plugins/vade.ts\n"));
+    free(out);
+
+    sqlite3 *db = NULL;
+    sqlite3_open(":memory:", &db);
+    struct install_plan plan;
+    CHECK_INT(install_plan_hooks(db, opencode, NULL, f.vade, &plan, &err), 0);
+    sqlite3_close(db);
+    test_file("xdg/opencode/plugins/vade.ts", plan.text);
+    CHECK_INT(doctor_harness(&env, opencode), DOCTOR_HOOKED);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_OK);
+    CHECK(strstr(out, "/xdg/opencode/plugins/vade.ts runs this vade on tool.execute.after, "
+                      "dispose\n"));
+    free(out);
+
+    unsetenv("XDG_CONFIG_HOME");
+    install_plan_free(&plan);
+    buf_free(&err);
+    buf_free(&xdg);
+    test_home_end();
+}
+
 /* vade setup checks only the harness it set up, where a hook it lacks always fails. */
 static void test_settings_alone(void)
 {
@@ -970,6 +1014,7 @@ void suite_doctor(void)
     RUN(test_codex_trust);
     RUN(test_harness_homes);
     RUN(test_own_file);
+    RUN(test_opencode_home);
     RUN(test_settings_alone);
     RUN(test_captures);
     RUN(test_base_config);

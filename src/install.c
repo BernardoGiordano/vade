@@ -160,6 +160,59 @@ const char install_pi_skill[] =
     "These commands only read. vade logs the commands you run by itself, so there is nothing to\n"
     "record.\n";
 
+/*
+ * OpenCode loads this file and passes on what the row in harness.c maps, leaving out the
+ * command's output. It names no session end: session.idle fires after each prompt, and
+ * session.deleted only when a person deletes a session. The plugin's dispose hook fires when
+ * OpenCode exits, so that ends the sessions that ran commands in this process.
+ */
+const char install_opencode_plugin[] =
+    "// vade: written by vade setup opencode, which rewrites this file.\n"
+    "import { spawn } from \"node:child_process\";\n"
+    "import { resolve } from \"node:path\";\n"
+    "import type { PluginModule } from \"@opencode-ai/plugin\";\n"
+    "\n"
+    "const vade = @VADE@;\n"
+    "\n"
+    "// vade hook exits at once, and a vade that cannot run never disturbs OpenCode.\n"
+    "function send(payload: object) {\n"
+    "  return new Promise<void>((done) => {\n"
+    "    const hook = spawn(vade, [\"hook\", \"opencode\"], { stdio: [\"pipe\", \"ignore\", "
+    "\"ignore\"] });\n"
+    "    hook.on(\"error\", () => done());\n"
+    "    hook.on(\"close\", () => done());\n"
+    "    hook.stdin.on(\"error\", () => {});\n"
+    "    hook.stdin.end(JSON.stringify(payload));\n"
+    "  });\n"
+    "}\n"
+    "\n"
+    "export default {\n"
+    "  id: \"vade\",\n"
+    "  server: async ({ directory }) => {\n"
+    "    const sessions = new Set<string>();\n"
+    "    return {\n"
+    "      \"tool.execute.after\": async (input, output) => {\n"
+    "        if (input.tool !== \"bash\") return;\n"
+    "        sessions.add(input.sessionID);\n"
+    "        await send({\n"
+    "          type: \"tool.execute.after\",\n"
+    "          ...input,\n"
+    "          metadata: { exit: output.metadata?.exit },\n"
+    "          cwd: resolve(directory, input.args.workdir ?? \"\"),\n"
+    "        });\n"
+    "      },\n"
+    "\n"
+    "      dispose: async () => {\n"
+    "        const ended = [...sessions];\n"
+    "        sessions.clear();\n"
+    "        await Promise.all(\n"
+    "          ended.map((sessionID) => send({ type: \"dispose\", sessionID, cwd: directory })),\n"
+    "        );\n"
+    "      },\n"
+    "    };\n"
+    "  },\n"
+    "} satisfies PluginModule;\n";
+
 int install_shell_init(const char *shell, const char *vade, struct buf *out)
 {
     const char *text = strcmp(shell, "zsh") == 0    ? zsh_init
@@ -848,7 +901,7 @@ static void plan_mcp(const struct harness *h, const char *vade, struct install_p
     }
     mcp_lines(h, binary, vade, &remove, &add);
     plan->binary = xstrdup(binary);
-    plan->remove = buf_detach(&remove);
+    plan->remove = h->mcp_replaces ? NULL : buf_detach(&remove);
     plan->add = buf_detach(&add);
     config_free(&cfg);
     buf_free(&remove);
@@ -929,10 +982,10 @@ void install_plan_show(const struct install_plan *plan, struct term *out, struct
         term_status(out, TONE_GOOD, STATUS_WORD, "update", "skill vade, at %s", plan->skill_path);
     else if (plan->skill_step == INSTALL_KEEP)
         term_status(out, TONE_PLAIN, STATUS_WORD, "keep", "skill vade, at %s", plan->skill_path);
-    if (plan->binary) {
+    if (plan->remove)
         term_status(out, TONE_PLAIN, STATUS_WORD, "run", "%s", plan->remove);
+    if (plan->binary)
         term_status(out, TONE_PLAIN, STATUS_WORD, "run", "%s", plan->add);
-    }
 }
 
 void install_plan_ask(const struct install_plan *plan, struct buf *out)
@@ -1038,7 +1091,7 @@ static int register_mcp(const struct install_plan *plan, struct term *out, struc
     int status = 0;
 
     /* A first run has no server to remove, so only a missing binary stops here. */
-    int rc = proc_run(&p, &o, &eo, &status, &e);
+    int rc = h->mcp_replaces ? 0 : proc_run(&p, &o, &eo, &status, &e);
     if (rc == 0 && status != 127) {
         buf_reset(&o);
         buf_reset(&eo);
@@ -1142,19 +1195,27 @@ static void steps_merged(const struct harness *h, const char *hooks, const char 
 static void steps_owned(const struct harness *h, const char *plugin, const char *quoted,
                         const char *vade, struct buf *out)
 {
-    struct buf skill = BUF_INIT;
-    skill_text(h, vade, &skill);
     buf_printf(out,
                "vade setup %s writes this file itself. To add it by hand, save it as\n"
                "~/%s/%s:\n\n%s\n",
                h->name, h->home, h->hooks_file, plugin);
-    buf_printf(out,
-               "Then let %s read the knowledge base, by saving this as\n"
-               "~/%s/%s:\n\n%s\n",
-               h->label, h->home, h->skill_file, skill.ptr);
+    if (h->binary) {
+        struct buf remove = BUF_INIT, add = BUF_INIT;
+        mcp_lines(h, h->binary, vade, &remove, &add);
+        buf_printf(out, "Then let %s read the knowledge base:\n\n  %s\n\n", h->label, add.ptr);
+        buf_free(&remove);
+        buf_free(&add);
+    } else {
+        struct buf skill = BUF_INIT;
+        skill_text(h, vade, &skill);
+        buf_printf(out,
+                   "Then let %s read the knowledge base, by saving this as\n"
+                   "~/%s/%s:\n\n%s\n",
+                   h->label, h->home, h->skill_file, skill.ptr);
+        buf_free(&skill);
+    }
     buf_printf(out, "and check that its hooks run this vade:\n\n  %s doctor\n\n", quoted);
     steps_explain(h, out);
-    buf_free(&skill);
 }
 
 int install_steps(const struct harness *h, const char *vade, struct buf *out, struct buf *err)

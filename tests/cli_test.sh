@@ -17,7 +17,9 @@ trap 'rm -rf "$VADE_HOME"' EXIT
 # A real Codex on this machine must not show up here.
 CODEX_HOME=$VADE_HOME/no-codex
 PI_CODING_AGENT_DIR=$VADE_HOME/no-pi
-export CODEX_HOME PI_CODING_AGENT_DIR
+OPENCODE_CONFIG_DIR=$VADE_HOME/no-opencode
+export CODEX_HOME PI_CODING_AGENT_DIR OPENCODE_CONFIG_DIR
+unset XDG_CONFIG_HOME
 
 # git must not read the developer's configuration, and needs an identity to commit.
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
@@ -431,7 +433,7 @@ set +e; err=$(echo '{}' | "$VADE" hook cursor 2>&1 >/dev/null); rc=$?; set -e
 expect_eq "$rc" 0 "an unknown harness exits 0"
 expect_has "$err" "usage: vade hook claude-code|codex" "usage names the harness rows"
 wait_file "$VADE_HOME/errors.log" "vade hook: unknown adapter or argument"
-expect_eq "$("$VADE" __complete harnesses | tr '\n' ' ')" "claude-code codex pi " \
+expect_eq "$("$VADE" __complete harnesses | tr '\n' ' ')" "claude-code codex pi opencode " \
     "completion offers the harness rows"
 
 # The user's own shell, through the bash snippet in an interactive shell.
@@ -477,6 +479,28 @@ printf '{"type":"tool_result","toolName":"bash","input":{"command":"od -v /dev/n
     '"content":[{"type":"text","text":""}],"isError":false,"cwd":"/tmp","session_id":"pi-1"' |
     "$VADE" hook pi
 wait_for "od::-v"
+
+# vade setup opencode writes its plugin, and registers its server with add alone.
+OCH=$VADE_HOME/opencode-home
+mkdir -p "$OCH/vade" "$OCH/bin"
+cat >"$OCH/bin/opencode" <<SH
+#!/bin/sh
+echo "\$@" >>"$OCH/opencode.log"
+SH
+chmod +x "$OCH/bin/opencode"
+out=$(cd "$OCH" && HOME=$OCH VADE_HOME=$OCH/vade OPENCODE_CONFIG_DIR= PATH="$OCH/bin:$PATH" \
+    "$VADE" setup opencode --yes)
+expect_has "$out" "runs this vade on tool.execute.after, dispose" "setup checks OpenCode's plugin"
+expect_has "$(cat "$OCH/.config/opencode/plugins/vade.ts")" 'const vade = "' \
+    "the OpenCode plugin names vade"
+expect_has "$(cat "$OCH/opencode.log")" "mcp add vade -- " "setup registers OpenCode's server"
+expect_not "$(cat "$OCH/opencode.log")" "mcp remove" "setup runs no remove OpenCode lacks"
+
+# An OpenCode payload reaches the log through its row.
+printf '{"type":"tool.execute.after","tool":"bash","sessionID":"ses_1","callID":"c1",%s}' \
+    '"args":{"command":"od -c /dev/null"},"metadata":{"exit":0},"cwd":"/tmp"' |
+    "$VADE" hook opencode
+wait_for "od::-c"
 
 # vade doctor reads back the hooks setup prints, in a home of its own.
 DOC=$VADE_HOME/doctor-home

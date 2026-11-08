@@ -497,6 +497,38 @@ static void test_plan_open(void)
     CHECK(strstr(steps.ptr, "run /hooks in Codex") != NULL);
     CHECK(strstr(steps.ptr, "  codex mcp add vade -- '/opt/my vade' mcp\n") != NULL);
     CHECK(strstr(steps.ptr, "--no-agent") == NULL);
+    unsetenv("CODEX_HOME");
+
+    /* OpenCode keeps a plugin of its own and reads over MCP, with nothing to remove. */
+    const struct harness *opencode = harness_named("opencode");
+    buf_reset(&dir);
+    buf_reset(&ask);
+    buf_reset(&steps);
+    buf_printf(&dir, "%s/oc", home);
+    setenv("OPENCODE_CONFIG_DIR", dir.ptr, 1);
+    CHECK_INT(install_plan_open(opencode, "/opt/my vade", &plan, &err), 0);
+    CHECK_STR(plan.binary, "opencode");
+    CHECK(!plan.remove);
+    CHECK_STR(plan.add, "opencode mcp add vade -- '/opt/my vade' mcp");
+    CHECK(!plan.skill_path);
+    CHECK(plan.text && strstr(plan.text, "const vade = \"/opt/my vade\";\n") != NULL);
+    CHECK_INT(plan.step[INSTALL_AFTER], INSTALL_ADD);
+    CHECK_INT(plan.step[INSTALL_FAILED], INSTALL_NONE);
+    CHECK_INT(plan.step[INSTALL_END], INSTALL_ADD);
+    install_plan_ask(&plan, &ask);
+    CHECK(strstr(ask.ptr, "/oc/plugins/vade.ts and run opencode?") != NULL);
+    install_plan_free(&plan);
+    CHECK_INT(install_steps(opencode, "/opt/my vade", &steps, &err), 0);
+    CHECK(strstr(steps.ptr, "~/.config/opencode/plugins/vade.ts:\n") != NULL);
+    CHECK(strstr(steps.ptr, "  opencode mcp add vade -- '/opt/my vade' mcp\n") != NULL);
+    CHECK(strstr(steps.ptr, "mcp remove") == NULL);
+    CHECK(strstr(steps.ptr, "SKILL.md") == NULL);
+    CHECK(strstr(steps.ptr, "dispose hook drafts entries for what it left undocumented") != NULL);
+    buf_reset(&err);
+    buf_reset(&steps);
+    CHECK_INT(install_hooks_json(opencode, "/opt/my vade", &steps, &err), -1);
+    CHECK_STR(err.ptr,
+              "OpenCode keeps vade's hooks in a file of their own, so there is no JSON to merge");
 
     buf_free(&dir);
     buf_free(&err);

@@ -66,6 +66,11 @@ const char *test_home_begin(void)
     char pi[1100];
     snprintf(pi, sizeof pi, "%s/pi", home);
     setenv("PI_CODING_AGENT_DIR", pi, 1);
+
+    /* Nor a real OpenCode. */
+    char opencode[1100];
+    snprintf(opencode, sizeof opencode, "%s/opencode", home);
+    setenv("OPENCODE_CONFIG_DIR", opencode, 1);
     if (!getcwd(saved_cwd, sizeof saved_cwd) || chdir(home) != 0) {
         perror("chdir");
         exit(2);
@@ -81,6 +86,7 @@ void test_home_end(void)
     unsetenv("VADE_HOME");
     unsetenv("CODEX_HOME");
     unsetenv("PI_CODING_AGENT_DIR");
+    unsetenv("OPENCODE_CONFIG_DIR");
     unsetenv("CLAUDE_CONFIG_DIR");
 }
 
@@ -134,6 +140,8 @@ int main(int argc, char *argv[])
     unsetenv("CLAUDE_CONFIG_DIR");
     unsetenv("CODEX_HOME");
     unsetenv("PI_CODING_AGENT_DIR");
+    unsetenv("OPENCODE_CONFIG_DIR");
+    unsetenv("XDG_CONFIG_HOME");
 
     /* git must not read the developer's configuration, and needs an identity to commit. */
     setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);

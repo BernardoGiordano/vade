@@ -97,6 +97,37 @@ static const struct harness harnesses[] = {
         .skill_file = "skills/vade/SKILL.md",
         .skill = install_pi_skill,
     },
+    {
+        .name = "opencode",
+        .label = "OpenCode",
+        .agent = "opencode",
+        .event = "$.type",
+        .after = "tool.execute.after",
+
+        /* The plugin sends this for each session that ran commands, as OpenCode lets it go. */
+        .end = "dispose",
+        .tool = "$.tool",
+        .shell_tool = "bash",
+        .command = "$.args.command",
+        .session = "$.sessionID",
+
+        /* This comes from the plugin, because OpenCode's hook lacks it. */
+        .cwd = "$.cwd",
+
+        /* A timeout or an abort leaves it null. */
+        .exit_rule = HARNESS_EXIT_FIELD,
+        .exit_from = "$.metadata.exit",
+
+        .home_env = "OPENCODE_CONFIG_DIR",
+        .home = ".config/opencode",
+        .xdg_name = "opencode",
+        .hooks_file = "plugins/vade.ts",
+
+        .install = HARNESS_OWN_FILE,
+        .plugin = install_opencode_plugin,
+        .binary = "opencode",
+        .mcp_replaces = 1,
+    },
 };
 
 const struct harness *harness_at(size_t k)
@@ -115,8 +146,11 @@ const struct harness *harness_named(const char *name)
 int harness_home(const struct harness *h, struct buf *out)
 {
     const char *dir = getenv(h->home_env), *home = getenv("HOME");
+    const char *xdg = h->xdg_name ? getenv("XDG_CONFIG_HOME") : NULL;
     if (dir && *dir)
         buf_puts(out, dir);
+    else if (xdg && *xdg)
+        buf_printf(out, "%s/%s", xdg, h->xdg_name);
     else if (home && *home)
         buf_printf(out, "%s/%s", home, h->home);
     else
@@ -218,6 +252,14 @@ static int exit_code(sqlite3_stmt *st, const struct harness *h, int failed, int 
         field(st, h->exit_from);
         return is(col(st, 0), "text") &&
                harness_exit_text(last_line(col(st, 1)), h->exit_prefix, code) == 0;
+    case HARNESS_EXIT_FIELD: {
+        field(st, h->exit_from);
+        sqlite3_int64 v = sqlite3_column_int64(st, 1);
+        if (!is(col(st, 0), "integer") || v < 0 || v > INT_MAX)
+            return 0;
+        *code = (int)v;
+        return 1;
+    }
     case HARNESS_EXIT_NONE:
         break;
     }

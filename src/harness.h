@@ -16,6 +16,7 @@ enum harness_exit {
     HARNESS_EXIT_NONE,       /* the payload does not say */
     HARNESS_EXIT_EVENT_TEXT, /* the after event means 0; the failed event's text gives the code */
     HARNESS_EXIT_FLAG_TEXT,  /* a false flag means 0; when true, the text's last line gives it */
+    HARNESS_EXIT_FIELD,      /* a field holds the code; anything but a code there means unknown */
 };
 
 /* How a row holds vade's hooks. */
@@ -47,7 +48,7 @@ struct harness {
 
     enum harness_exit exit_rule;
     const char *exit_flag;                /* source of the flag that says the command failed */
-    const char *exit_from;                /* source of the text that gives the code */
+    const char *exit_from;                /* source of the text or field that gives the code */
     const char *exit_prefix;              /* what comes before the code in that text */
     const char *no_exit[HARNESS_NO_EXIT]; /* sources that, when true, rule out a code */
 
@@ -55,6 +56,7 @@ struct harness {
 
     const char *home_env;                             /* the variable that moves its home */
     const char *home;                                 /* its home under $HOME otherwise */
+    const char *xdg_name;                             /* its home under a set $XDG_CONFIG_HOME */
     const char *hooks_file;                           /* the file in its home that holds hooks */
     const char *project_files[HARNESS_PROJECT_FILES]; /* such files under a project */
     const char *disable_key; /* the setting in that file that turns every hook off */
@@ -68,6 +70,7 @@ struct harness {
     const char *binary;     /* the program whose mcp commands register vade's server */
     const char *mcp_scope;  /* the scope it registers at; NULL for its default */
     int binary_in_config;   /* config.toml's claude setting replaces binary */
+    int mcp_replaces;       /* its mcp add replaces a server, and it has no mcp remove */
     const char *skill_file; /* the file in its home that holds the skill */
     const char *skill;      /* the text of that file */
 };

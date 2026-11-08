@@ -41,13 +41,20 @@ static void test_table(void)
             CHECK(h->failed && h->exit_from && h->exit_prefix);
         if (h->exit_rule == HARNESS_EXIT_FLAG_TEXT)
             CHECK(h->exit_flag && h->exit_from && h->exit_prefix);
+        if (h->exit_rule == HARNESS_EXIT_FIELD)
+            CHECK(h->exit_from != NULL);
 
         /* A row can be set up: its hooks have a home, and it has a read path. */
         if (h->install == HARNESS_OWN_FILE)
             CHECK(h->plugin != NULL);
         CHECK(h->binary || (h->skill_file && h->skill));
+        CHECK(!h->mcp_replaces || h->binary);
+
+        /* A plugin sends the events its row maps. */
+        if (h->plugin)
+            CHECK(strstr(h->plugin, h->after) && strstr(h->plugin, h->end));
     }
-    CHECK(rows >= 3);
+    CHECK(rows >= 4);
     CHECK(harness_named("cursor") == NULL);
     CHECK(harness_named("shell") == NULL);
     CHECK(harness_named("") == NULL);
@@ -56,11 +63,12 @@ static void test_table(void)
     CHECK_INT(harness_named("claude-code")->resumes, 1);
     CHECK_INT(harness_named("codex")->resumes, 0);
     CHECK_INT(harness_named("pi")->resumes, 0);
+    CHECK_INT(harness_named("opencode")->resumes, 0);
 }
 
 static void test_home(void)
 {
-    const struct harness *codex = harness_named("codex");
+    const struct harness *codex = harness_named("codex"), *opencode = harness_named("opencode");
     char *saved_home = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
     char *saved_dir = getenv("CODEX_HOME") ? xstrdup(getenv("CODEX_HOME")) : NULL;
     struct buf b = BUF_INIT;
@@ -75,10 +83,33 @@ static void test_home(void)
     CHECK_INT(harness_home(codex, &b), 0);
     CHECK_STR(b.ptr, "/h/.codex");
 
+    /* Only a row that names a directory there follows XDG_CONFIG_HOME. */
+    buf_reset(&b);
+    setenv("XDG_CONFIG_HOME", "/xdg", 1);
+    CHECK_INT(harness_home(codex, &b), 0);
+    CHECK_STR(b.ptr, "/h/.codex");
+    buf_reset(&b);
+    CHECK_INT(harness_home(opencode, &b), 0);
+    CHECK_STR(b.ptr, "/xdg/opencode");
+
+    /* Its own variable comes first, and an empty one counts as unset. */
+    buf_reset(&b);
+    setenv("OPENCODE_CONFIG_DIR", "/moved", 1);
+    CHECK_INT(harness_home(opencode, &b), 0);
+    CHECK_STR(b.ptr, "/moved");
+    buf_reset(&b);
+    setenv("OPENCODE_CONFIG_DIR", "", 1);
+    setenv("XDG_CONFIG_HOME", "", 1);
+    CHECK_INT(harness_home(opencode, &b), 0);
+    CHECK_STR(b.ptr, "/h/.config/opencode");
+    unsetenv("OPENCODE_CONFIG_DIR");
+    unsetenv("XDG_CONFIG_HOME");
+
     buf_reset(&b);
     unsetenv("CODEX_HOME");
     unsetenv("HOME");
     CHECK_INT(harness_home(codex, &b), -1);
+    CHECK_INT(harness_home(opencode, &b), -1);
 
     if (saved_home)
         setenv("HOME", saved_home, 1);
@@ -285,6 +316,100 @@ static void test_pi_captured(void)
     sqlite3_close(db);
 }
 
+/*
+ * What OpenCode 1.19.5 sent through the plugin vade writes, with only its directory changed.
+ * The plugin leaves out the command's output, and adds cwd from the workdir argument.
+ */
+#define OPENCODE_ID "ses_e43e551f0ffe6gRVqKsRrjud4B"
+#define OPENCODE_AFTER(call, args, metadata, cwd)                                                  \
+    "{\"type\":\"tool.execute.after\",\"tool\":\"bash\",\"sessionID\":\"" OPENCODE_ID "\","        \
+    "\"callID\":\"" call "\",\"args\":{" args "}," metadata "\"cwd\":\"" cwd "\"}"
+
+static void test_opencode_captured(void)
+{
+    static const struct {
+        const char *payload, *command, *cwd;
+        int has_exit, code;
+    } cases[] = {
+        {OPENCODE_AFTER("call_0", "\"command\":\"printf 'ok\\\\n'\",\"description\":\"print ok\"",
+                        "\"metadata\":{\"exit\":0},", "/home/u/work"),
+         "printf 'ok\\n'", "/home/u/work", 1, 0},
+        {OPENCODE_AFTER("call_1",
+                        "\"command\":\"sh -c 'echo no; exit 3'\",\"description\":\"exit three\"",
+                        "\"metadata\":{\"exit\":3},", "/home/u/work"),
+         "sh -c 'echo no; exit 3'", "/home/u/work", 1, 3},
+        {OPENCODE_AFTER("call_2",
+                        "\"command\":\"sleep 5\",\"description\":\"time out\",\"timeout\":300",
+                        "\"metadata\":{\"exit\":null},", "/home/u/work"),
+         "sleep 5", "/home/u/work", 0, 0},
+        {OPENCODE_AFTER("call_3",
+                        "\"command\":\"pwd\",\"description\":\"there\",\"workdir\":\"sub\"",
+                        "\"metadata\":{\"exit\":0},", "/home/u/work/sub"),
+         "pwd", "/home/u/work/sub", 1, 0},
+        {OPENCODE_AFTER("call_4", "\"command\":\"/nonexistent\",\"description\":\"missing\"",
+                        "\"metadata\":{\"exit\":127},", "/home/u/work"),
+         "/nonexistent", "/home/u/work", 1, 127},
+
+        /* Shapes the run did not show leave the code unknown. */
+        {OPENCODE_AFTER("call_5", "\"command\":\"ls\"", "", "/w"), "ls", "/w", 0, 0},
+        {OPENCODE_AFTER("call_6", "\"command\":\"ls\"", "\"metadata\":{},", "/w"), "ls", "/w", 0,
+         0},
+        {OPENCODE_AFTER("call_7", "\"command\":\"ls\"", "\"metadata\":{\"exit\":\"3\"},", "/w"),
+         "ls", "/w", 0, 0},
+        {OPENCODE_AFTER("call_8", "\"command\":\"ls\"", "\"metadata\":{\"exit\":1.5},", "/w"), "ls",
+         "/w", 0, 0},
+        {OPENCODE_AFTER("call_9", "\"command\":\"ls\"", "\"metadata\":{\"exit\":-1},", "/w"), "ls",
+         "/w", 0, 0},
+        {OPENCODE_AFTER("call_a", "\"command\":\"ls\"", "\"metadata\":{\"exit\":99999999999},",
+                        "/w"),
+         "ls", "/w", 0, 0},
+        {OPENCODE_AFTER("call_b", "\"command\":\"ls\"", "\"metadata\":{\"exit\":true},", "/w"),
+         "ls", "/w", 0, 0},
+    };
+    const struct harness *h = harness_named("opencode");
+    sqlite3 *db = memdb();
+    struct harness_action a;
+    struct buf err = BUF_INIT;
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        CHECK_INT(harness_map(db, h, cases[k].payload, &a, &err), 0);
+        CHECK_INT(a.kind, HARNESS_CAPTURE);
+        CHECK_STR(a.capture.command, cases[k].command);
+        CHECK_STR(a.capture.cwd, cases[k].cwd);
+        CHECK_STR(a.capture.session_id, OPENCODE_ID);
+        CHECK_STR(a.capture.agent, "opencode");
+        if (a.capture.has_exit != cases[k].has_exit || a.capture.exit_code != cases[k].code)
+            test_fail(__FILE__, __LINE__, "case %zu: exit %d %d, want %d %d", k, a.capture.has_exit,
+                      a.capture.exit_code, cases[k].has_exit, cases[k].code);
+        harness_action_free(&a);
+    }
+
+    /* Another tool is ignored, and neither idle nor delete ends a session. */
+    static const char *const ignored[] = {
+        "{\"type\":\"tool.execute.after\",\"tool\":\"read\",\"sessionID\":\"" OPENCODE_ID "\","
+        "\"callID\":\"call_5\",\"args\":{\"filePath\":\"note.txt\"},\"cwd\":\"/home/u/work\"}",
+        "{\"type\":\"session.idle\",\"sessionID\":\"" OPENCODE_ID "\",\"cwd\":\"/home/u/work\"}",
+        "{\"type\":\"session.deleted\",\"sessionID\":\"" OPENCODE_ID "\",\"cwd\":\"/home/u/work\"}",
+    };
+    for (size_t k = 0; k < ARRAY_LEN(ignored); k++) {
+        CHECK_INT(harness_map(db, h, ignored[k], &a, &err), 0);
+        CHECK_INT(a.kind, HARNESS_IGNORE);
+        harness_action_free(&a);
+    }
+
+    /* The plugin's dispose ends the session. */
+    CHECK_INT(harness_map(db, h,
+                          "{\"type\":\"dispose\",\"sessionID\":\"" OPENCODE_ID "\","
+                          "\"cwd\":\"/home/u/work\"}",
+                          &a, &err),
+              0);
+    CHECK_INT(a.kind, HARNESS_SESSION_END);
+    CHECK_STR(a.session_id, OPENCODE_ID);
+    CHECK_STR(a.cwd, "/home/u/work");
+    harness_action_free(&a);
+    buf_free(&err);
+    sqlite3_close(db);
+}
+
 static void test_session_end(void)
 {
     static const struct {
@@ -347,6 +472,12 @@ static void test_errors(void)
         {"codex", "{\"hook_event_name\": \"SessionEnd\", \"session_id\": \"-x\"}",
          "codex: SessionEnd carries no usable session_id"},
         {"codex", "{\"hook_event_name\": \"PostToolUse\", \"tool_name\": \"Bash\"}",
+         "capture: command must be a string"},
+        {"opencode", "{\"tool\": \"bash\"}", "opencode: the payload has no type"},
+        {"opencode", "{\"type\": \"dispose\"}", "opencode: dispose carries no usable session_id"},
+        {"opencode", "{\"type\": \"dispose\", \"sessionID\": \"a b\"}",
+         "opencode: dispose carries no usable session_id"},
+        {"opencode", "{\"type\": \"tool.execute.after\", \"tool\": \"bash\", \"args\": {}}",
          "capture: command must be a string"},
     };
     sqlite3 *db = memdb();
@@ -469,6 +600,7 @@ void suite_harness(void)
     RUN(test_payloads);
     RUN(test_codex_captured);
     RUN(test_pi_captured);
+    RUN(test_opencode_captured);
     RUN(test_session_end);
     RUN(test_errors);
     RUN(test_row_decides);

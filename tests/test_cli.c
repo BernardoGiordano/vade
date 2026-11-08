@@ -901,7 +901,8 @@ static void test_shell_init_setup(void)
         r = cli(NULL,
                 (const char *const[]){"vade", "setup", bad[k][0], bad[k][1], bad[k][2], NULL});
         CHECK_INT(r.rc, 2);
-        CHECK_STR(r.err, "usage: vade setup claude-code|codex|pi [--yes | --print | --json]\n");
+        CHECK_STR(r.err,
+                  "usage: vade setup claude-code|codex|pi|opencode [--yes | --print | --json]\n");
         result_free(&r);
     }
 }
@@ -1140,6 +1141,79 @@ static void test_setup_codex(void)
     CHECK_INT(r.rc, 0);
     CHECK(strncmp(r.out, "{\n  \"hooks\": {\n", 15) == 0);
     CHECK(strstr(r.out, "PostToolUseFailure") == NULL);
+    result_free(&r);
+
+    setenv("PATH", saved, 1);
+    free(saved);
+    buf_free(&vade);
+    buf_free(&path);
+    buf_free(&want);
+    test_home_end();
+}
+
+/* vade setup opencode writes a file of its own and registers its server, with nothing to remove. */
+static void test_setup_opencode(void)
+{
+    const char *home = test_home_begin();
+    struct buf vade = BUF_INIT, path = BUF_INIT, want = BUF_INIT;
+    const char *file = test_file("bin/vade", "#!/bin/sh\n");
+    chmod(file, 0755);
+    self_path(file, &vade);
+    chmod(test_file("bin/opencode", "#!/bin/sh\necho \"$@\" >> \"$VADE_HOME/opencode.log\"\n"),
+          0755);
+
+    /* A real opencode on this machine must not run. */
+    char *saved = xstrdup(getenv("PATH"));
+    buf_printf(&path, "%s/bin:/usr/bin:/bin", home);
+    setenv("PATH", path.ptr, 1);
+    const char *const yes[] = {vade.ptr, "setup", "opencode", "--yes", NULL};
+
+    struct result r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "add     tool.execute.after hook, for bash\nadd     dispose hook\n") !=
+          NULL);
+    CHECK(strstr(r.out, "mcp remove") == NULL);
+    CHECK(strstr(r.out, "run     opencode mcp add vade -- ") != NULL);
+    CHECK(strstr(r.out, "/plugins/vade.ts\n") != NULL);
+    CHECK(strstr(r.out, "added   MCP server vade\n") != NULL);
+    CHECK(strstr(r.out, "runs this vade on tool.execute.after, dispose\n") != NULL);
+    result_free(&r);
+    buf_printf(&want, "mcp add vade -- %s mcp\n", vade.ptr);
+    char *got = test_slurp("opencode.log");
+    CHECK_STR(got, want.ptr);
+    free(got);
+    buf_reset(&want);
+    buf_printf(&want, "const vade = \"%s\";\n", vade.ptr);
+    got = test_slurp("opencode/plugins/vade.ts");
+    CHECK(got && strstr(got, want.ptr) != NULL);
+    free(got);
+
+    /* A second run keeps the plugin, and registers again because add replaces the server. */
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "keep    dispose hook, which runs ") != NULL);
+    CHECK(strstr(r.out, "wrote") == NULL);
+    result_free(&r);
+    buf_reset(&want);
+    buf_printf(&want, "mcp add vade -- %s mcp\nmcp add vade -- %s mcp\n", vade.ptr, vade.ptr);
+    got = test_slurp("opencode.log");
+    CHECK_STR(got, want.ptr);
+    free(got);
+
+    /* No binary leaves the command to run by hand, and the plugin in place. */
+    chmod("bin/opencode", 0644);
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "cannot run opencode, so vade's MCP server is not registered; run "
+                        "'opencode mcp add vade -- ") != NULL);
+    CHECK(access("opencode/plugins/vade.ts", F_OK) == 0);
+    result_free(&r);
+
+    r = CLI(NULL, "setup", "opencode", "--json");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(
+        r.err,
+        "vade: OpenCode keeps vade's hooks in a file of their own, so there is no JSON to merge\n");
     result_free(&r);
 
     setenv("PATH", saved, 1);
@@ -2324,8 +2398,8 @@ static void test_help(void)
     /* Plumbing waits for --all. */
     r = CLI(NULL, "help");
     CHECK(strstr(r.out, "\nbuild the knowledge base:\n  init [<git-url>]") != NULL);
-    CHECK(strstr(r.out, "  write [<signature>...]      draft entries") != NULL);
-    CHECK(strstr(r.out, "  setup claude-code|codex|pi  add vade's hooks") != NULL);
+    CHECK(strstr(r.out, "  write [<signature>...]               draft entries") != NULL);
+    CHECK(strstr(r.out, "  setup claude-code|codex|pi|opencode  add vade's hooks") != NULL);
     CHECK(strstr(r.out, "\nenvironment:\n  VADE_HOME") != NULL);
     CHECK(strstr(r.out, "plumbing:") == NULL);
     CHECK(strstr(r.out, "\n  capture ") == NULL);
@@ -2562,6 +2636,7 @@ void suite_cli(void)
     RUN(test_setup);
     RUN(test_setup_codex);
     RUN(test_setup_pi);
+    RUN(test_setup_opencode);
     RUN(test_doctor);
     RUN(test_mcp);
     RUN(test_add_stream);
