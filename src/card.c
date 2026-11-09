@@ -127,10 +127,11 @@ static void put_commands(const char *commands, struct buf *out)
     buf_printf(out, fenced ? "\n%s\n" : "\n```\n%s\n```\n", commands);
 }
 
-static void put_header(const struct entry *e, struct buf *out)
+/* Where the entry belongs and when it was last verified, as a closing note. */
+static void put_provenance(const struct entry *e, struct buf *out)
 {
     const char *scope = e->scope ? e->scope : "global";
-    buf_printf(out, "# %s\n\n%s%s", e->id, strcmp(scope, "global") ? "project " : "", scope);
+    buf_printf(out, "\n> %s%s", strcmp(scope, "global") ? "project " : "", scope);
     if (e->verified)
         buf_printf(out, ", verified %s", e->verified);
     buf_putc(out, '\n');
@@ -161,17 +162,9 @@ static size_t put_notes(const struct entry *e, const char *fine, const struct pi
     return n;
 }
 
-void card_render(const struct entry *e, enum card_kind kind, const char *fine, struct buf *out)
+/* The goal or a variation, the commands that fit the query, their flags, the gotchas. */
+static void put_view(const struct entry *e, enum card_kind kind, const char *fine, struct buf *out)
 {
-    put_header(e, out);
-    if (kind == CARD_FULL) {
-        struct buf body = BUF_INIT;
-        entry_body_fenced(e->body, &body);
-        buf_printf(out, "\n%s", buf_str(&body));
-        buf_free(&body);
-        return;
-    }
-
     struct pick p;
     pick_commands(e, fine, &p);
     if (p.prose)
@@ -189,4 +182,18 @@ void card_render(const struct entry *e, enum card_kind kind, const char *fine, s
         free(gotchas);
     }
     pick_free(&p);
+}
+
+void card_render(const struct entry *e, enum card_kind kind, const char *fine, struct buf *out)
+{
+    buf_printf(out, "# %s\n", e->id);
+    if (kind == CARD_FULL) {
+        struct buf body = BUF_INIT;
+        entry_body_fenced(e->body, &body);
+        buf_printf(out, "\n%s", buf_str(&body));
+        buf_free(&body);
+    } else {
+        put_view(e, kind, fine, out);
+    }
+    put_provenance(e, out);
 }

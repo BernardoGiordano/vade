@@ -134,7 +134,8 @@ expect_has "$("$VADE" init)" "Knowledge base ready" "init"
 ok
 expect_has "$(cat "$VADE_HOME/config.toml")" "# model = " "init writes a commented config"
 
-"$VADE" add >/dev/null <<'ENTRY'
+# A date on this commit, so vade list --recent has an order to show later on.
+GIT_COMMITTER_DATE='2026-11-05T14:30:00Z' "$VADE" add >/dev/null <<'ENTRY'
 ---
 id: git/merge-branch
 tools: [git]
@@ -207,6 +208,8 @@ expect_has "$(cat "$VADE_HOME/prompt")" "Signature: git:rebase:--autosquash,-i" 
 expect_has "$(git -C "$VADE_HOME/kb" log --format=%s)" "vade: add git/rebase-autosquash" \
     "write commits"
 expect_has "$("$VADE" squash fixup commits)" "--autosquash" "the new entry is found"
+expect_eq "$("$VADE" list --recent -n 1 | tail -n 1 | awk '{print $3}')" "git/rebase-autosquash" \
+    "list --recent puts the newest entry first, and the edit above moved nothing"
 
 # Drafting holds no lock, so another writer gets through while a model thinks.
 cat > "$VADE_HOME/other.md" <<'ENTRY'

@@ -370,6 +370,75 @@ static void test_git(void)
     test_home_end();
 }
 
+/* When each entry entered the base, and the order that follows from it. */
+static void test_newest(void)
+{
+    const char *home = test_home_begin();
+    struct kbset s;
+    struct view v;
+    struct buf err = BUF_INIT, root = BUF_INIT;
+    long long added[2];
+    int committed;
+    buf_printf(&root, "%s/kb", home);
+    test_file("kb/git/merge-branch.md", merge);
+    test_file("kb/tshark/remote-capture.md", capture);
+    memset(&s, 0, sizeof s);
+    s.has_global = 1;
+    CHECK_INT(kb_load(&s.global, root.ptr, "global", 0, &err), 0);
+    kbset_view(&s, &v);
+    CHECK_INT(v.n, 2);
+
+    /* Outside a repository every entry is as new as its file. */
+    added[0] = added[1] = 0;
+    CHECK_INT(view_newest(&v, &s, added, &err), 0);
+    CHECK(added[0] > 0 && added[1] > 0);
+    view_free(&v);
+
+    /* The commit that adds a file dates its entry, and the newest comes first. */
+    const char *first[] = {"git/merge-branch.md"};
+    const char *second[] = {"tshark/remote-capture.md"};
+    CHECK_INT(kb_git_init(root.ptr, &err), 0);
+    setenv("GIT_COMMITTER_DATE", "2026-11-01T09:00:00Z", 1);
+    CHECK_INT(kb_commit(&s.global, first, 1, "vade: add git/merge-branch", &committed, &err), 0);
+    setenv("GIT_COMMITTER_DATE", "2026-11-05T14:30:00Z", 1);
+    CHECK_INT(kb_commit(&s.global, second, 1, "vade: add tshark/remote-capture", &committed, &err),
+              0);
+    kbset_view(&s, &v);
+    CHECK_INT(view_newest(&v, &s, added, &err), 0);
+    CHECK_STR(v.v[0].e->id, "tshark/remote-capture");
+    CHECK_INT(added[0], 1793889000000LL);
+    CHECK_STR(v.v[1].e->id, "git/merge-branch");
+    CHECK_INT(added[1], 1793523600000LL);
+    view_free(&v);
+
+    /* A later commit that changes an entry leaves it where it entered. */
+    test_file("kb/git/merge-branch.md",
+              "---\nid: git/merge-branch\ntools: [git]\n---\n## Goal\nG.\n");
+    setenv("GIT_COMMITTER_DATE", "2026-11-07T11:15:00Z", 1);
+    CHECK_INT(kb_commit(&s.global, first, 1, "vade: edit git/merge-branch", &committed, &err), 0);
+    CHECK_INT(committed, 1);
+    unsetenv("GIT_COMMITTER_DATE");
+    kbset_view(&s, &v);
+    CHECK_INT(view_newest(&v, &s, added, &err), 0);
+    CHECK_STR(v.v[1].e->id, "git/merge-branch");
+    CHECK_INT(added[1], 1793523600000LL);
+
+    /* git that cannot be found is an error, not a base with no history. */
+    char *path = xstrdup(getenv("PATH"));
+    setenv("PATH", "/dev/null", 1);
+    buf_reset(&err);
+    CHECK_INT(view_newest(&v, &s, added, &err), -1);
+    CHECK_STR(err.ptr, "git is not installed");
+    setenv("PATH", path, 1);
+    free(path);
+
+    view_free(&v);
+    kbset_free(&s);
+    buf_free(&err);
+    buf_free(&root);
+    test_home_end();
+}
+
 static void test_reload(void)
 {
     const char *home = test_home_begin();
@@ -406,5 +475,6 @@ void suite_kb(void)
     RUN(test_find_project);
     RUN(test_kbset);
     RUN(test_git);
+    RUN(test_newest);
     RUN(test_reload);
 }

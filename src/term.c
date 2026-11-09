@@ -20,6 +20,9 @@
 /* Narrower than this, wrapping and cutting do more harm than good. */
 #define TERM_MIN_WIDTH 20
 
+/* Prose reads worse past this, however wide the terminal is. */
+#define TERM_TEXT_WIDTH 80
+
 static const char *const tone_colors[] = {"", "\033[32m", "\033[33m", "\033[31m"};
 
 void term_open(struct term *t, FILE *f)
@@ -301,6 +304,12 @@ static int heading(const char *s, size_t n)
     return k > 0 && k < n && s[k] == ' ' ? (int)k : 0;
 }
 
+/* Columns a quoted line's text starts at, past "> ", or 0 when s opens none. */
+static size_t quote_hang(const char *s, size_t n)
+{
+    return n > 2 && s[0] == '>' && s[1] == ' ' ? 2 : 0;
+}
+
 /* Columns a list item's text starts at, past "- " or "1. ", or 0 when s opens none. */
 static size_t item_hang(const char *s, size_t n)
 {
@@ -324,20 +333,29 @@ static int closes(const char *s, size_t n, size_t k, const char *marker, size_t 
     return 0;
 }
 
-/* Code spans and bold as styles, their markers dropped. An unclosed marker stays. */
-static void put_inline(const char *s, size_t n, struct buf *out)
+/*
+ * Code spans and bold as styles, their markers dropped. An unclosed marker
+ * stays. base is the style the line already carries, put back after a span
+ * ends, since ending one resets the whole line.
+ */
+static void put_inline(const char *base, const char *s, size_t n, struct buf *out)
 {
     int code = 0, bold = 0;
     for (size_t k = 0; k < n; k++) {
         if (s[k] == '`' && (code || closes(s, n, k + 1, "`", 1))) {
             code = !code;
             buf_puts(out, code ? C_CODE : C_RESET);
-            if (!code && bold)
-                buf_puts(out, C_BOLD);
+            if (!code) {
+                buf_puts(out, base);
+                if (bold)
+                    buf_puts(out, C_BOLD);
+            }
         } else if (!code && s[k] == '*' && k + 1 < n && s[k + 1] == '*' &&
                    (bold || closes(s, n, k + 2, "**", 2))) {
             bold = !bold;
             buf_puts(out, bold ? C_BOLD : C_RESET);
+            if (!bold)
+                buf_puts(out, base);
             k++;
         } else {
             buf_putc(out, s[k]);
@@ -382,7 +400,8 @@ static void wrap(const char *line, int width, size_t hang, struct buf *out)
 static void render(const struct term *t, const char *md, struct buf *out)
 {
     struct buf line = BUF_INIT;
-    int fence = 0, blank = 1;
+    int fence = 0, blank = 1, head = 0;
+    int width = t->width > TERM_TEXT_WIDTH ? TERM_TEXT_WIDTH : t->width;
     for (const char *p = md; *p;) {
         size_t n = strcspn(p, "\n");
         const char *s = p;
@@ -392,7 +411,7 @@ static void render(const struct term *t, const char *md, struct buf *out)
         buf_reset(&line);
         if (!t->color) {
             buf_put(&line, s, n);
-            wrap(buf_str(&line), fence || is_fence(s, n) ? 0 : t->width, item_hang(s, n), out);
+            wrap(buf_str(&line), fence || is_fence(s, n) ? 0 : width, item_hang(s, n), out);
             fence ^= is_fence(s, n);
             continue;
         }
@@ -404,18 +423,30 @@ static void render(const struct term *t, const char *md, struct buf *out)
             if (!blank)
                 buf_putc(out, '\n');
             blank = 1;
+            head = 0;
             continue;
         }
         blank = 0;
         int level = fence ? 0 : heading(s, n);
+        size_t quote = fence ? 0 : quote_hang(s, n);
+
+        /* A heading stands over a blank line, whether the Markdown left one or not. */
+        if (head)
+            buf_putc(out, '\n');
+        head = level > 0;
         if (fence) {
             buf_printf(out, "  %s%.*s%s\n", C_CODE, (int)n, s, C_RESET);
         } else if (level) {
-            buf_printf(out, "%s%.*s%s\n", level == 2 ? C_HEAD : C_BOLD, (int)(n - level - 1),
+            buf_printf(out, "%s%.*s%s\n", level == 1 ? C_HEAD : C_BOLD, (int)(n - level - 1),
                        s + level + 1, C_RESET);
+        } else if (quote) {
+            buf_puts(&line, C_DIM);
+            put_inline(C_DIM, s + quote, n - quote, &line);
+            buf_puts(&line, C_RESET);
+            wrap(buf_str(&line), width, 0, out);
         } else {
-            put_inline(s, n, &line);
-            wrap(buf_str(&line), t->width, item_hang(s, n), out);
+            put_inline("", s, n, &line);
+            wrap(buf_str(&line), width, item_hang(s, n), out);
         }
     }
     buf_free(&line);
@@ -455,13 +486,21 @@ void term_markdown(struct term *t, const char *md)
             fputc('\n', t->f);
         return;
     }
+
+    /* A block stands apart from the prompt above it and from whatever comes next. */
     struct buf out = BUF_INIT;
+    buf_putc(&out, '\n');
     render(t, md, &out);
-    int lines = 0;
-    for (const char *p = buf_str(&out); *p; p++)
-        lines += *p == '\n';
-    if (!(t->height > 0 && lines >= t->height && page(t, buf_str(&out)) == 0))
-        fputs(buf_str(&out), t->f);
+    while (out.len > 1 && out.ptr[out.len - 1] == '\n' && out.ptr[out.len - 2] == '\n')
+        out.ptr[--out.len] = '\0';
+    if (out.len > 1) {
+        buf_putc(&out, '\n');
+        int lines = -2; /* the blank lines around the block are no reason to page it */
+        for (const char *p = buf_str(&out); *p; p++)
+            lines += *p == '\n';
+        if (!(t->height > 0 && lines >= t->height && page(t, buf_str(&out)) == 0))
+            fputs(buf_str(&out), t->f);
+    }
     buf_free(&out);
 }
 

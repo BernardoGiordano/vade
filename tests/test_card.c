@@ -29,9 +29,10 @@ static const char make_entry[] = "---\n"
                                  "## Why these flags\nNothing special.\n\n"
                                  "## Gotchas\nNone.\n";
 
-#define TAR_HEAD      "# tar/create-archive\n\nglobal, verified 2026-11-07\n"
+#define TAR_HEAD      "# tar/create-archive\n"
 #define TAR_NOTES_CZF "\n- `-c` creates.\n- `-z` gzips.\n- `-f` names the archive.\n"
 #define TAR_GOTCHAS   "\n## Gotchas\n\nIt overwrites.\n"
+#define TAR_FOOT      "\n> global, verified 2026-11-07\n"
 
 static void test_views(void)
 {
@@ -44,30 +45,30 @@ static void test_views(void)
         /* No signature: the goal, the commands, the notes for their flags, the gotchas. */
         {tar_entry, CARD_QUERY, NULL,
          TAR_HEAD "\nPack a directory. Keep paths relative.\n\n```\ntar -czf <archive>.tgz <dir>\n"
-                  "```\n" TAR_NOTES_CZF TAR_GOTCHAS},
+                  "```\n" TAR_NOTES_CZF TAR_GOTCHAS TAR_FOOT},
         /* A variation that fits the signature stands in for the goal and the commands. */
         {tar_entry, CARD_QUERY, "tar::-f,-x,-z",
-         TAR_HEAD "\nVariation: Extracts instead.\n\n```\ntar -xzf <archive>.tgz\n```\n\n"
-                  "- `-z` gzips.\n- `-f` names the archive.\n- `-x` extracts.\n" TAR_GOTCHAS},
+         TAR_HEAD
+         "\nVariation: Extracts instead.\n\n```\ntar -xzf <archive>.tgz\n```\n\n"
+         "- `-z` gzips.\n- `-f` names the archive.\n- `-x` extracts.\n" TAR_GOTCHAS TAR_FOOT},
         /* One with no text keeps the goal. */
         {tar_entry, CARD_QUERY, "tar::-f,-t,-z",
          TAR_HEAD "\nPack a directory. Keep paths relative.\n\n```\ntar -tzf <archive>.tgz\n```\n\n"
-                  "- `-z` gzips.\n- `-f` names the archive.\n" TAR_GOTCHAS},
+                  "- `-z` gzips.\n- `-f` names the archive.\n" TAR_GOTCHAS TAR_FOOT},
         /* An extra flag still fits Commands better than a variation missing one. */
         {tar_entry, CARD_FLAGS, "tar::-c,-f,-v,-z",
-         TAR_HEAD "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF},
+         TAR_HEAD "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
         /* A signature of another tool fits nothing, so the notes are the commands' own. */
         {tar_entry, CARD_FLAGS, "git:merge",
-         TAR_HEAD "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF},
+         TAR_HEAD "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
         /* Without a note to give, why gives the goal; fenced commands keep their fence. */
         {make_entry, CARD_FLAGS, "make::-j",
-         "# make/build\n\nproject app\n\n```sh\nmake -j8\n```\n\nBuild it.\n"},
+         "# make/build\n\n```sh\nmake -j8\n```\n\nBuild it.\n\n> project app\n"},
         {make_entry, CARD_FULL, NULL,
-         "# make/build\n\nproject app\n\n## Goal\nBuild it.\n\n## Commands\n```sh\nmake "
-         "-j8\n```\n\n"
-         "## Why these flags\nNothing special.\n\n## Gotchas\nNone.\n"},
+         "# make/build\n\n## Goal\nBuild it.\n\n## Commands\n```sh\nmake -j8\n```\n\n"
+         "## Why these flags\nNothing special.\n\n## Gotchas\nNone.\n\n> project app\n"},
         {"---\nid: a/b\ntools: [a]\n---\n## Goal\nG.\n", CARD_QUERY, "a::-x",
-         "# a/b\n\nglobal\n\nG.\n"},
+         "# a/b\n\nG.\n\n> global\n"},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct entry e;

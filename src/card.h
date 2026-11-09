@@ -11,6 +11,9 @@
  *   CARD_FLAGS   the commands that fit and what their flags do, for vade why
  *   CARD_FULL    every section, without the frontmatter
  *
+ * Each one opens with the entry's id and closes with a note saying where the
+ * entry belongs and when it was last verified.
+ *
  * fine is the signature the reader asked about, or NULL. When a variation fits
  * it better than any line of Commands, the variation stands in for the goal
  * and the commands.

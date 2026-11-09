@@ -46,6 +46,9 @@
 /* The rows vade new shows by default. */
 #define QUEUE_SHOWN 20
 
+/* The entries vade list --recent shows by default. */
+#define RECENT_SHOWN 10
+
 /* How long the last captures of a vade wrap may trail the agent's exit, and how often to look. */
 #define WRAP_SETTLE_MS 1000
 #define WRAP_POLL_MS   100
@@ -94,11 +97,12 @@ static void join_words(const struct cli_args *a, struct buf *out)
 
 /* vade new ----------------------------------------------------------------- */
 
+/* A time a person reads, or ? when it is unknown. */
 static void format_time(long long ms, char *out, size_t cap)
 {
     time_t t = (time_t)(ms / 1000);
     struct tm tm;
-    if (!localtime_r(&t, &tm) || strftime(out, cap, "%Y-%m-%d %H:%M", &tm) == 0)
+    if (ms == 0 || !localtime_r(&t, &tm) || strftime(out, cap, "%Y-%m-%d %H:%M", &tm) == 0)
         snprintf(out, cap, "?");
 }
 
@@ -689,6 +693,13 @@ static int cmd_raw(const struct cli_args *args, FILE *in, struct term *out, stru
 
 /* vade list ---------------------------------------------------------------- */
 
+/* An entry's aliases, "; " between them. */
+static void aliases_line(const struct entry *e, struct buf *out)
+{
+    for (size_t k = 0; k < e->aliases.n; k++)
+        buf_printf(out, "%s%s", k ? "; " : "", e->aliases.v[k]);
+}
+
 /* The entries of v, under a title per base when both bases have some. */
 static void list_table(const struct view *v, struct term *out)
 {
@@ -707,8 +718,7 @@ static void list_table(const struct view *v, struct term *out)
             term_table_title(&tb, title.ptr);
             buf_free(&title);
         }
-        for (size_t m = 0; m < e->aliases.n; m++)
-            buf_printf(&aliases, "%s%s", m ? "; " : "", e->aliases.v[m]);
+        aliases_line(e, &aliases);
         term_table_add(&tb, (const char *const[]){e->id, buf_str(&aliases)});
         buf_free(&aliases);
     }
@@ -716,17 +726,66 @@ static void list_table(const struct view *v, struct term *out)
     term_table_free(&tb);
 }
 
+/* The first limit entries of v, newest first, with when each entered its base. */
+static void recent_table(const struct view *v, const long long *added, size_t limit,
+                         struct term *out)
+{
+    size_t shown = limit && limit < v->n ? limit : v->n;
+    struct term_table tb;
+    term_table_init(&tb, 3);
+    tb.head = 1;
+    term_table_add(&tb, (const char *const[]){"ADDED", "ID", "ALIASES"});
+    for (size_t k = 0; k < shown; k++) {
+        char when[32];
+        struct buf aliases = BUF_INIT;
+        format_time(added[k], when, sizeof when);
+        aliases_line(v->v[k].e, &aliases);
+        term_table_add(&tb, (const char *const[]){when, v->v[k].e->id, buf_str(&aliases)});
+        buf_free(&aliases);
+    }
+    term_table_print(out, &tb);
+    term_table_free(&tb);
+}
+
+/* Print v newest first. Returns 0, or 1 with what went wrong said. */
+static int list_recent(struct ctx *c, struct view *v, size_t limit, struct term *out,
+                       struct term *err)
+{
+    long long *added = xreallocarray(NULL, v->n + 1, sizeof *added);
+    struct buf e = BUF_INIT;
+    int rc = view_newest(v, &c->kbs, added, &e) == 0 ? 0 : 1;
+    if (rc == 0)
+        recent_table(v, added, limit, out);
+    else
+        term_say(err, "%s", buf_str(&e));
+    free(added);
+    buf_free(&e);
+    return rc;
+}
+
 static int cmd_list(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
     const char *tool = args->n ? args->words[0] : NULL;
+    int recent = cli_opt(args, "--recent") != NULL;
+    size_t limit = RECENT_SHOWN;
+    if (count_opt(args, "-n", &limit, err) != 0)
+        return 2;
+    if (!recent && cli_opt(args, "-n")) {
+        term_say(err, "-n needs --recent");
+        return usage(args->cmd, err);
+    }
     struct ctx c;
     int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
     if (rc == 0) {
         struct view all, v;
         kbset_view(&c.kbs, &all);
         view_involving(&all, tool, &v);
-        if (v.n) {
+        if (v.n && recent) {
+            rc = list_recent(&c, &v, limit, out, err);
+            if (rc == 0)
+                term_hint(out, "vade <id>", "reads one");
+        } else if (v.n) {
             list_table(&v, out);
             term_hint(out, "vade <id>", "reads one");
         } else if (tool) {
@@ -1351,7 +1410,10 @@ static int cmd_quiz(const struct cli_args *args, FILE *in, struct term *out, str
         buf_free(&md);
         if (quiz_wait(in))
             break;
-        term_raw(out, "\n");
+
+        /* A terminal echoes the answer's newline; the card opens with a blank line of its own. */
+        if (!isatty(fileno(in)))
+            term_raw(out, "\n");
         term_markdown(out, card->answer);
         strlist_add(&c.opened, card->id);
         int graded = quiz_ask_grade(db, card->id, in, out, &e);
@@ -2242,8 +2304,10 @@ static const struct cli_command commands[] = {
     {
         .name = "list",
         .group = CLI_LOOKUP,
-        .usage = "list [<tool>]",
+        .usage = "list [<tool>]\nlist --recent [-n N] [<tool>]",
         .summary = "the entries, or those that involve a tool",
+        .flags = {{"--recent", NULL, "newest first, with when each entry was added"},
+                  {"-n", "N", "with --recent, show the newest N (default " STR(RECENT_SHOWN) ")"}},
         .most = 1,
         .dynamic = "tools",
         .fits = word_tool,

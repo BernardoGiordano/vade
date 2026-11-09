@@ -120,6 +120,13 @@ void kbset_view(const struct kbset *s, struct view *out);
 /* The items of v whose entry involves tool, in order; all of them when tool is NULL. */
 void view_involving(const struct view *v, const char *tool, struct view *out);
 
+/*
+ * Order v newest first by when each entry entered its base: the earliest commit
+ * that added its file, or the file's own time when no commit holds it. added
+ * takes v->n times, in v's new order, and ties keep the order v had.
+ */
+int view_newest(struct view *v, const struct kbset *s, long long *added, struct buf *err);
+
 /* The visible entry with this id, or NULL. */
 const struct view_item *view_get(const struct view *v, const char *id);
 

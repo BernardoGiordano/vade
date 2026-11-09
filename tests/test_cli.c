@@ -606,7 +606,8 @@ static void test_write_and_why(void)
     /* why without a model: what is documented prints, the rest is named. */
     r = CLI(NULL, "why", "git merge --no-ff x; git merge --squash y; git log --oneline; cd /");
     CHECK_INT(r.rc, 1);
-    CHECK(strstr(r.out, "# git/merge-branch\n\nglobal, verified ") != NULL);
+    CHECK(strstr(r.out, "# git/merge-branch\n\n") != NULL);
+    CHECK(strstr(r.out, "\n> global, verified ") != NULL);
     CHECK(strstr(r.out, "\n\n```\ngit merge --no-ff main\n```\n\n- `--no-ff` keeps a merge "
                         "commit.\n") != NULL);
     CHECK(strstr(r.out, "## Gotchas") == NULL);
@@ -2314,6 +2315,16 @@ static const char tar_entry[] = "---\n"
                                 "## Why these flags\n`-z` compresses.\n\n"
                                 "## Gotchas\nPaths are relative.\n";
 
+static const char jq_entry[] = "---\n"
+                               "id: jq/select-keys\n"
+                               "tools: [jq]\n"
+                               "signatures: [jq]\n"
+                               "---\n"
+                               "## Goal\nPick keys.\n\n"
+                               "## Commands\njq '{a, b}' f.json\n\n"
+                               "## Why these flags\nNone.\n\n"
+                               "## Gotchas\nQuote the filter.\n";
+
 static void test_list_command(void)
 {
     test_home_begin();
@@ -2328,14 +2339,67 @@ static void test_list_command(void)
     CHECK_STR(r.out, "The knowledge base has no entries yet.\n");
     result_free(&r);
 
+    setenv("GIT_COMMITTER_DATE", "2026-11-01T09:00:00Z", 1);
     r = CLI(merge_entry, "add");
     result_free(&r);
+    setenv("GIT_COMMITTER_DATE", "2026-11-05T14:30:00Z", 1);
     r = CLI(tar_entry, "add");
     result_free(&r);
+    unsetenv("GIT_COMMITTER_DATE");
     r = CLI(NULL, "list");
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.out, "git/merge-branch    merge two branches\n"
                      "tar/create-archive  make a tarball; pack a directory\n");
+    result_free(&r);
+
+    /* --recent orders by the commit that added each entry, newest first. */
+    r = CLI(NULL, "list", "--recent");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "ADDED             ID                  ALIASES\n"
+                     "2026-11-05 14:30  tar/create-archive  make a tarball; pack a directory\n"
+                     "2026-11-01 09:00  git/merge-branch    merge two branches\n");
+    result_free(&r);
+    r = CLI(NULL, "list", "--recent", "-n", "1");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "ADDED             ID                  ALIASES\n"
+                     "2026-11-05 14:30  tar/create-archive  make a tarball; pack a directory\n");
+    result_free(&r);
+    r = CLI(NULL, "list", "--recent", "git");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "ADDED             ID                ALIASES\n"
+                     "2026-11-01 09:00  git/merge-branch  merge two branches\n");
+    result_free(&r);
+
+    /* An entry no commit holds yet is as new as its file. */
+    test_file("kb/jq/select-keys.md", jq_entry);
+    r = CLI(NULL, "index");
+    result_free(&r);
+    r = CLI(NULL, "list", "--recent", "-n", "1");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "jq/select-keys") != NULL);
+    CHECK(strstr(r.out, "tar/create-archive") == NULL);
+    result_free(&r);
+
+    /* A git that cannot run is said, not passed off as a base with no history. */
+    char *path = xstrdup(getenv("PATH"));
+    setenv("PATH", "/dev/null", 1);
+    r = CLI(NULL, "list", "--recent");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "vade: git is not installed\n");
+    result_free(&r);
+    setenv("PATH", path, 1);
+    free(path);
+
+    /* -n says nothing without --recent. */
+    r = CLI(NULL, "list", "-n", "2");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "vade: -n needs --recent\n"
+                     "usage: vade list [<tool>]\n"
+                     "       vade list --recent [-n N] [<tool>]\n");
+    result_free(&r);
+    r = CLI(NULL, "list", "--recent", "-n", "0");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "vade: -n needs a positive number\n");
     result_free(&r);
 
     /* Any tool an entry lists narrows the list; a word none lists stays a query. */
@@ -2349,7 +2413,9 @@ static void test_list_command(void)
     result_free(&r);
     r = CLI(NULL, "list", "--all");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "vade: unknown option '--all'\nusage: vade list [<tool>]\n");
+    CHECK_STR(r.err, "vade: unknown option '--all'\n"
+                     "usage: vade list [<tool>]\n"
+                     "       vade list --recent [-n N] [<tool>]\n");
     result_free(&r);
 
     /* Entries from a project base come first, under titles that tell the bases apart. */

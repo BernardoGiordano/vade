@@ -612,6 +612,128 @@ void view_involving(const struct view *v, const char *tool, struct view *out)
             view_add(out, v->v[k].e, v->v[k].kb);
 }
 
+/* Epoch milliseconds from a line of decimal seconds, or 0 when the line is not one. */
+static long long epoch_line_ms(const char *line, size_t n)
+{
+    long long s = 0;
+    if (n == 0 || n > 11)
+        return 0;
+    for (size_t k = 0; k < n; k++) {
+        if (line[k] < '0' || line[k] > '9')
+            return 0;
+        s = s * 10 + (line[k] - '0');
+    }
+    return s * 1000;
+}
+
+/* Keep the earliest time the entry that rel names, without its .md, entered the base. */
+static void note_added(const struct kb *kb, const char *rel, size_t n, long long ms,
+                       long long *times)
+{
+    for (size_t k = 0; k < kb->n; k++) {
+        const char *id = kb->ents[k].id;
+        if (strncmp(id, rel, n) == 0 && id[n] == '\0' && (times[k] == 0 || ms < times[k]))
+            times[k] = ms;
+    }
+}
+
+/*
+ * When each entry entered the base, in kb->ents order: the earliest commit that
+ * added its file, or the file's own time when no commit holds it. A base outside
+ * git leaves every entry on its file, and a git that cannot run is an error.
+ */
+static int kb_added(const struct kb *kb, long long *times, struct buf *err)
+{
+    static const char *const args[] = {"log",          "--root",      "--diff-filter=A",
+                                       "--format=%ct", "--name-only", "--relative",
+                                       "--",           ".",           NULL};
+    struct buf out = BUF_INIT, ignored = BUF_INIT;
+    long long ts = 0;
+    int status;
+
+    for (size_t k = 0; k < kb->n; k++)
+        times[k] = 0;
+    int rc = kb_git_run(kb->root, args, 0, &out, &status, &ignored);
+    if (rc != 0)
+        buf_puts(err, buf_str(&ignored));
+    for (const char *p = buf_str(&out); rc == 0 && status == 0 && *p;) {
+        size_t n = strcspn(p, "\n");
+        long long t = epoch_line_ms(p, n);
+        if (t)
+            ts = t;
+        else if (n > 3 && strncmp(p + n - 3, ".md", 3) == 0)
+            note_added(kb, p, n - 3, ts, times);
+        p += n + (p[n] == '\n');
+    }
+    for (size_t k = 0; rc == 0 && k < kb->n; k++) {
+        if (times[k] == 0) {
+            struct buf path = BUF_INIT;
+            struct stat st;
+            kb_entry_path(kb, kb->ents[k].id, &path);
+            if (stat(path.ptr, &st) == 0)
+                times[k] = (long long)st.st_mtime * 1000;
+            buf_free(&path);
+        }
+    }
+    buf_free(&out);
+    buf_free(&ignored);
+    return rc;
+}
+
+/* An item and when its entry entered its base, with the place in the view that breaks a tie. */
+struct dated {
+    struct view_item it;
+    long long ms;
+    size_t order;
+};
+
+static int dated_cmp(const void *a, const void *b)
+{
+    const struct dated *x = a, *y = b;
+    if (x->ms != y->ms)
+        return x->ms < y->ms ? 1 : -1;
+    return x->order < y->order ? -1 : 1;
+}
+
+int view_newest(struct view *v, const struct kbset *s, long long *added, struct buf *err)
+{
+    const struct kb *bases[2] = {s->has_global ? &s->global : NULL,
+                                 s->has_project ? &s->project : NULL};
+    long long *at[2] = {NULL, NULL};
+    int rc = 0;
+
+    for (size_t b = 0; rc == 0 && b < 2; b++) {
+        if (bases[b]) {
+            at[b] = xreallocarray(NULL, bases[b]->n + 1, sizeof *at[b]);
+            rc = kb_added(bases[b], at[b], err);
+        }
+    }
+    if (rc == 0) {
+        struct dated *rows = xreallocarray(NULL, v->n + 1, sizeof *rows);
+        for (size_t k = 0; k < v->n; k++) {
+            rows[k].it = v->v[k];
+            rows[k].ms = 0;
+            rows[k].order = k;
+            for (size_t b = 0; b < 2; b++) {
+                if (!bases[b] || bases[b] != v->v[k].kb)
+                    continue;
+                const struct entry *e = kb_get(bases[b], v->v[k].e->id);
+                if (e)
+                    rows[k].ms = at[b][e - bases[b]->ents];
+            }
+        }
+        qsort(rows, v->n, sizeof *rows, dated_cmp);
+        for (size_t k = 0; k < v->n; k++) {
+            v->v[k] = rows[k].it;
+            added[k] = rows[k].ms;
+        }
+        free(rows);
+    }
+    free(at[0]);
+    free(at[1]);
+    return rc;
+}
+
 const struct view_item *view_get(const struct view *v, const char *id)
 {
     for (size_t k = 0; k < v->n; k++)

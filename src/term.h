@@ -9,8 +9,10 @@
  *
  *              terminal                              pipe or file
  *   colour     unless NO_COLOR is set                never
- *   Markdown   styled, wrapped to the width, paged   as written
- *              through $PAGER when longer than a screen
+ *   Markdown   styled, wrapped to the width but      as written
+ *              never past 80 columns, a blank line
+ *              above and below, paged through $PAGER
+ *              when longer than a screen
  *   tables     the last column cut to the width      as laid out
  *   paths      $HOME/ reads ~/                       as given
  *   hints      printed                               left out

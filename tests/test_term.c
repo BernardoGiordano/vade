@@ -120,7 +120,9 @@ static void test_markdown(void)
                              "```sh\n"
                              "make  -j8\n"
                              "```\n"
-                             "1. one\n";
+                             "1. one\n"
+                             "\n"
+                             "> a note, `quoted`\n";
     struct sink s;
     sink_open(&s, 0, 0, 0);
     term_markdown(&s.t, md);
@@ -133,16 +135,19 @@ static void test_markdown(void)
     buf_free(&want);
     free(got);
 
+    /* A terminal sets the block apart, titles it in colour and dims a quoted note. */
     sink_open(&s, 1, 1, 0);
     term_markdown(&s.t, md);
     got = sink_read(&s);
-    CHECK_STR(got, B "vade digest" R "\n"
-                     "\n" H "Gotchas" R "\n" B "tar -xzf a" R "\n"
-                     "see " C "x" R ", " B "bold " C "y" R B R " and `open\n"
-                     "\n"
-                     "- item " C "c" R "\n"
-                     "  " C "make  -j8" R "\n"
-                     "1. one\n");
+    CHECK_STR(got, "\n" H "vade digest" R "\n"
+                   "\n" B "Gotchas" R "\n\n" B "tar -xzf a" R "\n\n"
+                   "see " C "x" R ", " B "bold " C "y" R B R " and `open\n"
+                   "\n"
+                   "- item " C "c" R "\n"
+                   "  " C "make  -j8" R "\n"
+                   "1. one\n"
+                   "\n" D "a note, " C "quoted" R D R "\n"
+                   "\n");
     free(got);
 
     /* Prose wraps at spaces, list items hang under their text, code never wraps. */
@@ -156,24 +161,33 @@ static void test_markdown(void)
     sink_open(&s, 1, 0, 22);
     term_markdown(&s.t, prose);
     got = sink_read(&s);
-    CHECK_STR(got, "one two three four\nfive six seven eight\nnine\n"
+    CHECK_STR(got, "\none two three four\nfive six seven eight\nnine\n"
                    "- alpha beta gamma\n  delta epsilon zeta\n  eta theta\n"
                    "  12. iota kappa\n      lambda mu nu xi\n      omicron pi\n"
                    "```\na very long command line that stays on one line\n```\n"
-                   "unbroken_word_longer_than_the_terminal_width_here\n");
+                   "unbroken_word_longer_than_the_terminal_width_here\n\n");
     free(got);
 
     sink_open(&s, 1, 1, 22);
     term_markdown(&s.t, "- `alpha` beta gamma delta epsilon\n");
     got = sink_read(&s);
-    CHECK_STR(got, "- " C "alpha" R " beta gamma\n  delta epsilon\n");
+    CHECK_STR(got, "\n- " C "alpha" R " beta gamma\n  delta epsilon\n\n");
     free(got);
 
     /* Too narrow to wrap well, so lines stay whole. */
     sink_open(&s, 1, 0, 8);
     term_markdown(&s.t, "one two three four five\n");
     got = sink_read(&s);
-    CHECK_STR(got, "one two three four five\n");
+    CHECK_STR(got, "\none two three four five\n\n");
+    free(got);
+
+    /* Prose stops at 80 columns however wide the terminal is; a fence still does not wrap. */
+    sink_open(&s, 1, 0, 200);
+    term_markdown(&s.t, "a23456789 b23456789 c23456789 d23456789 e23456789 f23456789 g23456789 "
+                        "h23456789 i23456789\n");
+    got = sink_read(&s);
+    CHECK_STR(got, "\na23456789 b23456789 c23456789 d23456789 e23456789 f23456789 g23456789 "
+                   "h23456789\ni23456789\n\n");
     free(got);
 }
 
@@ -195,7 +209,7 @@ static void test_pager(void)
     CHECK_STR(got, "");
     free(got);
     got = test_slurp(paged.ptr);
-    CHECK_STR(got, "a\nb\nc\nd\n");
+    CHECK_STR(got, "\na\nb\nc\nd\n\n");
     free(got);
 
     /* less, the default, is told to quit on a short text; a LESS of the user's own stays. */
@@ -224,12 +238,15 @@ static void test_pager(void)
     static const char *const pagers[] = {"cat > paged", "", "exit 127", "kill -9 $$"};
     static const char *const texts[] = {"a\n", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nc\n"};
     for (size_t k = 0; k < ARRAY_LEN(pagers); k++) {
+        struct buf want = BUF_INIT;
         setenv("PAGER", pagers[k], 1);
         sink_open(&s, 1, 0, 0);
         s.t.height = 3;
         term_markdown(&s.t, texts[k]);
         got = sink_read(&s);
-        CHECK_STR(got, texts[k]);
+        buf_printf(&want, "\n%s\n", texts[k]);
+        CHECK_STR(got, want.ptr);
+        buf_free(&want);
         free(got);
     }
 
