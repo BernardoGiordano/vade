@@ -1,13 +1,14 @@
 #include "term.h"
 
+#include "proc.h"
+
 #include <ctype.h>
-#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
-#include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define C_RESET "\033[0m"
@@ -208,8 +209,10 @@ int term_key(struct term *t, FILE *in, const char *prompt, const char *keys)
     int got = fgets(line, sizeof line, in) != NULL;
     if (!got || !isatty(fileno(in)))
         fputc('\n', t->f);
+    if (!got)
+        return 0;
     const char *w = line + strspn(line, " \t");
-    int key = got ? tolower((unsigned char)*w) : 0;
+    int key = tolower((unsigned char)*w);
     return key && strchr(keys, key) ? key : 0;
 }
 
@@ -231,6 +234,52 @@ int term_confirm(struct term *t, FILE *in, const char *question)
     if (w[n + strspn(w + n, " \t\r\n")] != '\0')
         return 0;
     return (n == 1 && (w[0] == 'y' || w[0] == 'Y')) || (n == 3 && strncasecmp(w, "yes", 3) == 0);
+}
+
+/* The terminal term_secret turned echo off on, and how it was, for a signal to put back. */
+static volatile sig_atomic_t secret_fd = -1;
+static struct termios secret_was;
+
+static void secret_restore(int sig)
+{
+    tcsetattr((int)secret_fd, TCSAFLUSH, &secret_was);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+int term_secret(struct term *t, FILE *in, const char *prompt, struct buf *out)
+{
+    static const int sigs[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
+    struct sigaction restore, was[ARRAY_LEN(sigs)];
+    struct termios quiet;
+    char line[4096];
+    int fd = fileno(in);
+    if (!isatty(fd) || tcgetattr(fd, &secret_was) != 0)
+        return 1;
+
+    /* A signal that ends vade turns echo back on first. One already ignored or caught is left. */
+    memset(&restore, 0, sizeof restore);
+    restore.sa_handler = secret_restore;
+    secret_fd = fd;
+    for (size_t k = 0; k < ARRAY_LEN(sigs); k++) {
+        sigaction(sigs[k], NULL, &was[k]);
+        if (was[k].sa_handler == SIG_DFL)
+            sigaction(sigs[k], &restore, NULL);
+    }
+    quiet = secret_was;
+    quiet.c_lflag &= ~(tcflag_t)ECHO;
+    term_ask(t, prompt);
+    tcsetattr(fd, TCSAFLUSH, &quiet);
+    if (fgets(line, sizeof line, in))
+        buf_puts(out, line);
+    tcsetattr(fd, TCSAFLUSH, &secret_was);
+    for (size_t k = 0; k < ARRAY_LEN(sigs); k++)
+        sigaction(sigs[k], &was[k], NULL);
+    secret_fd = -1;
+
+    /* The answer's newline was not echoed either. */
+    fputc('\n', t->f);
+    return 0;
 }
 
 /* Markdown ----------------------------------------------------------------- */
@@ -372,49 +421,29 @@ static void render(const struct term *t, const char *md, struct buf *out)
     buf_free(&line);
 }
 
-/* Show text through $PAGER, less by default. Returns -1 when it could not be run. */
+/* Show text through $PAGER, less by default. Returns -1 when the pager could not run or a signal
+   ended it, so the text still needs printing. */
 static int page(struct term *t, const char *text)
 {
     const char *pager = getenv("PAGER");
     if (!pager)
         pager = "less";
-    int fds[2], status = 0;
-    if (!*pager || pipe(fds) != 0)
+    if (!*pager)
         return -1;
+    const char *const argv[] = {"/bin/sh", "-c", pager, NULL};
+    struct buf err = BUF_INIT;
+    int status = -1;
+
+    /* less quits at once on a text that fits, and shows its colors. */
+    int set_less = !getenv("LESS");
+    if (set_less)
+        setenv("LESS", "FRX", 1);
     fflush(t->f);
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(fds[0]);
-        close(fds[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        dup2(fds[0], STDIN_FILENO);
-        dup2(fileno(t->f), STDOUT_FILENO);
-        close(fds[0]);
-        close(fds[1]);
-        setenv("LESS", "FRX", 0);
-        execl("/bin/sh", "sh", "-c", pager, (char *)NULL);
-        _exit(127);
-    }
-    close(fds[0]);
-    struct sigaction ign, old;
-    memset(&ign, 0, sizeof ign);
-    ign.sa_handler = SIG_IGN;
-    sigaction(SIGPIPE, &ign, &old);
-    for (size_t off = 0, n = strlen(text); off < n;) {
-        ssize_t w = write(fds[1], text + off, n - off);
-        if (w < 0 && errno == EINTR)
-            continue;
-        if (w <= 0)
-            break;
-        off += (size_t)w;
-    }
-    close(fds[1]);
-    sigaction(SIGPIPE, &old, NULL);
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-        ;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 127 ? -1 : 0;
+    int rc = proc_attach_input(argv, text, fileno(t->f), &status, &err);
+    if (set_less)
+        unsetenv("LESS");
+    buf_free(&err);
+    return rc == 0 && status != 127 && status < 128 ? 0 : -1;
 }
 
 void term_markdown(struct term *t, const char *md)

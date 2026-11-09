@@ -36,7 +36,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -61,6 +60,18 @@ static const char kb_readme[] =
     "\n"
     "Entries live in `<tool>/<slug>.md`. `index.tsv` is generated: run `vade index`\n"
     "after editing entries by hand.\n";
+
+/* A count such as -n takes: a decimal number from 1 up, in range. Returns -1 for anything else. */
+static int parse_count(const char *s, size_t *out)
+{
+    char *end;
+    errno = 0;
+    long n = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end || n <= 0)
+        return -1;
+    *out = (size_t)n;
+    return 0;
+}
 
 /* vade new ----------------------------------------------------------------- */
 
@@ -111,16 +122,13 @@ static int cmd_new(int argc, char *const argv[], FILE *in, struct term *out, str
     long long captured = 0;
     size_t limit = QUEUE_SHOWN;
     for (int i = 2; i < argc; i++) {
-        char *end;
         if (strcmp(argv[i], "--all") == 0) {
             limit = 0;
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-            long n = strtol(argv[++i], &end, 10);
-            if (*end || n <= 0) {
+            if (parse_count(argv[++i], &limit) != 0) {
                 term_say(err, "-n needs a positive number");
                 return 2;
             }
-            limit = (size_t)n;
         } else {
             term_say(err, "unknown argument '%s'", argv[i]);
             return 2;
@@ -325,14 +333,19 @@ static void ctx_author(struct ctx *c, struct kb *target, struct author *a)
     a->route = 0;
 }
 
-/* How a read shows an entry. */
+/* How a read shows an entry. SHOW_RAW, last, prints the file and renders no card. */
 enum show { SHOW_CARD, SHOW_FLAGS, SHOW_FULL, SHOW_RAW };
 
 /* Print the entry with this id in kb as how asks, about the signature fine. */
 static int show_entry(struct ctx *c, const struct kb *kb, const char *id, enum show how,
                       const char *fine, struct term *out, struct term *err)
 {
-    static const enum card_kind kinds[] = {CARD_QUERY, CARD_FLAGS, CARD_FULL};
+    static const enum card_kind kinds[] = {
+        [SHOW_CARD] = CARD_QUERY,
+        [SHOW_FLAGS] = CARD_FLAGS,
+        [SHOW_FULL] = CARD_FULL,
+    };
+    _Static_assert(ARRAY_LEN(kinds) == SHOW_RAW, "every show but SHOW_RAW renders a card");
     struct buf path = BUF_INIT, text = BUF_INIT, md = BUF_INIT, e = BUF_INIT, hint = BUF_INIT;
     struct entry en;
     int rc = -1;
@@ -507,17 +520,21 @@ static int cmd_init(int argc, char *const argv[], FILE *in, struct term *out, st
 
 /* vade index --------------------------------------------------------------- */
 
+/* Each line of warn on err, as a file left alone. The last line may lack its newline. */
+static void say_skipped(const char *warn, struct term *err)
+{
+    for (const char *p = warn; *p;) {
+        size_t n = strcspn(p, "\n");
+        term_say(err, "skipped %.*s", (int)n, p);
+        p += n + (p[n] == '\n');
+    }
+}
+
 static int reindex_one(struct kb *kb, struct term *out, struct term *err)
 {
     struct buf warn = BUF_INIT, e = BUF_INIT;
     int rc = kb_reindex(kb, &warn, &e);
-    if (warn.len) {
-        for (const char *p = warn.ptr; *p;) {
-            const char *nl = strchr(p, '\n');
-            term_say(err, "skipped %.*s", (int)(nl - p), p);
-            p = nl + 1;
-        }
-    }
+    say_skipped(buf_str(&warn), err);
     if (rc == 0)
         term_line(out, "indexed %zu entr%s in %s", kb->n, kb->n == 1 ? "y" : "ies", kb->root);
     else
@@ -877,7 +894,6 @@ static int cmd_write(int argc, char *const argv[], FILE *in, struct term *out, s
     size_t limit = 1;
     int project = 0, all = 0, dry = 0;
     for (int i = 2; i < argc; i++) {
-        char *end;
         if (strcmp(argv[i], "--all") == 0) {
             all = 1;
         } else if (strcmp(argv[i], "--dry-run") == 0) {
@@ -887,13 +903,11 @@ static int cmd_write(int argc, char *const argv[], FILE *in, struct term *out, s
         } else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
             session = argv[++i];
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-            long n = strtol(argv[++i], &end, 10);
-            if (*end || n <= 0) {
+            if (parse_count(argv[++i], &limit) != 0) {
                 term_say(err, "-n needs a positive number");
                 strlist_free(&sigs);
                 return 2;
             }
-            limit = (size_t)n;
         } else if (argv[i][0] != '-') {
             strlist_add(&sigs, argv[i]);
         } else {
@@ -1152,8 +1166,8 @@ static int cmd_edit(int argc, char *const argv[], FILE *in, struct term *out, st
         if (keep)
             term_say(err, "%s is unchanged; the edit is kept in %s", id, file.ptr);
     }
-    if (dir.len && !keep)
-        remove_tree(dir.ptr);
+    if (dir.len && !keep && remove_tree(dir.ptr) != 0)
+        term_say(err, "cannot remove %s: %s", dir.ptr, strerror(errno));
     view_free(&v);
     ctx_close(&c);
     buf_free(&path);
@@ -1359,20 +1373,17 @@ static int cmd_quiz(int argc, char *const argv[], FILE *in, struct term *out, st
 {
     size_t limit = QUIZ_COUNT;
     if (argc == 4 && strcmp(argv[2], "-n") == 0) {
-        char *end;
-        long n = strtol(argv[3], &end, 10);
-        if (*end || n <= 0) {
+        if (parse_count(argv[3], &limit) != 0) {
             term_say(err, "-n needs a positive number");
             return 2;
         }
-        limit = (size_t)n;
     } else if (argc != 2) {
         return usage("quiz", err);
     }
 
     struct ctx c;
     struct view v;
-    struct quiz q = {NULL, 0, 0};
+    struct quiz q = {NULL, 0, 0, 0};
     struct buf e = BUF_INIT;
     sqlite3 *db = NULL;
     int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
@@ -1475,11 +1486,7 @@ static int cmd_sync(int argc, char *const argv[], FILE *in, struct term *out, st
         struct buf warn = BUF_INIT, e = BUF_INIT;
         ctx_author(&c, target, &a);
         rc = sync_run(&a, &r, &warn, &e) == 0 ? 0 : 1;
-        for (const char *p = buf_str(&warn); *p;) {
-            const char *nl = strchr(p, '\n');
-            term_say(err, "skipped %.*s", (int)(nl - p), p);
-            p = nl + 1;
-        }
+        say_skipped(buf_str(&warn), err);
         sync_report(&r, target->root, rc == 0, out, err);
         if (rc != 0)
             term_say(err, "%s", buf_str(&e));
@@ -1502,19 +1509,9 @@ static const char *const text_logs[] = {"errors.log", "authoring.log"};
 static int read_values(FILE *in, struct term *err, struct strlist *values)
 {
     struct buf all = BUF_INIT;
-    struct termios old;
-    int fd = fileno(in), rc = 0;
-    if (isatty(fd) && tcgetattr(fd, &old) == 0) {
-        struct termios quiet = old;
-        char line[4096];
-        quiet.c_lflag &= ~(tcflag_t)ECHO;
-        term_ask(err, "value to remove (not echoed): ");
-        tcsetattr(fd, TCSAFLUSH, &quiet);
-        if (fgets(line, sizeof line, in))
-            buf_puts(&all, line);
-        tcsetattr(fd, TCSAFLUSH, &old);
-        term_raw(err, "\n");
-    } else if (read_all(in, 1u << 20, &all) != 0) {
+    int rc = 0;
+    if (term_secret(err, in, "value to remove (not echoed): ", &all) != 0 &&
+        read_all(in, 1u << 20, &all) != 0) {
         term_say(err, "input unreadable or over 1 MiB");
         rc = -1;
     }
@@ -1565,6 +1562,42 @@ static char *redact_stored(const char *text, int command, void *ud)
 }
 
 /*
+ * Take values out of the text log at path, in place: a detached worker may
+ * hold it open with O_APPEND, and a file renamed over it would take its later
+ * lines nowhere. A line written during the rewrite itself can be lost. Returns
+ * 1 when the log changed, 0 when it did not or does not exist, or -1.
+ */
+static int redact_log(const char *path, const struct strlist *values, struct term *err)
+{
+    struct buf text = BUF_INIT, clean = BUF_INIT;
+    FILE *f = fopen(path, "r+");
+    int rc = 0;
+    if (!f) {
+        if (errno == ENOENT)
+            return 0;
+        term_say(err, "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    if (read_all(f, 1u << 26, &text) != 0) {
+        term_say(err, "%s: unreadable or over 64 MiB", path);
+        rc = -1;
+    } else {
+        buf_replace_all(buf_str(&text), values, REDACTED, &clean);
+        rc = strcmp(clean.ptr, buf_str(&text)) != 0;
+    }
+    if (rc > 0 &&
+        (fseek(f, 0, SEEK_SET) != 0 || fwrite(clean.ptr, 1, clean.len, f) != clean.len ||
+         fflush(f) != 0 || ftruncate(fileno(f), (off_t)clean.len) != 0 || fsync(fileno(f)) != 0)) {
+        term_say(err, "%s: %s", path, strerror(errno));
+        rc = -1;
+    }
+    fclose(f);
+    buf_free(&text);
+    buf_free(&clean);
+    return rc;
+}
+
+/*
  * Take values out of vade's text logs. Model output in them was scrubbed when
  * it was written, and today's rules stay away, because session ids look random
  * to them. Returns how many changed, or -1.
@@ -1576,26 +1609,11 @@ static int redact_logs(const struct strlist *values, struct term *err)
     if (values->n == 0 || vade_home(&home) != 0)
         return 0;
     for (size_t k = 0; k < ARRAY_LEN(text_logs) && changed >= 0; k++) {
-        struct buf path = BUF_INIT, text = BUF_INIT, clean = BUF_INIT;
+        struct buf path = BUF_INIT;
         buf_printf(&path, "%s/%s", home.ptr, text_logs[k]);
-        if (read_file(path.ptr, 1u << 26, &text) != 0) {
-            if (errno != ENOENT) {
-                term_say(err, "%s: %s", path.ptr, strerror(errno));
-                changed = -1;
-            }
-        } else {
-            buf_replace_all(buf_str(&text), values, REDACTED, &clean);
-            int hit = strcmp(clean.ptr, buf_str(&text)) != 0;
-            if (hit && write_file(path.ptr, clean.ptr, clean.len) != 0) {
-                term_say(err, "%s: %s", path.ptr, strerror(errno));
-                changed = -1;
-            } else {
-                changed += hit;
-            }
-        }
+        int hit = redact_log(path.ptr, values, err);
+        changed = hit < 0 ? -1 : changed + hit;
         buf_free(&path);
-        buf_free(&text);
-        buf_free(&clean);
     }
     buf_free(&home);
     return changed;
@@ -1620,12 +1638,7 @@ static int redact_kb(struct ctx *c, struct kb *kb, const struct strlist *values,
     struct buf warn = BUF_INIT, e = BUF_INIT;
     ctx_author(c, kb, &a);
     int rc = author_redact(&a, kb, values, &r, &warn, &e);
-    for (const char *p = buf_str(&warn); *p;) {
-        const char *nl = strchr(p, '\n');
-        size_t n = nl ? (size_t)(nl - p) : strlen(p);
-        term_say(err, "skipped %.*s", (int)n, p);
-        p += nl ? n + 1 : n;
-    }
+    say_skipped(buf_str(&warn), err);
     if (rc != 0) {
         term_say(err, "%s: %s", kb->root, buf_str(&e));
     } else {
@@ -1673,12 +1686,19 @@ static int cmd_redact(int argc, char *const argv[], FILE *in, struct term *out, 
     sqlite3 *db = NULL;
     long long rows = 0;
     int rc = 0;
-    if (capture_open(&db, &e) != 0 || logdb_rewrite(db, redact_stored, &values, &rows, &e) != 0) {
-        term_say(err, "log.db: %s", buf_str(&e));
-        rc = 1;
-    } else {
+    int stored =
+        capture_open(&db, &e) == 0 ? logdb_rewrite(db, redact_stored, &values, &rows, &e) : -1;
+    if (stored >= 0)
         redact_report("log.db", rows, "stored field", "stored fields", "", out);
-    }
+    if (stored > 0)
+        term_say(err,
+                 "log.db: %s, so the old text stays in its free pages; run vade redact again "
+                 "when nothing else uses the log",
+                 buf_str(&e));
+    else if (stored < 0)
+        term_say(err, "log.db: %s", buf_str(&e));
+    if (stored < 0)
+        rc = 1;
     sqlite3_close(db);
     int logs = redact_logs(&values, err);
     if (logs < 0)
@@ -1692,6 +1712,8 @@ static int cmd_redact(int argc, char *const argv[], FILE *in, struct term *out, 
     if (rc == 0 && c.kbs.has_global && redact_kb(&c, &c.kbs.global, &values, out, err) != 0)
         rc = 1;
     if (rc == 0 && c.kbs.has_project && redact_kb(&c, &c.kbs.project, &values, out, err) != 0)
+        rc = 1;
+    if (stored > 0)
         rc = 1;
     ctx_close(&c);
     strlist_free(&values);

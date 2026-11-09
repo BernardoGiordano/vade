@@ -72,8 +72,12 @@ int vade_home(struct buf *out);
 /* Create path and any missing parents. Returns 0, or -1 with errno set. */
 int mkdir_p(const char *path, mode_t mode);
 
-/* Remove path and all it holds, as far as it can, without following a symbolic link. */
-void remove_tree(const char *path);
+/*
+ * Remove path and all it holds, as far as it can, without following a symbolic
+ * link. Returns 0 when nothing is left at path, or -1 with errno from the first
+ * failure.
+ */
+int remove_tree(const char *path);
 
 long long now_ms(void);
 
@@ -83,22 +87,34 @@ int read_all(FILE *f, size_t limit, struct buf *out);
 /* Read the file at path. Returns -1 with errno set, or with errno EFBIG past limit bytes. */
 int read_file(const char *path, size_t limit, struct buf *out);
 
+/* The directory part of path: "." when it has no slash, "/" for a file at the root. */
+void path_dir(const char *path, struct buf *out);
+
 /* Whether a and b name one file. Returns 0 when either cannot be read. */
 int same_file(const char *a, const char *b);
 
-/* Replace path with data through a temporary file and rename. Returns -1 with errno set. */
+/* Write all of data to fd. A write that makes no progress fails with EIO. Returns -1 with errno. */
+int write_all(int fd, const char *data, size_t len);
+
+/*
+ * Replace path with data through a temporary file, synced before the rename,
+ * and the directory synced after it. Returns -1 with errno set.
+ */
 int write_file(const char *path, const char *data, size_t len);
 
 /* write_file, leaving the file with permissions mode instead of 0644. */
 int write_file_mode(const char *path, const char *data, size_t len, mode_t mode);
 
-/* Append "<ms> who: msg" to $VADE_HOME/errors.log. For detached work with no terminal. */
-void log_error(const char *who, const char *msg);
+/*
+ * Append "<ms> who: msg" to $VADE_HOME/errors.log. For detached work with no
+ * terminal. Returns -1 when the log cannot take it, after saying it on stderr.
+ */
+int log_error(const char *who, const char *msg);
 
 /* s quoted for a POSIX shell; left bare when it needs no quoting. */
 void shell_quote(const char *s, struct buf *out);
 
-/* Copy text to out with every occurrence of name replaced by value. */
+/* Copy text to out with every occurrence of name replaced by value. An empty name matches none. */
 void buf_replace(const char *text, const char *name, const char *value, struct buf *out);
 
 /* Copy text to out with every occurrence of each of names replaced by value. */

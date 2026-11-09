@@ -32,7 +32,11 @@ void config_free(struct config *c);
 /* Parse config text. Unknown keys and wrong types are errors. */
 int config_parse(const char *text, struct config *c, struct buf *err);
 
-/* Load $VADE_HOME/config.toml, or the defaults when it does not exist. */
+/*
+ * Load $VADE_HOME/config.toml, or the defaults when it does not exist. On
+ * failure c holds nothing and needs no config_free, though calling it is
+ * harmless, and config_binary answers from it with the binary itself.
+ */
 int config_load(struct config *c, struct buf *err);
 
 /* What config.toml's key named binary holds, or binary itself. */

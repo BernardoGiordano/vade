@@ -1,8 +1,19 @@
 #include "test.h"
 
+#include "proc.h"
 #include "term.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdlib.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
 
 /* A stream to render into, described as a terminal or not. */
 struct sink {
@@ -12,7 +23,7 @@ struct sink {
 
 static void sink_open(struct sink *s, int tty, int color, int width)
 {
-    s->f = tmpfile();
+    s->f = test_tmpfile();
     term_open(&s->t, s->f);
     s->t.tty = tty;
     s->t.color = color;
@@ -187,9 +198,31 @@ static void test_pager(void)
     CHECK_STR(got, "a\nb\nc\nd\n");
     free(got);
 
-    /* Shorter text, an empty PAGER and a pager that cannot run all print directly. */
-    static const char *const pagers[] = {"cat > paged", "", "exit 127"};
-    static const char *const texts[] = {"a\n", "a\nb\nc\n", "a\nb\nc\n"};
+    /* less, the default, is told to quit on a short text; a LESS of the user's own stays. */
+    unsetenv("LESS");
+    setenv("PAGER", "printf %s \"$LESS\" > less; cat > /dev/null", 1);
+    sink_open(&s, 1, 0, 0);
+    s.t.height = 3;
+    term_markdown(&s.t, "a\nb\nc\nd\n");
+    free(sink_read(&s));
+    got = test_slurp("less");
+    CHECK_STR(got, "FRX");
+    free(got);
+    CHECK(getenv("LESS") == NULL);
+    setenv("LESS", "X", 1);
+    sink_open(&s, 1, 0, 0);
+    s.t.height = 3;
+    term_markdown(&s.t, "a\nb\nc\nd\n");
+    free(sink_read(&s));
+    got = test_slurp("less");
+    CHECK_STR(got, "X");
+    free(got);
+    unsetenv("LESS");
+
+    /* Shorter text, an empty PAGER, a pager that cannot run and one a signal ends all print
+       directly. */
+    static const char *const pagers[] = {"cat > paged", "", "exit 127", "kill -9 $$"};
+    static const char *const texts[] = {"a\n", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nc\n"};
     for (size_t k = 0; k < ARRAY_LEN(pagers); k++) {
         setenv("PAGER", pagers[k], 1);
         sink_open(&s, 1, 0, 0);
@@ -219,7 +252,7 @@ static void test_pick(void)
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct sink s;
-        FILE *in = tmpfile();
+        FILE *in = test_tmpfile();
         fputs(cases[k].answer, in);
         rewind(in);
         sink_open(&s, 1, 0, 0);
@@ -242,7 +275,7 @@ static void test_confirm(void)
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct sink s;
-        FILE *in = tmpfile();
+        FILE *in = test_tmpfile();
         fputs(cases[k].answer, in);
         rewind(in);
         sink_open(&s, 1, 0, 0);
@@ -252,6 +285,137 @@ static void test_confirm(void)
         free(got);
         fclose(in);
     }
+}
+
+static void test_key(void)
+{
+    static const struct {
+        const char *answer;
+        int key;
+    } cases[] = {{"s\n", 's'}, {"  Q\n", 'q'}, {"x\n", 0}, {"\n", 0}, {"", 0}};
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct sink s;
+        FILE *in = test_tmpfile();
+        fputs(cases[k].answer, in);
+        rewind(in);
+        sink_open(&s, 1, 0, 0);
+        CHECK_INT(term_key(&s.t, in, "Next? ", "sq"), cases[k].key);
+        char *got = sink_read(&s);
+        CHECK_STR(got, "Next? \n");
+        free(got);
+        fclose(in);
+    }
+}
+
+/* Open a pseudo-terminal: its master end, and the path of its slave in name. */
+static int pty_open(int *master, char *name, size_t cap)
+{
+    *master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (*master < 0)
+        return -1;
+    const char *slave = grantpt(*master) == 0 && unlockpt(*master) == 0 ? ptsname(*master) : NULL;
+    if (!slave) {
+        close(*master);
+        return -1;
+    }
+    snprintf(name, cap, "%s", slave);
+    return 0;
+}
+
+/* Whether the terminal at fd echoes, polled until it says want or a few seconds pass. */
+static int echo_becomes(int fd, int want)
+{
+    struct termios tio;
+    for (int i = 0; i < 500; i++) {
+        if (tcgetattr(fd, &tio) == 0 && ((tio.c_lflag & ECHO) != 0) == want)
+            return 1;
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    return 0;
+}
+
+int test_secret_worker(char *const argv[])
+{
+    struct term t;
+    struct buf got = BUF_INIT;
+    FILE *in = fopen(argv[2], "r"), *out = fopen("/dev/null", "w");
+    if (!in || !out)
+        return 2;
+    term_open(&t, out);
+    term_secret(&t, in, "secret: ", &got);
+    buf_free(&got);
+    fclose(in);
+    fclose(out);
+    return 0;
+}
+
+static void test_secret(void)
+{
+    struct sink s;
+    struct buf got = BUF_INIT, exe = BUF_INIT;
+    char name[256], sh[] = "/bin/sh", c[] = "-c",
+                    typist[] = "while :; do printf 'hunter22\\n'; sleep 0.05; done",
+                    worker[] = TEST_SECRET_WORKER;
+    int master, ws = 0;
+    pid_t pid;
+
+    /* A file is no terminal, so nothing is asked. */
+    FILE *in = test_tmpfile();
+    sink_open(&s, 1, 0, 0);
+    CHECK_INT(term_secret(&s.t, in, "secret: ", &got), 1);
+    char *said = sink_read(&s);
+    CHECK_STR(said, "");
+    free(said);
+    fclose(in);
+
+    if (pty_open(&master, name, sizeof name) != 0) {
+        test_fail(__FILE__, __LINE__, "no pseudo-terminal: %s", strerror(errno));
+        return;
+    }
+    int slave = open(name, O_RDWR | O_NOCTTY);
+    CHECK(slave >= 0 && echo_becomes(slave, 1));
+    in = fdopen(slave, "r");
+
+    /* The prompt drops what was typed before it, so the typist repeats the line. */
+    char *typing[] = {sh, c, typist, NULL};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, master, STDOUT_FILENO);
+    CHECK_INT(posix_spawn(&pid, sh, &fa, NULL, typing, environ), 0);
+    posix_spawn_file_actions_destroy(&fa);
+    sink_open(&s, 1, 0, 0);
+    CHECK_INT(term_secret(&s.t, in, "secret: ", &got), 0);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    CHECK_STR(got.ptr, "hunter22\n");
+    said = sink_read(&s);
+    CHECK_STR(said, "secret: \n");
+    free(said);
+    CHECK(echo_becomes(slave, 1));
+
+    /* A signal mid-prompt ends the asker, which turns echo back on first. */
+    CHECK_INT(proc_exe_path(&exe), 0);
+    char *asking[] = {exe.ptr, worker, name, NULL};
+    sigset_t dfl;
+    posix_spawnattr_t attr;
+    sigemptyset(&dfl);
+    sigaddset(&dfl, SIGTERM);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigdefault(&attr, &dfl);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    CHECK_INT(posix_spawn(&pid, exe.ptr, NULL, &attr, asking, environ), 0);
+    posix_spawnattr_destroy(&attr);
+    CHECK(echo_becomes(slave, 0));
+    kill(pid, SIGTERM);
+    waitpid(pid, &ws, 0);
+    CHECK(WIFSIGNALED(ws) && WTERMSIG(ws) == SIGTERM);
+    CHECK(echo_becomes(slave, 1));
+
+    fclose(in);
+    close(master);
+    buf_free(&got);
+    buf_free(&exe);
 }
 
 static void test_table(void)
@@ -329,5 +493,7 @@ void suite_term(void)
     RUN(test_pager);
     RUN(test_pick);
     RUN(test_confirm);
+    RUN(test_key);
+    RUN(test_secret);
     RUN(test_table);
 }

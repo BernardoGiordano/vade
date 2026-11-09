@@ -63,6 +63,7 @@ struct author_result {
     int bad_draft;      /* the drafter answered, and nothing can be stored from its answer */
     char *commit_error; /* the entry is written, but the commit failed */
     struct strlist signed_from; /* signatures read from the commands of a draft that listed none */
+    struct strlist skipped;     /* files the rebuilt index left out, each with why */
 };
 
 void author_result_free(struct author_result *r);

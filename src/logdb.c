@@ -462,8 +462,10 @@ int logdb_context(sqlite3 *db, const char *fine, struct sig_context *c, struct b
         " GROUP BY c.cwd ORDER BY COUNT(*) DESC, c.cwd LIMIT 3";
 
     memset(c, 0, sizeof *c);
-    if (each_row(db, summary, fine, row_summary, c, err) != 0)
+    if (each_row(db, summary, fine, row_summary, c, err) != 0) {
+        sig_context_free(c);
         return -1;
+    }
     if (c->count == 0)
         return 1;
     c->fine = xstrdup(fine);
@@ -880,9 +882,18 @@ int logdb_rewrite(sqlite3 *db, logdb_rewrite_fn fn, void *ud, long long *changed
             return -1;
         }
     }
-    if (exec(db, "COMMIT", err) != 0)
+    if (exec(db, "COMMIT", err) != 0) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return -1;
+    }
 
-    /* VACUUM writes the file anew, and the checkpoint empties the WAL that held the old pages. */
-    return *changed ? exec(db, "VACUUM; PRAGMA wal_checkpoint(TRUNCATE)", err) : 0;
+    /* VACUUM writes the file anew, and the checkpoint empties the WAL that held the old pages.
+       It runs even with nothing changed, since an earlier run may have stopped short of it. */
+    if (exec(db, "VACUUM", err) != 0)
+        return 1;
+    if (sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL) != SQLITE_OK) {
+        fail(db, err, "checkpoint");
+        return 1;
+    }
+    return 0;
 }

@@ -33,6 +33,14 @@ int proc_run(const struct proc *p, struct buf *out, struct buf *errout, int *sta
  */
 int proc_attach(const char *const *argv, int *status, struct buf *err);
 
+/*
+ * proc_attach, with input on the child's stdin through a pipe and out_fd as its
+ * stdout, as a pager needs. A child that exits before it reads all of input is
+ * no error.
+ */
+int proc_attach_input(const char *const *argv, const char *input, int out_fd, int *status,
+                      struct buf *err);
+
 /* Path of the running executable, whatever argv[0] claims. Returns -1 when unknown. */
 int proc_exe_path(struct buf *out);
 

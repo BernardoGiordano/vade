@@ -48,9 +48,20 @@ const char *test_file(const char *rel, const char *text);
 /* Contents of path, or NULL. The caller frees it. */
 char *test_slurp(const char *path);
 
+/* tmpfile(), ending the run when there is no writable temporary directory. */
+FILE *test_tmpfile(void);
+
+/* Send stderr to a temporary file until test_stderr_end, which returns what arrived. */
+void test_stderr_begin(void);
+char *test_stderr_end(void);
+
 /* The worker test_proc starts through proc_detach; main dispatches here on TEST_PROC_WORKER. */
 #define TEST_PROC_WORKER "__proc-worker"
 int test_proc_worker(char *const argv[]);
+
+/* The asker test_term interrupts mid-prompt; main dispatches here on TEST_SECRET_WORKER. */
+#define TEST_SECRET_WORKER "__secret-worker"
+int test_secret_worker(char *const argv[]);
 
 void suite_util(void);
 void suite_lex(void);

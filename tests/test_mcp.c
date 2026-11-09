@@ -301,7 +301,7 @@ static void test_serve(void)
     test_home_begin();
     CHECK_INT(mcp_open(&m, NULL, &err), 0);
 
-    FILE *in = tmpfile(), *out = tmpfile();
+    FILE *in = test_tmpfile(), *out = test_tmpfile();
     fputs("\n   \n{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\"}\r\n", in);
     fputs("{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}\n", in);
     for (size_t k = 0; k < MCP_MAX_MESSAGE + 10; k++)
@@ -320,7 +320,7 @@ static void test_serve(void)
     fclose(out);
 
     /* A reply that cannot be written ends the session. */
-    in = tmpfile();
+    in = test_tmpfile();
     fputs("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\"}\n", in);
     rewind(in);
     out = fopen("/dev/null", "r");
@@ -330,7 +330,7 @@ static void test_serve(void)
 
     /* So does input that cannot be read. */
     in = fopen(".", "r");
-    out = tmpfile();
+    out = test_tmpfile();
     if (in) {
         CHECK_INT(mcp_serve(&m, in, out), -1);
         fclose(in);

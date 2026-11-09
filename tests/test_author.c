@@ -312,6 +312,32 @@ static void test_add(void)
     CHECK_STR(err.ptr, "section '## Commands' is missing");
     buf_reset(&err);
 
+    /* A file the rebuilt index leaves out is named in the report. */
+    struct buf broken = BUF_INIT;
+    buf_printf(&broken, "%s/kb/bad/broken.md", e.home);
+    test_file("kb/bad/broken.md", "no frontmatter\n");
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: cargo/build\ntools: [cargo]\nsignatures: [cargo]\n---\n"
+                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n",
+                         &r, &err),
+              0);
+    CHECK_INT(r.skipped.n, 1);
+    CHECK(r.skipped.n == 1 && strstr(r.skipped.v[0], "/bad/broken.md: ") != NULL);
+    FILE *said = test_tmpfile();
+    struct term t;
+    term_open(&t, said);
+    author_report(&r, "cargo", &t, &t);
+    struct buf report = BUF_INIT;
+    rewind(said);
+    read_all(said, 1u << 16, &report);
+    fclose(said);
+    CHECK(strstr(buf_str(&report), "vade: skipped ") != NULL);
+    CHECK(strstr(buf_str(&report), "/bad/broken.md: ") != NULL);
+    buf_free(&report);
+    author_result_free(&r);
+    unlink(broken.ptr);
+    buf_free(&broken);
+
     /* A hook that refuses the commit: the entry is still written. */
     test_file("kb/.git/hooks/pre-commit", "#!/bin/sh\necho refused >&2\nexit 1\n");
     struct buf hook = BUF_INIT;

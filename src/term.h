@@ -71,6 +71,13 @@ int term_key(struct term *t, FILE *in, const char *prompt, const char *keys);
 int term_confirm(struct term *t, FILE *in, const char *question);
 
 /*
+ * Ask prompt on the terminal in, read one line without echoing it, and append
+ * the line to out. A signal that ends vade meanwhile turns echo back on first.
+ * Returns 1, asking nothing, when in is not a terminal.
+ */
+int term_secret(struct term *t, FILE *in, const char *prompt, struct buf *out);
+
+/*
  * Columns padded to their widest cell, two spaces apart. The last column is
  * never padded, and a terminal cuts it to fit. Titles split the rows into
  * sections that share one set of columns.

@@ -1,5 +1,7 @@
 #include "test.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -98,10 +100,22 @@ static void test_remove_tree(void)
     test_file("tree/top", "x");
     test_file("outside", "x");
     CHECK_INT(symlink("../outside", "tree/link"), 0);
-    remove_tree("tree");
+    CHECK_INT(remove_tree("tree"), 0);
     CHECK(access("tree", F_OK) != 0);
     CHECK(access("outside", F_OK) == 0);
-    remove_tree("no-such-tree");
+    CHECK_INT(remove_tree("no-such-tree"), 0);
+
+    /* A directory it cannot empty survives, and the caller hears why. */
+    test_file("stuck/locked/f", "x");
+    chmod("stuck/locked", 0500);
+    if (getuid() != 0) {
+        errno = 0;
+        CHECK_INT(remove_tree("stuck"), -1);
+        CHECK_INT(errno, EACCES);
+        CHECK(access("stuck/locked/f", F_OK) == 0);
+    }
+    chmod("stuck/locked", 0700);
+    CHECK_INT(remove_tree("stuck"), 0);
     test_home_end();
 }
 
@@ -117,6 +131,37 @@ static void test_write_file(void)
     CHECK_INT(read_file("secret", 16, &b), 0);
     CHECK_STR(buf_str(&b), "bc");
     CHECK_INT(write_file_mode("missing/dir/f", "x", 1, 0600), -1);
+    test_file("sub/.keep", "");
+    CHECK_INT(write_file("sub/f", "de", 2), 0);
+    buf_reset(&b);
+    CHECK_INT(read_file("sub/f", 16, &b), 0);
+    CHECK_STR(buf_str(&b), "de");
+
+    static const struct {
+        const char *path, *dir;
+    } dirs[] = {{"a/b/c", "a/b"}, {"c", "."}, {"/c", "/"}, {"/a/c", "/a"}};
+    for (size_t k = 0; k < ARRAY_LEN(dirs); k++) {
+        struct buf d = BUF_INIT;
+        path_dir(dirs[k].path, &d);
+        CHECK_STR(d.ptr, dirs[k].dir);
+        buf_free(&d);
+    }
+
+    /* A reader gone mid-write is an error, not a spin. */
+    int fds[2];
+    struct sigaction ign, old;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ign, &old);
+    CHECK_INT(pipe(fds), 0);
+    CHECK_INT(write_all(fds[1], "ok", 2), 0);
+    close(fds[0]);
+    errno = 0;
+    CHECK_INT(write_all(fds[1], "gone", 4), -1);
+    CHECK_INT(errno, EPIPE);
+    CHECK_INT(write_all(fds[1], "", 0), 0);
+    close(fds[1]);
+    sigaction(SIGPIPE, &old, NULL);
     buf_free(&b);
     test_home_end();
 }
@@ -124,7 +169,7 @@ static void test_write_file(void)
 static void test_read_all(void)
 {
     struct buf b = BUF_INIT;
-    FILE *f = tmpfile();
+    FILE *f = test_tmpfile();
     fputs("hello world", f);
     rewind(f);
     CHECK_INT(read_all(f, 100, &b), 0);
@@ -136,7 +181,7 @@ static void test_read_all(void)
     fclose(f);
 
     buf_free(&b);
-    f = tmpfile();
+    f = test_tmpfile();
     CHECK_INT(read_all(f, 5, &b), 0);
     CHECK(b.ptr != NULL);
     CHECK_STR(buf_str(&b), "");
@@ -213,6 +258,22 @@ static void test_log_error(void)
     char *text = test_slurp("errors.log");
     CHECK(text && strstr(text, " vade hook: first\n") && strstr(text, " vade hook: second\n"));
     free(text);
+    test_stderr_begin();
+    CHECK_INT(log_error("vade hook", "third"), 0);
+    text = test_stderr_end();
+    CHECK_STR(text, "");
+    free(text);
+
+    /* A log that cannot take the line leaves it on stderr. */
+    mkdir("errors.log.d", 0700);
+    setenv("VADE_HOME", "errors.log.d/errors.log", 1);
+    mkdir("errors.log.d/errors.log", 0700);
+    mkdir("errors.log.d/errors.log/errors.log", 0700);
+    test_stderr_begin();
+    CHECK_INT(log_error("vade hook", "fourth"), -1);
+    text = test_stderr_end();
+    CHECK_STR(text, "vade: vade hook: fourth\n");
+    free(text);
     test_home_end();
 }
 
@@ -225,6 +286,7 @@ static void test_replace_and_one_line(void)
         {"plain", "@X@", "v", "plain"},
         {"@X@ and @X@", "@X@", "v", "v and v"},
         {"a@X@b", "@X@", "", "ab"},
+        {"abc", "", "v", "abc"},
     };
     for (size_t k = 0; k < ARRAY_LEN(replace); k++) {
         struct buf out = BUF_INIT;

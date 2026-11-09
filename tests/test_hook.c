@@ -361,12 +361,24 @@ static void test_session_end(void)
     CHECK(strstr(log, "unknown key 'bogus'") != NULL);
     free(log);
 
-    FILE *f = fopen("session.log", "w");
-    CHECK_INT(hook_session_end("s3", "/nonexistent/dir", NULL, f), -1);
-    fclose(f);
-    log = test_slurp("session.log");
-    CHECK(strstr(log, "cannot enter /nonexistent/dir") != NULL);
-    free(log);
+    /* cwd comes from the payload. One that cannot be entered, or is no absolute path, stops
+       the session end before anything is read, and the log keeps its commands. */
+    test_file("config.toml", "");
+    static const struct {
+        const char *cwd, *why;
+    } dirs[] = {
+        {"/nonexistent/dir", "vade: cannot enter /nonexistent/dir: "},
+        {"relative/dir", "vade: cannot enter relative/dir: not an absolute path\n"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(dirs); k++) {
+        FILE *f = fopen("session.log", "w");
+        CHECK_INT(hook_session_end("s3", dirs[k].cwd, NULL, f), -1);
+        fclose(f);
+        log = test_slurp("session.log");
+        CHECK(strstr(log, dirs[k].why) != NULL);
+        CHECK(strstr(log, "nothing to write") == NULL);
+        free(log);
+    }
 
     buf_free(&cfg);
     buf_free(&kbroot);

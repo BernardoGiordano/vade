@@ -74,7 +74,7 @@ static sqlite3 *open_log(struct buf *err)
 /* The queue, the digest and the quiz, as their own commands would find them. */
 static int read_log(sqlite3 *db, struct status *s, long long now, struct buf *err)
 {
-    struct quiz q = {NULL, 0, 0};
+    struct quiz q = {NULL, 0, 0, 0};
     struct buf md = BUF_INIT;
     digest_week(now, s->week, sizeof s->week);
     int rc = logdb_agents(db, count_agent, s, err);

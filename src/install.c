@@ -17,7 +17,13 @@
 #define FILE_MAX      (16u << 20)
 #define STATUS_WORD   6
 #define MCP_TIMEOUT_S 60
-#define MCP_ARGV_MAX  10
+
+/* The binary, mcp and its verb, --scope and a scope, vade, then -- vade's path mcp for add,
+   and the NULL after them. */
+#define MCP_ARGV_MAX (3 + 2 + 1 + 3 + 1)
+
+/* A matcher is a tool name or a few joined by |. One longer than this is no tool's. */
+#define MATCHER_MAX 256
 
 /* A file of vade's own says so, and a plugin names vade on this line. */
 #define OWN_MARK    "written by vade setup"
@@ -320,6 +326,11 @@ static int matches_tool(const char *type, const char *m, const char *tool)
         return 0;
     if (!*m || strcmp(m, "*") == 0)
         return 1;
+
+    /* The file may come with a cloned repository. Nested bounds such as ((a{1,99}){1,99}){1,99}
+       take regcomp seconds and gigabytes, and no tool name needs a bound. */
+    if (strlen(m) > MATCHER_MAX || strchr(m, '{'))
+        return 0;
     struct buf re = BUF_INIT;
     regex_t rx;
     int hit = 0;
@@ -891,7 +902,6 @@ static void plan_mcp(const struct harness *h, const char *vade, struct install_p
     if (config_load(&cfg, &e) != 0) {
         buf_printf(&note, "config.toml: %s; running %s from PATH", e.ptr, h->binary);
         plan->note = buf_detach(&note);
-        config_free(&cfg);
     }
     const char *binary = config_binary(&cfg, h->binary);
     mcp_lines(h, binary, vade, &remove, &add);
@@ -1019,7 +1029,7 @@ static int write_text(const char *path, int exists, const char *keep, const char
         if (realpath(path, real))
             target = real;
     } else {
-        buf_put(&dir, path, (size_t)(strrchr(path, '/') - path));
+        path_dir(path, &dir);
         if (mkdir_p(dir.ptr, 0700) != 0) {
             term_say(err, "%s: %s", dir.ptr, strerror(errno));
             rc = -1;
@@ -1049,6 +1059,20 @@ int install_write(const struct install_plan *plan, struct term *out, struct term
 {
     if (!plan->text)
         return 0;
+
+    /* The program may have written the file while the user read the plan. */
+    struct buf now = BUF_INIT;
+    int have = read_file(plan->path, FILE_MAX, &now) == 0;
+    int gone = !have && errno == ENOENT;
+    int same = plan->old ? have && strcmp(now.ptr, plan->old) == 0 : gone;
+    buf_free(&now);
+    if (!same) {
+        term_say(
+            err,
+            "%s changed since setup read it, so setup leaves it alone; run 'vade setup %s' again",
+            plan->path, plan->h->name);
+        return -1;
+    }
     return write_text(plan->path, plan->old != NULL,
                       plan->h->install == HARNESS_MERGE_JSON ? plan->old : NULL, plan->text, out,
                       err);

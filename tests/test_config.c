@@ -127,6 +127,12 @@ static void test_load(void)
     CHECK(strstr(err.ptr, "config.toml: line 1: model must be a string") != NULL);
     config_free(&c);
 
+    /* A failed load keeps nothing, not even what parsed before the error, and needs no free. */
+    test_file("config.toml", "claude = \"/opt/claude\"\nbogus = 1\n");
+    CHECK_INT(config_load(&c, &err), -1);
+    CHECK(c.curl == NULL && c.binaries.n == 0);
+    CHECK_STR(config_binary(&c, "claude"), "claude");
+
     buf_reset(&err);
     chmod(path, 0);
     if (getuid() != 0) {

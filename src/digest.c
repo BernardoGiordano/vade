@@ -141,9 +141,12 @@ void digest_render(const struct view *v, const char *week, const struct digest_p
                    struct buf *out)
 {
     static const char *const counts[] = {"", "One operation", "Two operations", "Three operations"};
+    _Static_assert(ARRAY_LEN(counts) == DIGEST_PICKS + 1, "a count for every number of picks");
     struct buf sections = BUF_INIT;
     size_t shown = 0;
-    for (size_t k = 0; k < picks->n; k++)
+
+    /* A stored week is read back with no limit, so the bound is kept here. */
+    for (size_t k = 0; k < picks->n && shown < DIGEST_PICKS; k++)
         shown += (size_t)render_pick(v, &picks->v[k], &sections);
     if (shown > 0) {
         buf_printf(out,

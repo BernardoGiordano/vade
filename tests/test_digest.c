@@ -228,6 +228,18 @@ static void test_render(void)
                        "- Command: `git status`, run 1 time\n"
                        "- Goal: Reach the goal of git/status. A second sentence.\n");
     digest_picks_free(&p);
+
+    /* A stored week holding more picks than a digest shows renders only DIGEST_PICKS. */
+    static const char *const ids[] = {"jq/raw-output", "rg/list-files", "make/parallel",
+                                      "git/status"};
+    for (size_t k = 0; k < ARRAY_LEN(ids); k++)
+        digest_picks_add(&p, ids[k], "x", "x", 1);
+    buf_reset(&out);
+    digest_render(&e.view, WEEK, &p, &out);
+    CHECK(strstr(out.ptr, "Three operations agents ran lately") != NULL);
+    CHECK(strstr(out.ptr, "## make/parallel\n") != NULL);
+    CHECK(strstr(out.ptr, "## git/status\n") == NULL);
+    digest_picks_free(&p);
     buf_free(&out);
     env_close(&e);
 }

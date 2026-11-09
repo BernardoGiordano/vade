@@ -231,20 +231,29 @@ static void pass_on_install(int sig, struct sigaction *old)
     sigaction(sig, &pass, NULL);
 }
 
-int proc_attach(const char *const *argv, int *status, struct buf *err)
+/* proc_attach, and with input the child reads it from a pipe and writes to out_fd. */
+static int attach(const char *const *argv, const char *input, int out_fd, int *status,
+                  struct buf *err)
 {
-    struct sigaction ign, old_int, old_quit, old_term, old_hup, old_chld;
+    struct sigaction ign, old_int, old_quit, old_pipe, old_term, old_hup, old_chld;
     posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
     sigset_t dfl, passed, before;
     pid_t pid = -1, waited;
-    int ws = 0;
+    int ws = 0, in[2] = {-1, -1};
     *status = -1;
+    if (input && pipe(in) != 0) {
+        buf_printf(err, "pipe: %s", strerror(errno));
+        return -1;
+    }
 
-    /* The child owns the terminal, so ^C is the child's to handle; vade waits for it. */
+    /* The child owns the terminal, so ^C is the child's to handle; vade waits for it. A child
+       that stops reading its input must not kill vade with SIGPIPE. */
     memset(&ign, 0, sizeof ign);
     ign.sa_handler = SIG_IGN;
     sigaction(SIGINT, &ign, &old_int);
     sigaction(SIGQUIT, &ign, &old_quit);
+    sigaction(SIGPIPE, &ign, &old_pipe);
     sigemptyset(&dfl);
     sigaddset(&dfl, SIGINT);
     sigaddset(&dfl, SIGQUIT);
@@ -252,6 +261,15 @@ int proc_attach(const char *const *argv, int *status, struct buf *err)
     pass_on_install(SIGTERM, &old_term);
     pass_on_install(SIGHUP, &old_hup);
     child_waitable(&old_chld);
+
+    posix_spawn_file_actions_init(&fa);
+    if (input) {
+        posix_spawn_file_actions_adddup2(&fa, in[0], STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&fa, out_fd, STDOUT_FILENO);
+        for (size_t k = 0; k < ARRAY_LEN(in); k++)
+            if (in[k] > STDERR_FILENO)
+                posix_spawn_file_actions_addclose(&fa, in[k]);
+    }
 
     /* These wait until the child's pid is known, and the child starts with the old mask. */
     sigemptyset(&passed);
@@ -262,14 +280,20 @@ int proc_attach(const char *const *argv, int *status, struct buf *err)
     posix_spawnattr_setsigdefault(&attr, &dfl);
     posix_spawnattr_setsigmask(&attr, &before);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-    int rc = posix_spawnp(&pid, argv[0], NULL, &attr, spawn_argv(argv), environ);
+    int rc = posix_spawnp(&pid, argv[0], &fa, &attr, spawn_argv(argv), environ);
     posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
     if (rc == 0)
         attached_pid = pid;
     sigprocmask(SIG_SETMASK, &before, NULL);
+    close_fd(&in[0]);
     if (rc != 0) {
         buf_printf(err, "cannot run %s: %s", argv[0], strerror(rc));
     } else {
+        /* A child that quits early, as a pager does on q, leaves the rest unread. */
+        if (input)
+            write_all(in[1], input, strlen(input));
+        close_fd(&in[1]);
         while ((waited = waitpid(pid, &ws, 0)) < 0 && errno == EINTR)
             ;
         if (waited < 0)
@@ -277,13 +301,26 @@ int proc_attach(const char *const *argv, int *status, struct buf *err)
         else
             *status = WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws);
     }
+    close_fd(&in[1]);
     attached_pid = 0;
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGQUIT, &old_quit, NULL);
+    sigaction(SIGPIPE, &old_pipe, NULL);
     sigaction(SIGTERM, &old_term, NULL);
     sigaction(SIGHUP, &old_hup, NULL);
     sigaction(SIGCHLD, &old_chld, NULL);
     return rc == 0 ? 0 : -1;
+}
+
+int proc_attach(const char *const *argv, int *status, struct buf *err)
+{
+    return attach(argv, NULL, -1, status, err);
+}
+
+int proc_attach_input(const char *const *argv, const char *input, int out_fd, int *status,
+                      struct buf *err)
+{
+    return attach(argv, input, out_fd, status, err);
 }
 
 /* The caller may wait for EOF on pipes it passed down, so drop every fd above stderr. */

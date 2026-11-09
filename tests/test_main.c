@@ -108,6 +108,41 @@ const char *test_file(const char *rel, const char *text)
     return path;
 }
 
+FILE *test_tmpfile(void)
+{
+    FILE *f = tmpfile();
+    if (!f) {
+        perror("tmpfile");
+        exit(2);
+    }
+    return f;
+}
+
+static FILE *stderr_file;
+static int stderr_saved = -1;
+
+void test_stderr_begin(void)
+{
+    fflush(stderr);
+    stderr_file = test_tmpfile();
+    stderr_saved = dup(STDERR_FILENO);
+    dup2(fileno(stderr_file), STDERR_FILENO);
+}
+
+char *test_stderr_end(void)
+{
+    struct buf b = BUF_INIT;
+    fflush(stderr);
+    dup2(stderr_saved, STDERR_FILENO);
+    close(stderr_saved);
+    stderr_saved = -1;
+    rewind(stderr_file);
+    read_all(stderr_file, 1u << 20, &b);
+    fclose(stderr_file);
+    stderr_file = NULL;
+    return buf_detach(&b);
+}
+
 char *test_slurp(const char *path)
 {
     struct buf b = BUF_INIT;
@@ -127,6 +162,8 @@ int main(int argc, char *argv[])
         return shim_worker(argv);
     if (argc > 1 && strcmp(argv[1], TEST_PROC_WORKER) == 0)
         return test_proc_worker(argv);
+    if (argc > 2 && strcmp(argv[1], TEST_SECRET_WORKER) == 0)
+        return test_secret_worker(argv);
 
     filter = argc > 1 ? argv[1] : NULL;
     setenv("TZ", "UTC", 1);

@@ -11,11 +11,14 @@ int main(int argc, char *argv[])
     for (int i = 1; i < argc; i++) {
         struct buf b = BUF_INIT;
         FILE *f = fopen(argv[i], "rb");
-        if (!f || read_all(f, 1u << 20, &b) != 0) {
+        int rc = f ? read_all(f, 1u << 20, &b) : -1;
+        if (f)
+            fclose(f);
+        if (rc != 0) {
             fprintf(stderr, "fuzz_replay: cannot read %s\n", argv[i]);
+            buf_free(&b);
             return 1;
         }
-        fclose(f);
         LLVMFuzzerTestOneInput((const uint8_t *)b.ptr, b.len);
         buf_free(&b);
     }

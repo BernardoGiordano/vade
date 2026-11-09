@@ -203,18 +203,29 @@ int mkdir_p(const char *path, mode_t mode)
     return rc;
 }
 
+/* The first error remove_tree met. nftw's callback has no other way to pass it out. */
+static int remove_errno;
+
 static int remove_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw)
 {
     (void)st;
     (void)flag;
     (void)ftw;
-    remove(path);
+    if (remove(path) != 0 && !remove_errno)
+        remove_errno = errno;
     return 0;
 }
 
-void remove_tree(const char *path)
+int remove_tree(const char *path)
 {
-    nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+    struct stat st;
+    remove_errno = 0;
+    if (nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS) != 0 && !remove_errno && errno != ENOENT)
+        remove_errno = errno;
+    if (lstat(path, &st) != 0 && errno == ENOENT)
+        return 0;
+    errno = remove_errno ? remove_errno : ENOTEMPTY;
+    return -1;
 }
 
 long long now_ms(void)
@@ -267,6 +278,45 @@ int write_file(const char *path, const char *data, size_t len)
     return write_file_mode(path, data, len, 0644);
 }
 
+int write_all(int fd, const char *data, size_t len)
+{
+    for (size_t done = 0; done < len;) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n > 0) {
+            done += (size_t)n;
+        } else if (n == 0) {
+            errno = EIO;
+            return -1;
+        } else if (errno != EINTR) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void path_dir(const char *path, struct buf *out)
+{
+    const char *slash = strrchr(path, '/');
+    if (!slash)
+        buf_putc(out, '.');
+    else
+        buf_put(out, path, slash == path ? 1 : (size_t)(slash - path));
+}
+
+/* Flush the directory holding path, so a rename in it survives a crash. Some file systems cannot
+   sync a directory, and the rename has happened by then, so this is best effort. */
+static void sync_parent(const char *path)
+{
+    struct buf dir = BUF_INIT;
+    path_dir(path, &dir);
+    int fd = open(dir.ptr, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+    buf_free(&dir);
+}
+
 int write_file_mode(const char *path, const char *data, size_t len, mode_t mode)
 {
     struct buf tmp = BUF_INIT;
@@ -276,16 +326,13 @@ int write_file_mode(const char *path, const char *data, size_t len, mode_t mode)
         buf_free(&tmp);
         return -1;
     }
-    int rc = 0;
-    for (size_t done = 0; done < len && rc == 0;) {
-        ssize_t n = write(fd, data + done, len - done);
-        if (n > 0)
-            done += (size_t)n;
-        else if (n < 0 && errno != EINTR)
-            rc = -1;
-    }
+    int rc = write_all(fd, data, len);
     if (rc == 0)
         rc = fchmod(fd, mode);
+
+    /* The data reaches the disk before the name points at it. */
+    if (rc == 0)
+        rc = fsync(fd);
     int saved = errno;
     if (close(fd) != 0 && rc == 0) {
         rc = -1;
@@ -295,7 +342,9 @@ int write_file_mode(const char *path, const char *data, size_t len, mode_t mode)
         rc = -1;
         saved = errno;
     }
-    if (rc != 0) {
+    if (rc == 0) {
+        sync_parent(path);
+    } else {
         unlink(tmp.ptr);
         errno = saved;
     }
@@ -303,21 +352,27 @@ int write_file_mode(const char *path, const char *data, size_t len, mode_t mode)
     return rc;
 }
 
-void log_error(const char *who, const char *msg)
+int log_error(const char *who, const char *msg)
 {
     struct buf path = BUF_INIT, line = BUF_INIT;
+    int fd = -1, rc = -1;
+    buf_printf(&line, "%lld %s: %s\n", now_ms(), who, msg);
     if (vade_home(&path) == 0) {
         buf_puts(&path, "/errors.log");
-        int fd = open(path.ptr, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            buf_printf(&line, "%lld %s: %s\n", now_ms(), who, msg);
-            ssize_t w = write(fd, line.ptr, line.len);
-            (void)w;
-            close(fd);
-        }
+        fd = open(path.ptr, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
     }
+    if (fd >= 0) {
+        rc = write_all(fd, line.ptr, line.len);
+        if (close(fd) != 0)
+            rc = -1;
+    }
+
+    /* stderr is the last place left. A detached worker's goes to /dev/null. */
+    if (rc != 0)
+        fprintf(stderr, "vade: %s: %s\n", who, msg);
     buf_free(&path);
     buf_free(&line);
+    return rc;
 }
 
 void shell_quote(const char *s, struct buf *out)
@@ -373,6 +428,10 @@ void self_path(const char *argv0, struct buf *out)
 void buf_replace(const char *text, const char *name, const char *value, struct buf *out)
 {
     size_t n = strlen(name);
+    if (n == 0) {
+        buf_puts(out, text);
+        return;
+    }
     for (const char *p = text; *p;) {
         const char *at = strstr(p, name);
         if (!at) {

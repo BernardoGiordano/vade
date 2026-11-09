@@ -51,7 +51,7 @@ static void healthy(void)
 
 static char *run_env(const struct doctor_env *env, enum doctor_level *lv)
 {
-    FILE *out = tmpfile();
+    FILE *out = test_tmpfile();
     struct term t;
     struct buf b = BUF_INIT;
     term_open(&t, out);

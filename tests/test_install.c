@@ -130,6 +130,21 @@ static void test_merge(void)
          2,
          {"\"matcher\": \"Edit\"", "\"prompt\": \"done?\""}},
 
+        /* A matcher is a regular expression, but one with bounds matches nothing, since nested
+           bounds can take regcomp seconds and gigabytes. */
+        {"{\"hooks\": {\"PostToolUse\": " GROUP(
+             "\"matcher\": \"Edit|Bash\", ",
+             "@VADE@ hook claude-code") ","
+                                        " \"PostToolUseFailure\": " GROUP(
+                                            "\"matcher\": \"((B{1,99}){1,99}){1,99}ash\", ",
+                                            "@VADE@ hook claude-code") ","
+                                                                       " \"SessionEnd\": " GROUP(
+                                                                           "", "@VADE@ hook "
+                                                                               "claude-code") "}}",
+         {INSTALL_KEEP, INSTALL_ADD, INSTALL_KEEP},
+         0,
+         {"\"matcher\": \"((B{1,99}){1,99}){1,99}ash\""}},
+
         /* Other keys keep their order, escapes and empty values. */
         {"{\"model\": \"opus\", \"env\": {\"Q\": \"a\\\"b\\\\\"}, \"permissions\": {\"allow\": "
          "[], \"deny\": {}}}",
@@ -539,6 +554,38 @@ static void test_plan_open(void)
     CHECK_INT(install_hooks_json(opencode, "/opt/my vade", &steps, &err), -1);
     CHECK_STR(err.ptr,
               "OpenCode keeps vade's hooks in a file of their own, so there is no JSON to merge");
+
+    /* A file changed while the user read the plan is left alone, and so is one created then. */
+    const struct harness *claude = harness_named("claude-code");
+    static const char *const before[] = {"{}", NULL};
+    for (size_t k = 0; k < ARRAY_LEN(before); k++) {
+        struct term t;
+        buf_reset(&dir);
+        buf_reset(&err);
+        buf_printf(&dir, "%s/cc%zu", home, k);
+        setenv("CLAUDE_CONFIG_DIR", dir.ptr, 1);
+        buf_reset(&path);
+        buf_printf(&path, "%s/settings.json", dir.ptr);
+        if (before[k])
+            test_file(path.ptr + strlen(home) + 1, before[k]);
+        CHECK_INT(install_plan_open(claude, "/opt/my vade", &plan, &err), 0);
+        test_file(path.ptr + strlen(home) + 1, "{\"model\": \"opus\"}");
+        FILE *f = test_tmpfile();
+        term_open(&t, f);
+        CHECK_INT(install_write(&plan, &t, &t), -1);
+        fflush(f);
+        rewind(f);
+        buf_reset(&steps);
+        read_all(f, 1u << 16, &steps);
+        fclose(f);
+        CHECK(strstr(steps.ptr, "/settings.json changed since setup read it, so setup leaves it "
+                                "alone; run 'vade setup claude-code' again") != NULL);
+        char *kept = test_slurp(path.ptr);
+        CHECK_STR(kept, "{\"model\": \"opus\"}");
+        free(kept);
+        install_plan_free(&plan);
+    }
+    unsetenv("CLAUDE_CONFIG_DIR");
 
     buf_free(&dir);
     buf_free(&err);

@@ -160,6 +160,7 @@ int config_load(struct config *c, struct buf *err)
     config_defaults(c);
     if (vade_home(&path) != 0) {
         buf_puts(err, "neither VADE_HOME nor HOME is set");
+        config_free(c);
         return -1;
     }
     buf_puts(&path, "/config.toml");
@@ -186,6 +187,8 @@ int config_load(struct config *c, struct buf *err)
     }
     buf_free(&path);
     buf_free(&text);
+    if (rc != 0)
+        config_free(c);
     return rc;
 }
 

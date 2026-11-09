@@ -73,6 +73,7 @@ void author_result_free(struct author_result *r)
     free(r->path);
     free(r->commit_error);
     strlist_free(&r->signed_from);
+    strlist_free(&r->skipped);
     memset(r, 0, sizeof *r);
 }
 
@@ -106,6 +107,8 @@ void author_report(const struct author_result *r, const char *label, struct term
                  r->scrubbed == 1 ? "" : "s", r->id ? r->id : "a draft");
     if (r->commit_error)
         term_say(err, "%s is written but not committed: %s", r->id, r->commit_error);
+    for (size_t k = 0; k < r->skipped.n; k++)
+        term_say(err, "skipped %s", r->skipped.v[k]);
 }
 
 void author_context_from(const char *fine, const char *coarse, const char *tool, const char *text,
@@ -316,6 +319,15 @@ static int store(struct author *a, struct kb *kb, const struct entry *e, const c
     int rc = kb_write_entry(kb, e, err);
     if (rc == 0)
         rc = kb_reindex(kb, &warn, err);
+
+    /* The index leaves out a file it cannot read, and the report says which. */
+    for (const char *p = buf_str(&warn); *p;) {
+        size_t n = strcspn(p, "\n");
+        char *line = xstrndup(p, n);
+        strlist_add(&r->skipped, line);
+        free(line);
+        p += n + (p[n] == '\n');
+    }
     if (rc == 0) {
         free(r->id);
         free(r->path);

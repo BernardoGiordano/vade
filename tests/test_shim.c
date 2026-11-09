@@ -157,8 +157,13 @@ static void test_capture_inline(void)
     CHECK(stat(path.ptr, &st) == 0 && st.st_size > 0);
     test_home_end();
 
+    /* With no errors.log either, the error goes to stderr. */
     setenv("VADE_HOME", "/dev/null/vade", 1);
+    test_stderr_begin();
     CHECK(shim_capture("ls") != 0);
+    char *said = test_stderr_end();
+    CHECK(strstr(said, "vade: vade-sh: ") != NULL);
+    free(said);
     unsetenv("VADE_HOME");
     buf_free(&path);
 }

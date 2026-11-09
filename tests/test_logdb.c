@@ -557,6 +557,27 @@ static void test_rewrite(void)
     CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), 0);
     CHECK_INT(changed, 0);
 
+    /* A reader still on the old pages lets the rewrite commit, but keeps them on disk until a
+       later run, which clears them though it has nothing left to rewrite. */
+    insert(db, 6, "echo hunter2");
+    sqlite3 *reader = NULL;
+    CHECK_INT(sqlite3_open(path.ptr, &reader), SQLITE_OK);
+    CHECK_INT(sqlite3_exec(reader, "BEGIN; SELECT count(*) FROM captures", NULL, NULL, NULL),
+              SQLITE_OK);
+    sqlite3_busy_timeout(db, 0);
+    CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), 1);
+    CHECK_INT(changed, 2);
+    CHECK(err.len > 0);
+    CHECK_INT(count(db, "SELECT count(*) FROM captures WHERE command = 'echo hunter2'"), 0);
+    sqlite3_exec(reader, "COMMIT", NULL, NULL, NULL);
+    sqlite3_close(reader);
+    buf_reset(&err);
+    CHECK_INT(logdb_rewrite(db, swap_secret, NULL, &changed, &err), 0);
+    CHECK_INT(changed, 0);
+    CHECK(!file_holds(path.ptr, "hunter2"));
+    CHECK(!file_holds(wal.ptr, "hunter2"));
+    sqlite3_busy_timeout(db, 5000);
+
     /* A text column redact does not know could keep a value, so the log is refused whole. */
     insert(db, 5, "echo hunter2");
     sqlite3_exec(db, "ALTER TABLE quiz ADD COLUMN note TEXT", NULL, NULL, NULL);

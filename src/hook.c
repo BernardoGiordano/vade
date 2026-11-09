@@ -214,7 +214,7 @@ static void log_tail(struct term *log, const char *what, const struct buf *text)
 /* Run h's recipe in a scratch directory that does not outlive it. */
 static int resume_run(const struct harness *h, const char *binary, const char *session,
                       const char *prompt, struct buf *out, struct buf *errout, int *status,
-                      struct buf *err)
+                      struct term *log, struct buf *err)
 {
     struct buf scratch = BUF_INIT;
     const char *tmp = getenv("TMPDIR");
@@ -238,7 +238,8 @@ static int resume_run(const struct harness *h, const char *binary, const char *s
     else
         unsetenv("VADE_DISABLE");
     free(saved);
-    remove_tree(scratch.ptr);
+    if (remove_tree(scratch.ptr) != 0)
+        term_say(log, "cannot remove %s: %s", scratch.ptr, strerror(errno));
     buf_free(&scratch);
     return rc;
 }
@@ -266,7 +267,7 @@ static void agent_entries(struct author *a, sqlite3 *db, const struct config *cf
     hook_agent_prompt(&sigs, &examples, buf_str(&existing), a->kbs->has_project, &prompt);
 
     int status = 0;
-    int rc = resume_run(h, binary, session, prompt.ptr, &out, &errout, &status, &e);
+    int rc = resume_run(h, binary, session, prompt.ptr, &out, &errout, &status, log, &e);
 
     term_line(log, "asking %s for entries on %zu signature%s", binary, sigs.n,
               sigs.n == 1 ? "" : "s");
@@ -320,8 +321,15 @@ int hook_session_end(const char *session, const char *cwd, const struct harness 
     if (!dated || strftime(today, sizeof today, "%Y-%m-%d", &tm) == 0)
         snprintf(today, sizeof today, "1970-01-01");
     term_line(log, "== %s session %s", when, session);
-    if (cwd && *cwd && chdir(cwd) != 0)
-        term_say(log, "cannot enter %s: %s", cwd, strerror(errno));
+
+    /* cwd comes from the payload. The project base and a resumed session are both found from it,
+       so a session whose directory cannot be entered is left in the log for vade write. */
+    if (cwd && *cwd && (cwd[0] != '/' || chdir(cwd) != 0)) {
+        term_say(log, "cannot enter %s: %s", cwd,
+                 cwd[0] != '/' ? "not an absolute path" : strerror(errno));
+        fflush(f);
+        return -1;
+    }
 
     struct worth_list q = {NULL, 0, 0};
     struct config cfg;

@@ -189,6 +189,42 @@ static void test_attach_signals(void)
     buf_free(&err);
 }
 
+static void test_attach_input(void)
+{
+    struct buf err = BUF_INIT, got = BUF_INIT;
+    int status = -1;
+    FILE *out = test_tmpfile();
+
+    /* The child reads the input and writes where it is told. */
+    CHECK_INT(proc_attach_input((const char *const[]){"/bin/sh", "-c", "tr a-z A-Z", NULL},
+                                "paged text\n", fileno(out), &status, &err),
+              0);
+    CHECK_INT(status, 0);
+    rewind(out);
+    read_all(out, 1u << 16, &got);
+    CHECK_STR(got.ptr, "PAGED TEXT\n");
+
+    /* A child that quits without reading, as a pager does on q, is no error. */
+    size_t n = 1u << 20;
+    char *big = xmalloc(n + 1);
+    memset(big, 'x', n);
+    big[n] = '\0';
+    CHECK_INT(proc_attach_input((const char *const[]){"/bin/sh", "-c", "exit 3", NULL}, big,
+                                fileno(out), &status, &err),
+              0);
+    CHECK_INT(status, 3);
+    free(big);
+    CHECK_STR(buf_str(&err), "");
+
+    CHECK_INT(proc_attach_input((const char *const[]){"vade-test-no-such-program", NULL}, "x",
+                                fileno(out), &status, &err),
+              -1);
+    CHECK(strstr(buf_str(&err), "cannot run vade-test-no-such-program") != NULL);
+    fclose(out);
+    buf_free(&got);
+    buf_free(&err);
+}
+
 /* Report what a worker can see of its own process, for test_detach to check. */
 int test_proc_worker(char *const argv[])
 {
@@ -211,8 +247,11 @@ int test_proc_worker(char *const argv[])
                   out.st_rdev == null.st_rdev;
 
     FILE *f = fopen(argv[3], "w");
-    if (!f)
+    if (!f) {
+        buf_free(&input);
+        buf_free(&err);
         return 1;
+    }
     if (rc != 0)
         fprintf(f, "error: %s\n", buf_str(&err));
     else
@@ -345,6 +384,7 @@ void suite_proc(void)
     RUN(test_errors);
     RUN(test_attach);
     RUN(test_attach_signals);
+    RUN(test_attach_input);
     RUN(test_ignored_sigchld);
     RUN(test_detach);
     RUN(test_detach_errors);

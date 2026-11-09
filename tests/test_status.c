@@ -83,7 +83,7 @@ static char *render(const struct fixture *f)
     struct doctor_env env = {f->vade, f->cwd, NOW_MS, 0};
     struct term t;
     struct buf b = BUF_INIT;
-    FILE *out = tmpfile();
+    FILE *out = test_tmpfile();
     term_open(&t, out);
     t.tty = 1;
     status_print(&env, &t);

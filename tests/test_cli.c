@@ -12,6 +12,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -43,7 +44,7 @@ static struct result cli(const char *input, const char *const *args)
         argv[k] = xstrdup(args[k]);
     argv[argc] = NULL;
 
-    FILE *in = tmpfile(), *out = tmpfile(), *err = tmpfile();
+    FILE *in = test_tmpfile(), *out = test_tmpfile(), *err = test_tmpfile();
     if (input)
         fputs(input, in);
     rewind(in);
@@ -176,7 +177,8 @@ static void test_capture_and_new(void)
     CHECK(strstr(r.out, "git:merge") != NULL);
     result_free(&r);
 
-    static const char *const bad[][2] = {{"-n", "0"}, {"-n", "x"}, {"--bogus", NULL}};
+    static const char *const bad[][2] = {
+        {"-n", "0"}, {"-n", "x"}, {"-n", "99999999999999999999"}, {"--bogus", NULL}};
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         r = cli(NULL, (const char *const[]){"vade", "new", bad[k][0], bad[k][1], NULL});
         CHECK_INT(r.rc, 2);
@@ -671,6 +673,8 @@ static void test_write_and_why(void)
         {(const char *const[]){"vade", "why", "--project", "ls", NULL}, 1,
          "no project knowledge base here"},
         {(const char *const[]){"vade", "write", "-n", "0", NULL}, 2, "-n needs a positive"},
+        {(const char *const[]){"vade", "write", "-n", "99999999999999999999", NULL}, 2,
+         "-n needs a positive"},
         {(const char *const[]){"vade", "write", "--bogus", NULL}, 2, "unknown argument"},
         {(const char *const[]){"vade", "write", "--project", NULL}, 1,
          "no project knowledge base here"},
@@ -832,6 +836,7 @@ static void test_wrap(void)
     char *seen = test_slurp("seen");
     CHECK_STR(seen, "gander quiet");
     free(seen);
+    result_free(&r);
     CHECK_INT(count("SELECT COUNT(*) FROM wraps"), 0);
     unsetenv("VADE_DISABLE");
 
@@ -1962,8 +1967,10 @@ static void test_quiz_command(void)
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.err, "run 'vade init'") != NULL);
     result_free(&r);
-    static const char *const bad[][3] = {
-        {"quiz", "-n", "0"}, {"quiz", "-n", "x"}, {"quiz", "-x", NULL}};
+    static const char *const bad[][3] = {{"quiz", "-n", "0"},
+                                         {"quiz", "-n", "x"},
+                                         {"quiz", "-n", "99999999999999999999"},
+                                         {"quiz", "-x", NULL}};
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         r = cli(NULL, (const char *const[]){"vade", bad[k][0], bad[k][1], bad[k][2], NULL});
         CHECK_INT(r.rc, 2);
@@ -2194,6 +2201,10 @@ static void test_redact_command(void)
     buf_printf(&cmd, "git -C '%s/kb' add -A && git -C '%s/kb' commit -qm hand", home, home);
     CHECK_INT(system(cmd.ptr), 0);
 
+    /* A detached worker holding authoring.log open goes on writing into the redacted file. */
+    buf_printf(&path, "%s/authoring.log", home);
+    int held = open(path.ptr, O_WRONLY | O_APPEND);
+    CHECK(held >= 0);
     r = CLI("hunter2xyz\n", "redact", "--value");
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.out, "log.db     4 stored fields rewritten\n"
@@ -2202,10 +2213,12 @@ static void test_redact_command(void)
     CHECK(strstr(r.err, "still holds the value, and vade does not rewrite history") != NULL);
     CHECK(strstr(r.err, "filter-repo --replace-text <file>") != NULL);
     result_free(&r);
+    CHECK_INT(write(held, "later\n", 6), 6);
+    close(held);
 
-    buf_printf(&path, "%s/authoring.log", home);
     char *log = test_slurp(path.ptr);
-    CHECK_STR(log, "a draft said <redacted>\n== session 550e8400-e29b-41d4-a716-446655440000\n");
+    CHECK_STR(log, "a draft said <redacted>\n== session 550e8400-e29b-41d4-a716-446655440000\n"
+                   "later\n");
     free(log);
     buf_reset(&path);
     buf_printf(&path, "%s/kb/docker/login.md", home);

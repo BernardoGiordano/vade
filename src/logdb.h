@@ -157,7 +157,9 @@ int logdb_digest_claim(sqlite3 *db, const char *week, long long ts_ms, int *clai
  * command says whether the text is a command line. The old text is
  * overwritten on disk, not left in free pages or the WAL. *changed counts the
  * fields rewritten. A log with a text column this vade does not know is
- * refused whole.
+ * refused whole. Returns 0, -1 with nothing rewritten, or 1 when the rewrite
+ * is committed but the old pages could not be cleared yet, with err saying why;
+ * running it again clears them.
  */
 typedef char *(*logdb_rewrite_fn)(const char *text, int command, void *ud);
 int logdb_rewrite(sqlite3 *db, logdb_rewrite_fn fn, void *ud, long long *changed, struct buf *err);
