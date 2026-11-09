@@ -25,7 +25,15 @@ enum model_kind {
     MODEL_OPENAI,
 };
 
+struct model;
+
+/* A transport: send system and user to the model, and put the text of its reply in reply. */
+typedef int model_complete_fn(const struct model *m, const char *system, const char *user,
+                              struct buf *reply, struct buf *err);
+
 struct model {
+    model_complete_fn *complete; /* kind's adapter, or one a test supplies */
+    void *ctx;                   /* a supplied adapter's own state */
     enum model_kind kind;
     char *spec; /* the model key as written */
     char *name; /* model id, or the command for exec */
@@ -40,9 +48,16 @@ struct model {
 int model_init(struct model *m, const struct config *c, struct buf *err);
 void model_free(struct model *m);
 
-/* Ask the model; reply is its text. */
+/* Ask the model through its transport; reply is its text. */
 int model_complete(const struct model *m, const char *system, const char *user, struct buf *reply,
                    struct buf *err);
+
+/*
+ * Give every model model_init builds after this call the transport complete,
+ * with ctx, in place of its kind's adapter. NULL restores the adapters. Tests
+ * use it to reach a model that config.toml names without starting a process.
+ */
+void model_intercept(model_complete_fn *complete, void *ctx);
 
 /* A curl config line, `name = "value"` with value escaped for curl's parser. */
 void model_curl_option(struct buf *out, const char *name, const char *value);

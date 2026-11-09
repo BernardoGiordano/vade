@@ -10,7 +10,6 @@
 #include "quiz.h"
 #include "sig.h"
 
-#include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -287,12 +286,11 @@ static const char drafted[] = "---\n"
                               "## Why these flags\n`-u` sets the upstream.\n\n"
                               "## Gotchas\nRejected pushes.\n";
 
-static void use_model(const char *home)
+/* Name a model in config.toml, and answer for it with the in-memory one. */
+static struct fake_model *use_model(void)
 {
-    struct buf cfg = BUF_INIT;
-    buf_printf(&cfg, "model = \"exec:cat '%s/reply'\"\n", home);
-    test_file("config.toml", cfg.ptr);
-    buf_free(&cfg);
+    test_file("config.toml", "model = \"exec:fake\"\n");
+    return test_model_begin();
 }
 
 static void test_init_and_index(void)
@@ -457,11 +455,11 @@ static void test_words_that_name_commands(void)
     }
     r = CLI(NULL, "index", "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade index\n");
+    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade index\n");
     result_free(&r);
     r = CLI(NULL, "capture", "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade capture\n");
+    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade capture\n");
     result_free(&r);
     test_home_end();
 }
@@ -582,7 +580,7 @@ static void test_query(void)
 
 static void test_write_and_why(void)
 {
-    const char *home = test_home_begin();
+    test_home_begin();
     struct result r = CLI(NULL, "init");
     result_free(&r);
     r = CLI(merge_entry, "add");
@@ -617,8 +615,8 @@ static void test_write_and_why(void)
     CHECK(strstr(r.err, "git:log:--oneline has no entry; set model") != NULL);
     result_free(&r);
 
-    use_model(home);
-    test_file("reply", drafted);
+    struct fake_model *model = use_model();
+    model->reply = drafted;
     r = CLI(NULL, "write", "--session", "s1");
     CHECK_INT(r.rc, 0);
     CHECK_STR(r.out, "created    git/push-branch               git:push:--force-with-lease\n");
@@ -639,7 +637,7 @@ static void test_write_and_why(void)
     result_free(&r);
 
     /* why drafts what is missing, then prints it. */
-    test_file("reply", "NO VARIATION\n");
+    model->reply = "NO VARIATION\n";
     r = CLI(NULL, "why", "git merge --squash y");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.err, "drafting git:merge:--squash with the model command") != NULL);
@@ -650,7 +648,7 @@ static void test_write_and_why(void)
     CHECK(strstr(r.out, "git:merge:--squash]") != NULL);
     result_free(&r);
 
-    test_file("reply", "not an entry");
+    model->reply = "not an entry";
     r = CLI(NULL, "why", "tar xzf a.tgz");
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.err, "the model's reply is not an entry") != NULL);
@@ -675,7 +673,7 @@ static void test_write_and_why(void)
         {(const char *const[]){"vade", "write", "-n", "0", NULL}, 2, "-n needs a positive"},
         {(const char *const[]){"vade", "write", "-n", "99999999999999999999", NULL}, 2,
          "-n needs a positive"},
-        {(const char *const[]){"vade", "write", "--bogus", NULL}, 2, "unknown argument"},
+        {(const char *const[]){"vade", "write", "--bogus", NULL}, 2, "unknown option '--bogus'"},
         {(const char *const[]){"vade", "write", "--project", NULL}, 1,
          "no project knowledge base here"},
     };
@@ -1084,20 +1082,28 @@ static void test_shell_init_setup(void)
     CHECK(strstr(r.out, "claude mcp") == NULL);
     result_free(&r);
 
-    static const char *const bad[][3] = {
-        {"cursor", NULL, NULL},
-        {"claude-code", "--json", "--json"},
-        {"--json", NULL, NULL},
-        {"claude-code", "--yes", "--print"},
-        {"claude-code", "--print", "--json"},
+    static const struct {
+        const char *args[3];
+        const char *say; /* the line before the usage */
+    } bad[] = {
+        {{"cursor", NULL, NULL}, ""},
+        {{"claude-code", "--json", "--json"}, "vade: --json is given twice\n"},
+        {{"--json", NULL, NULL}, ""},
+        {{"claude-code", "--yes", "--print"}, ""},
+        {{"claude-code", "--print", "--json"}, ""},
     };
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
-        r = cli(NULL,
-                (const char *const[]){"vade", "setup", bad[k][0], bad[k][1], bad[k][2], NULL});
+        struct buf want = BUF_INIT;
+        buf_printf(&want,
+                   "%susage: vade setup claude-code|codex|pi|opencode [--yes | --print | "
+                   "--json]\n",
+                   bad[k].say);
+        r = cli(NULL, (const char *const[]){"vade", "setup", bad[k].args[0], bad[k].args[1],
+                                            bad[k].args[2], NULL});
         CHECK_INT(r.rc, 2);
-        CHECK_STR(r.err,
-                  "usage: vade setup claude-code|codex|pi|opencode [--yes | --print | --json]\n");
+        CHECK_STR(r.err, want.ptr);
         result_free(&r);
+        buf_free(&want);
     }
 }
 
@@ -1534,7 +1540,7 @@ static void test_doctor(void)
 
     r = CLI(NULL, "doctor", "--verbose");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade doctor\n");
+    CHECK_STR(r.err, "vade: unknown option '--verbose'\nusage: vade doctor\n");
     result_free(&r);
 
     if (saved)
@@ -1591,7 +1597,7 @@ static void test_mcp(void)
 
     r = CLI(NULL, "mcp", "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade mcp [--project DIR]\n");
+    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade mcp [--project DIR]\n");
     result_free(&r);
     buf_free(&app);
     test_home_end();
@@ -1651,14 +1657,14 @@ static const char jq_reply[] = "---\nid: jq/pick\ntools: [jq]\nscope: project\n-
 
 static void test_write_session_routes(void)
 {
-    const char *home = test_home_begin();
+    test_home_begin();
     struct result r = CLI(NULL, "init", "--project");
     result_free(&r);
     r = CLI("{\"command\": \"jq .a\", \"session_id\": \"s1\"}", "capture");
     CHECK_INT(r.rc, 0);
     result_free(&r);
-    use_model(home);
-    test_file("reply", jq_reply);
+    struct fake_model *model = use_model();
+    model->reply = jq_reply;
 
     /* With a project base and no global one, the session's drafts go to the project. */
     r = CLI(NULL, "write");
@@ -1676,18 +1682,18 @@ static void test_write_session_routes(void)
     result_free(&r);
     r = CLI("{\"command\": \"rg foo\", \"session_id\": \"s2\"}", "capture");
     result_free(&r);
-    test_file("reply", "---\nid: rg/find\ntools: [rg]\nscope: global\n---\n"
-                       "## Goal\nFind.\n## Commands\nrg <text>\n"
-                       "## Why these flags\nNone.\n## Gotchas\nHidden files.\n");
+    model->reply = "---\nid: rg/find\ntools: [rg]\nscope: global\n---\n"
+                   "## Goal\nFind.\n## Commands\nrg <text>\n"
+                   "## Why these flags\nNone.\n## Gotchas\nHidden files.\n";
     r = CLI(NULL, "write", "--session", "s2");
     CHECK_INT(r.rc, 0);
     result_free(&r);
     CHECK(access("kb/rg/find.md", F_OK) == 0);
     r = CLI("{\"command\": \"fd foo\", \"session_id\": \"s3\"}", "capture");
     result_free(&r);
-    test_file("reply", "---\nid: fd/find\ntools: [fd]\nscope: global\n---\n"
-                       "## Goal\nFind.\n## Commands\nfd <text>\n"
-                       "## Why these flags\nNone.\n## Gotchas\nHidden files.\n");
+    model->reply = "---\nid: fd/find\ntools: [fd]\nscope: global\n---\n"
+                   "## Goal\nFind.\n## Commands\nfd <text>\n"
+                   "## Why these flags\nNone.\n## Gotchas\nHidden files.\n";
     r = CLI(NULL, "write", "--session", "s3", "--project");
     CHECK_INT(r.rc, 0);
     result_free(&r);
@@ -1695,10 +1701,15 @@ static void test_write_session_routes(void)
     test_home_end();
 }
 
+/* The reply for every tool but jq, which gets one that is no entry. */
+static const char *answer_but_jq(const struct fake_model *f)
+{
+    return strstr(buf_str(&f->user), "Primary tool: jq") ? "not an entry" : f->reply;
+}
+
 static void test_write_passes_a_bad_draft(void)
 {
-    const char *home = test_home_begin();
-    struct buf cfg = BUF_INIT;
+    test_home_begin();
     struct result r = CLI(NULL, "init");
     result_free(&r);
     for (int k = 0; k < 2; k++) {
@@ -1707,21 +1718,11 @@ static void test_write_passes_a_bad_draft(void)
     }
     r = CLI("{\"command\": \"rsync -a x y\"}", "capture");
     result_free(&r);
-    test_file("reply", "---\nid: rsync/mirror\ntools: [rsync]\n---\n"
-                       "## Goal\nMirror.\n## Commands\nrsync -a <a> <b>\n"
-                       "## Why these flags\nNone.\n## Gotchas\nSlashes.\n");
-    chmod(test_file("model", "#!/bin/sh\n"
-                             "cat > \"$VADE_HOME/prompt\"\n"
-                             "echo called >> \"$VADE_HOME/calls\"\n"
-                             "if grep -q 'Primary tool: jq' \"$VADE_HOME/prompt\"; then\n"
-                             "  echo 'not an entry'\n"
-                             "else\n"
-                             "  cat \"$VADE_HOME/reply\"\n"
-                             "fi\n"),
-          0755);
-    buf_printf(&cfg, "model = \"exec:'%s/model'\"\n", home);
-    test_file("config.toml", cfg.ptr);
-    buf_free(&cfg);
+    struct fake_model *model = use_model();
+    model->reply = "---\nid: rsync/mirror\ntools: [rsync]\n---\n"
+                   "## Goal\nMirror.\n## Commands\nrsync -a <a> <b>\n"
+                   "## Why these flags\nNone.\n## Gotchas\nSlashes.\n";
+    model->answer = answer_but_jq;
 
     /* jq tops the queue and fails, and one run still produces one entry. */
     r = CLI(NULL, "write");
@@ -1734,17 +1735,15 @@ static void test_write_passes_a_bad_draft(void)
     test_file("other", "");
     r = CLI("{\"command\": \"tshark -r c\"}", "capture");
     result_free(&r);
-    test_file("reply", "---\nid: tshark/read\ntools: [tshark]\n---\n"
-                       "## Goal\nRead.\n## Commands\ntshark -r <f>\n"
-                       "## Why these flags\nNone.\n## Gotchas\nBig files.\n");
-    unlink("calls");
+    model->reply = "---\nid: tshark/read\ntools: [tshark]\n---\n"
+                   "## Goal\nRead.\n## Commands\ntshark -r <f>\n"
+                   "## Why these flags\nNone.\n## Gotchas\nBig files.\n";
+    model->calls = 0;
     r = CLI(NULL, "write");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.out, "created    tshark/read") != NULL);
     result_free(&r);
-    char *calls = test_slurp("calls");
-    CHECK_STR(calls, "called\n");
-    free(calls);
+    CHECK_INT(model->calls, 1);
     r = CLI(NULL, "new", "--all");
     CHECK(strstr(r.out, "jq") != NULL);
     result_free(&r);
@@ -1753,14 +1752,11 @@ static void test_write_passes_a_bad_draft(void)
 
 static void test_write_dry_run(void)
 {
-    const char *home = test_home_begin();
-    struct buf cfg = BUF_INIT;
+    test_home_begin();
     struct result r = CLI(NULL, "init");
     result_free(&r);
-    chmod(test_file("model", "#!/bin/sh\necho called >> \"$VADE_HOME/calls\"\necho NONE\n"), 0755);
-    buf_printf(&cfg, "model = \"exec:'%s/model'\"\n", home);
-    test_file("config.toml", cfg.ptr);
-    buf_free(&cfg);
+    struct fake_model *model = use_model();
+    model->reply = "NONE\n";
 
     r = CLI(NULL, "write", "--dry-run");
     CHECK_INT(r.rc, 0);
@@ -1788,13 +1784,13 @@ static void test_write_dry_run(void)
     r = CLI(NULL, "write", "--dry-run", "--session", "s2");
     CHECK(strstr(r.out, "rsync::-a") != NULL && strstr(r.out, "jq") == NULL);
     result_free(&r);
-    CHECK(access("calls", F_OK) != 0);
+    CHECK_INT(model->calls, 0);
 
     r = CLI(NULL, "write", "--dry-run", "jq");
     CHECK_INT(r.rc, 2);
     CHECK(strstr(r.err, "--dry-run shows what the queue would draft") != NULL);
     result_free(&r);
-    CHECK(access("calls", F_OK) != 0);
+    CHECK_INT(model->calls, 0);
     test_home_end();
 }
 
@@ -1825,7 +1821,7 @@ static void test_digest_command(void)
     result_free(&r);
     r = CLI(NULL, "digest", "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade digest [--once]\n");
+    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade digest [--once]\n");
     result_free(&r);
 
     r = CLI(NULL, "init");
@@ -2073,7 +2069,7 @@ static void test_sync_command(void)
     result_free(&r);
     r = CLI(NULL, "sync", "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade sync\n");
+    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade sync\n");
     result_free(&r);
 
     r = CLI(NULL, "init");
@@ -2157,7 +2153,7 @@ static void test_redact_command(void)
     result_free(&r);
     r = CLI(NULL, "redact", "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade redact [--value]\n");
+    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade redact [--value]\n");
     result_free(&r);
     r = CLI("abc\nlonger-value\n", "redact", "--value");
     CHECK_INT(r.rc, 2);
@@ -2353,7 +2349,7 @@ static void test_list_command(void)
     result_free(&r);
     r = CLI(NULL, "list", "--all");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "usage: vade list [<tool>]\n");
+    CHECK_STR(r.err, "vade: unknown option '--all'\nusage: vade list [<tool>]\n");
     result_free(&r);
 
     /* Entries from a project base come first, under titles that tell the bases apart. */
@@ -2564,7 +2560,7 @@ static void test_skip_command(void)
     result_free(&r);
     r = CLI(NULL, "skip", "--undo", "git:gc");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "vade: unknown argument '--undo'\n");
+    CHECK_STR(r.err, "vade: unknown option '--undo'\nusage: vade skip <signature>...\n");
     result_free(&r);
     test_home_end();
 }
@@ -2692,135 +2688,145 @@ static void test_help(void)
     test_home_end();
 }
 
-/*
- * The argv one usage form of c gives, with flag f set and every other option
- * left out. Fails the test for an option the form shows and c does not list.
- * Returns 1 when the form shows f.
- */
-static int form_argv(const struct cli_command *c, const char *form, size_t n,
-                     const struct cli_flag *f, struct strlist *argv)
+/* The row a line names after vade, the query's when none does. */
+static const struct cli_command *row_for(const char *word)
 {
-    int shown = 0;
-    size_t k = strcspn(form, " \n");
-    strlist_push(argv, "vade");
-    strlist_push(argv, c->name);
-    if (k > n || strncmp(form, c->name, k) != 0 || c->name[k])
-        test_fail(__FILE__, __LINE__, "%s: form '%.*s' names another command", c->name, (int)n,
-                  form);
-    while (k < n) {
-        if (form[k] == ' ') {
-            k++;
-            continue;
-        }
-        int group = form[k] == '[';
-        const char *end = group ? memchr(form + k, ']', n - k) : NULL;
-        size_t len = group && end ? (size_t)(end - form - k) + 1 : strcspn(form + k, " ");
-
-        /* An option the form requires reads with what it takes: --session ID. */
-        if (!group && form[k] == '-' && k + len < n && isupper((unsigned char)form[k + len + 1]))
-            len += 1 + strcspn(form + k + len + 1, " ");
-        if (len > n - k)
-            len = n - k;
-        char *el = xstrndup(form + k + group, len - 2 * (size_t)group);
-        k += len;
-        if (el[0] == '<' || el[0] == '\'') {
-            if (!group)
-                strlist_push(argv, "x");
-            free(el);
-            continue;
-        }
-        if (el[0] != '-') {
-            el[strcspn(el, "|")] = '\0';
-            strlist_push(argv, el);
-            free(el);
-            continue;
-        }
-
-        /* Options, one an alternative: -n N | --all. */
-        for (char *alt = el; alt;) {
-            char *bar = strstr(alt, " | ");
-            if (bar)
-                *bar = '\0';
-            char *arg = strchr(alt, ' ');
-            if (arg)
-                *arg++ = '\0';
-            const struct cli_flag *g = NULL;
-            for (size_t j = 0; j < CLI_FLAGS && c->flags[j].name; j++)
-                if (strcmp(c->flags[j].name, alt) == 0)
-                    g = &c->flags[j];
-            if (!g || (arg ? !g->arg || strcmp(arg, g->arg) != 0 : g->arg != NULL))
-                test_fail(__FILE__, __LINE__, "%s: '%s%s%s' is not in its flags", c->name, alt,
-                          arg ? " " : "", arg ? arg : "");
-            if (f && g == f) {
-                shown = 1;
-                strlist_push(argv, f->name);
-                if (f->arg)
-                    strlist_push(argv, strcmp(f->arg, "N") == 0 ? "1" : "x");
-            } else if (!group) {
-                strlist_push(argv, alt);
-                if (arg)
-                    strlist_push(argv, "x");
-            }
-            alt = bar ? bar + 3 : NULL;
-        }
-        free(el);
-    }
-    return shown;
-}
-
-/* Every listed option is shown in a usage form, and its command accepts that form. */
-static void test_command_table(void)
-{
-    test_home_begin();
-    struct buf cfg = BUF_INIT;
-    buf_printf(&cfg, "claude = \"%s/no-claude\"\n", getenv("VADE_HOME"));
-    test_file("config.toml", cfg.ptr);
-    setenv("CLAUDE_CONFIG_DIR", "cc", 1);
-    setenv("VADE_DISABLE", "1", 1);
-
+    const struct cli_command *query = NULL;
     for (size_t k = 0; cli_command(k); k++) {
         const struct cli_command *c = cli_command(k);
+        if (c->name && strcmp(c->name, word) == 0)
+            return c;
+        if (!c->name)
+            query = c;
+    }
+    return query;
+}
+
+/* What a line reads as against its row: options with their values, then words, or the error. */
+static void parse_line(const char *const *line, struct buf *out)
+{
+    int argc = 0;
+    while (line[argc])
+        argc++;
+    char **argv = xcalloc((size_t)argc + 1, sizeof *argv);
+    for (int k = 0; k < argc; k++)
+        argv[k] = xstrdup(line[k]);
+    struct cli_args a;
+    struct buf err = BUF_INIT;
+    const struct cli_command *c = row_for(argv[1]);
+    if (cli_parse(c, argc, argv, &a, &err) != 0) {
+        buf_printf(out, "error: %s", buf_str(&err));
+    } else {
+        for (int k = 0; k < CLI_FLAGS; k++)
+            if (a.opt[k])
+                buf_printf(out, "%s%s%s ", c->flags[k].name, *a.opt[k] ? "=" : "", a.opt[k]);
+        for (int k = 0; k < a.n; k++)
+            buf_printf(out, "[%s]", a.words[k]);
+    }
+    CHECK(a.words[a.n] == NULL);
+    cli_args_free(&a);
+    buf_free(&err);
+    for (int k = 0; k < argc; k++)
+        free(argv[k]);
+    free(argv);
+}
+
+#define LINE(...) ((const char *const[]){"vade", __VA_ARGS__, NULL})
+
+/* The row reads a line, so no command parses its own arguments. */
+static void test_parse(void)
+{
+    const struct {
+        const char *const *argv;
+        const char *want;
+    } cases[] = {
+        /* Options and words in any order. */
+        {LINE("write", "-n", "3", "git:gc", "--project"), "-n=3 --project [git:gc]"},
+        {LINE("write", "--", "--odd"), "[--odd]"},
+        {LINE("add", "-"), "[-]"},
+        {LINE("write", "--session"), "error: --session needs ID"},
+        {LINE("write", "--bogus", "x"), "error: unknown option '--bogus'"},
+        {LINE("write", "-n", "1", "-n", "2"), "error: -n is given twice"},
+        {LINE("edit"), "error: "},
+        {LINE("edit", "a/b", "c/d"), "error: "},
+        {LINE("index", "x"), "error: "},
+
+        /* Options, then text that may hold anything. */
+        {LINE("why", "--project", "git", "merge", "--no-ff"), "--project [git][merge][--no-ff]"},
+        {LINE("why", "--bogus", "git"), "error: unknown option '--bogus'"},
+        {LINE("wrap", "--agent", "bot", "--", "prog", "--flag"), "--agent=bot [prog][--flag]"},
+        {LINE("wrap", "prog", "--agent", "x"), "[prog][--agent][x]"},
+        {LINE("--full", "--", "git"), "[git]"},
+        {LINE("git", "log", "-1"), "[git][log][-1]"},
+
+        /* Text alone, with no options. */
+        {LINE("--", "--full"), "[--full]"},
+        {LINE("--"), "error: "},
+
+        /* help names a command, and some commands are spelled like options. */
+        {LINE("help", "--full"), "[--full]"},
+        {LINE("help", "--all"), "--all "},
+        {LINE("help", "--nope"), "error: unknown option '--nope'"},
+
+        {LINE("hook", "shell", "--exit-code", "0", "--cwd", "/"), "--exit-code=0 --cwd=/ [shell]"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf got = BUF_INIT;
+        parse_line(cases[k].argv, &got);
+        if (strcmp(got.ptr, cases[k].want) != 0)
+            test_fail(__FILE__, __LINE__, "case %zu: got '%s', want '%s'", k, got.ptr,
+                      cases[k].want);
+        buf_free(&got);
+    }
+}
+
+/* Each usage form shows only options its row lists, with what they take, and shows every one. */
+static void test_command_table(void)
+{
+    for (size_t k = 0; cli_command(k); k++) {
+        const struct cli_command *c = cli_command(k);
+        const char *name = c->name ? c->name : "query";
         if (c->group != CLI_HIDDEN && (!c->usage || !c->summary))
-            test_fail(__FILE__, __LINE__, "%s: no usage or summary", c->name ? c->name : "query");
-        if (!c->name || !c->usage)
+            test_fail(__FILE__, __LINE__, "%s: no usage or summary", name);
+        if (c->most != CLI_MANY && c->least > c->most)
+            test_fail(__FILE__, __LINE__, "%s: takes at least %d words and at most %d", name,
+                      c->least, c->most);
+        if (c->read == CLI_RAW && c->flags[0].name)
+            test_fail(__FILE__, __LINE__, "%s: reads no options, so it lists none", name);
+        if (!c->usage)
             continue;
+
+        int shown[CLI_FLAGS] = {0};
         struct buf forms = BUF_INIT;
         cli_usage(c, &forms);
-        for (const char *p = forms.ptr; *p;) {
-            size_t n = strcspn(p, "\n");
-            struct strlist argv = STRLIST_INIT;
-            form_argv(c, p, n, NULL, &argv);
-            strlist_free(&argv);
-            p += n + (p[n] == '\n');
-        }
-        for (size_t j = 0; j < CLI_FLAGS && c->flags[j].name; j++) {
-            const struct cli_flag *f = &c->flags[j];
-            int shown = 0;
-            for (const char *p = forms.ptr; *p;) {
-                size_t n = strcspn(p, "\n");
-                struct strlist argv = STRLIST_INIT;
-                if (form_argv(c, p, n, f, &argv) && !shown) {
-                    shown = 1;
-                    VEC_PUSH(argv.v, argv.n, argv.cap, NULL);
-                    struct result r = cli("sample-value\n", (const char *const *)argv.v);
-                    if ((r.rc == 2 && strcmp(c->name, "hook") != 0) || strstr(r.err, "usage:") ||
-                        strstr(r.err, "argument '"))
-                        test_fail(__FILE__, __LINE__, "%s %s: rc %d err '%s'", c->name, f->name,
-                                  r.rc, r.err);
-                    result_free(&r);
+        for (char *line = forms.ptr, *next; line && *line; line = next) {
+            next = strchr(line, '\n');
+            if (next)
+                *next++ = '\0';
+            char *save = NULL, *tok = strtok_r(line, " []|", &save);
+            for (tok = strtok_r(NULL, " []|", &save); tok; tok = strtok_r(NULL, " []|", &save)) {
+                if (tok[0] != '-' || !tok[1])
+                    continue;
+                int f = 0;
+                while (f < CLI_FLAGS && c->flags[f].name && strcmp(c->flags[f].name, tok) != 0)
+                    f++;
+                if (f == CLI_FLAGS || !c->flags[f].name) {
+                    test_fail(__FILE__, __LINE__, "%s: usage shows %s, which it does not list",
+                              name, tok);
+                    continue;
                 }
-                strlist_free(&argv);
-                p += n + (p[n] == '\n');
+                shown[f] = 1;
+                const char *arg = c->flags[f].arg;
+                if (arg && (tok = strtok_r(NULL, " []|", &save)) != NULL && strcmp(tok, arg) != 0)
+                    test_fail(__FILE__, __LINE__, "%s: usage shows %s %s, not %s", name,
+                              c->flags[f].name, tok, arg);
             }
-            if (!shown)
-                test_fail(__FILE__, __LINE__, "%s %s: in no usage form", c->name, f->name);
         }
+        for (int f = 0; f < CLI_FLAGS && c->flags[f].name; f++)
+            if (!shown[f])
+                test_fail(__FILE__, __LINE__, "%s %s: in no usage form", name, c->flags[f].name);
         buf_free(&forms);
     }
-    unsetenv("VADE_DISABLE");
-    unsetenv("CLAUDE_CONFIG_DIR");
-    buf_free(&cfg);
-    test_home_end();
 }
 
 void suite_cli(void)
@@ -2834,6 +2840,7 @@ void suite_cli(void)
     RUN(test_help_version);
     RUN(test_help);
     RUN(test_command_table);
+    RUN(test_parse);
     RUN(test_sig);
     RUN(test_capture_and_new);
     RUN(test_examples);

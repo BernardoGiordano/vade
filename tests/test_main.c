@@ -1,6 +1,7 @@
 #include "test.h"
 
 #include "cli.h"
+#include "draft.h"
 #include "shim.h"
 
 #include <ftw.h>
@@ -78,8 +79,44 @@ const char *test_home_begin(void)
     return home;
 }
 
+static struct fake_model fake;
+
+static void fake_reset(void)
+{
+    buf_free(&fake.system);
+    buf_free(&fake.user);
+    memset(&fake, 0, sizeof fake);
+}
+
+static int fake_complete(const struct model *m, const char *system, const char *user,
+                         struct buf *reply, struct buf *err)
+{
+    struct fake_model *f = m->ctx;
+    f->calls++;
+    buf_reset(&f->system);
+    buf_puts(&f->system, system);
+    buf_reset(&f->user);
+    buf_puts(&f->user, user);
+    const char *text = f->answer ? f->answer(f) : f->fail ? NULL : f->reply;
+    if (!text) {
+        buf_puts(err, f->fail ? f->fail : "the fake model has no reply");
+        return -1;
+    }
+    buf_puts(reply, text);
+    return 0;
+}
+
+struct fake_model *test_model_begin(void)
+{
+    fake_reset();
+    model_intercept(fake_complete, &fake);
+    return &fake;
+}
+
 void test_home_end(void)
 {
+    model_intercept(NULL, NULL);
+    fake_reset();
     if (chdir(saved_cwd) != 0)
         perror("chdir");
     nftw(home, remove_entry, 16, FTW_DEPTH | FTW_PHYS);

@@ -34,15 +34,17 @@ static const char drafted[] = "Here is the entry you asked for.\n"
 struct env {
     const char *home;
     struct kbset kbs;
+    struct fake_model *fake;
     struct model model;
     struct author a;
 };
 
 static void env_open(struct env *e, int git)
 {
-    struct buf err = BUF_INIT, root = BUF_INIT, cmd = BUF_INIT;
+    struct buf err = BUF_INIT, root = BUF_INIT;
     struct config c;
     e->home = test_home_begin();
+    e->fake = test_model_begin();
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
     buf_printf(&root, "%s/kb", e->home);
     if (git)
@@ -50,8 +52,7 @@ static void env_open(struct env *e, int git)
     CHECK_INT(kbset_open(&e->kbs, e->home, &err), 0);
 
     config_defaults(&c);
-    buf_printf(&cmd, "exec:cat > '%s/prompt'; cat '%s/reply'", e->home, e->home);
-    c.model = buf_detach(&cmd);
+    c.model = xstrdup("exec:fake");
     CHECK_INT(model_init(&e->model, &c, &err), 0);
     config_free(&c);
 
@@ -84,7 +85,7 @@ static int sig_run(struct env *e, const char *fine, const char *coarse, const ch
                    const char *reply, struct author_result *r, struct buf *err)
 {
     struct sig_context c;
-    test_file("reply", reply);
+    e->fake->reply = reply;
     author_context_from(fine, coarse, tool, "an example", &c);
     int rc = author_signature(&e->a, &c, r, err);
     sig_context_free(&c);
@@ -136,13 +137,9 @@ static void test_create_and_enrich(void)
     CHECK_INT(sig_run(&e, "git:merge:-q", "git:merge", "git", "NO VARIATION\n", &r, &err), 0);
     CHECK_INT(r.outcome, AUTHOR_NOTED);
     author_result_free(&r);
-    struct buf p = BUF_INIT;
-    buf_printf(&p, "%s/prompt", e.home);
-    char *prompt = test_slurp(p.ptr);
-    CHECK(strncmp(prompt, author_enrich_system, strlen(author_enrich_system)) == 0);
-    CHECK(strstr(prompt, "New signature: git:merge:-q\n") != NULL);
-    CHECK(strstr(prompt, "The entry:\n\n---\nid: git/merge-branch\n") != NULL);
-    free(prompt);
+    CHECK_STR(e.fake->system.ptr, author_enrich_system);
+    CHECK(strstr(buf_str(&e.fake->user), "New signature: git:merge:-q\n") != NULL);
+    CHECK(strstr(buf_str(&e.fake->user), "The entry:\n\n---\nid: git/merge-branch\n") != NULL);
 
     /* A meaningful variation is appended, with secrets scrubbed. */
     CHECK_INT(sig_run(&e, "git:merge:--squash", "git:merge", "git",
@@ -170,10 +167,9 @@ static void test_create_and_enrich(void)
     author_result_free(&r);
 
     /* Every change above is its own commit. */
-    struct buf log = BUF_INIT;
+    struct buf log = BUF_INIT, p = BUF_INIT;
     buf_printf(&log, "git -C '%s/kb' log --format=%%s > '%s/log'", e.home, e.home);
     CHECK_INT(system(log.ptr), 0);
-    buf_reset(&p);
     buf_printf(&p, "%s/log", e.home);
     text = test_slurp(p.ptr);
     CHECK_STR(text, "vade: enrich git/merge-branch with git:merge:--squash\n"
@@ -243,12 +239,9 @@ static void test_duplicate_and_collision(void)
     author_result_free(&r);
     CHECK_STR(e.kbs.global.ents[0].signatures.v[1], "git:switch:-c");
 
-    struct buf p = BUF_INIT;
-    buf_printf(&p, "%s/prompt", e.home);
-    char *prompt = test_slurp(p.ptr);
-    CHECK(strstr(prompt, "Existing entries for git:\n- git/merge-branch: merge two branches; "
-                         "combine branches\n") != NULL);
-    free(prompt);
+    CHECK_STR(e.fake->system.ptr, author_create_system);
+    CHECK(strstr(buf_str(&e.fake->user), "Existing entries for git:\n- git/merge-branch: merge "
+                                         "two branches; combine branches\n") != NULL);
 
     /* A new operation whose slug is taken gets a numbered id. */
     CHECK_INT(sig_run(&e, "git:pull:--rebase", "git:pull", "git", drafted, &r, &err), 0);
@@ -257,15 +250,13 @@ static void test_duplicate_and_collision(void)
     CHECK_INT(e.kbs.global.n, 2);
 
     /* The model failing is an error for the caller. */
-    free(e.model.name);
-    e.model.name = xstrdup("exit 3");
+    e.fake->fail = "HTTP 401: invalid x-api-key";
     CHECK_INT(sig_run(&e, "git:fetch", "git:fetch", "git", "", &r, &err), -1);
-    CHECK(strstr(err.ptr, "status 3") != NULL);
+    CHECK_STR(err.ptr, "HTTP 401: invalid x-api-key");
     author_result_free(&r);
     buf_reset(&err);
     CHECK_INT(sig_run(&e, "git:merge:--abort", "git:merge", "git", "", &r, &err), -1);
     author_result_free(&r);
-    buf_free(&p);
     buf_free(&err);
     env_close(&e);
 }
@@ -763,7 +754,7 @@ static void test_intake_sees_other_writers(void)
     second.target = &stale.global;
     second.model = &e.model;
     struct sig_context c;
-    test_file("reply", "### jq -S .a\nSorts keys.\n");
+    e.fake->reply = "### jq -S .a\nSorts keys.\n";
     author_context_from("jq::-S", "jq", "jq", "jq -S .a", &c);
     CHECK_INT(author_signature(&second, &c, &r, &err), 0);
     CHECK_INT(r.outcome, AUTHOR_ENRICHED);
@@ -828,7 +819,7 @@ static void test_intake_project_stays_out_of_global(void)
 {
     struct env e;
     struct author_result r;
-    struct buf err = BUF_INIT, cwd = BUF_INIT, p = BUF_INIT;
+    struct buf err = BUF_INIT, cwd = BUF_INIT;
     env_open(&e, 1);
     CHECK_INT(author_add(&e.a, tar_entry, &r, &err), 0);
     author_result_free(&r);
@@ -865,8 +856,6 @@ static void test_intake_project_stays_out_of_global(void)
     free(global);
 
     /* The model is told it may choose, and its choice routes the same way. */
-    test_file("reply", "---\nid: rsync/mirror\ntools: [rsync]\nscope: global\n---\n"
-                       "" FOUR_SECTIONS("Mirror.", "rsync -a"));
     CHECK_INT(sig_run(&e, "rsync::-a", "rsync", "rsync",
                       "---\nid: rsync/mirror\ntools: [rsync]\nscope: global\n---\n"
                       "" FOUR_SECTIONS("Mirror.", "rsync -a"),
@@ -877,14 +866,10 @@ static void test_intake_project_stays_out_of_global(void)
     char *mirror = entry_file(&e, "rsync/mirror");
     CHECK(mirror != NULL);
     free(mirror);
-    buf_printf(&p, "%s/prompt", e.home);
-    char *prompt = test_slurp(p.ptr);
-    CHECK(strstr(prompt, "its own handbook") != NULL);
-    free(prompt);
+    CHECK(strstr(buf_str(&e.fake->user), "its own handbook") != NULL);
 
     buf_free(&err);
     buf_free(&cwd);
-    buf_free(&p);
     env_close(&e);
 }
 
@@ -985,10 +970,19 @@ static void memlog_close(struct memlog *m)
     free(m->text);
 }
 
-static void set_model(struct env *e, const char *command)
+/* A reply for every tool but jq, which gets one that is no entry and holds a token. */
+static const char *answer_but_jq(const struct fake_model *f)
 {
-    free(e->model.name);
-    e->model.name = xstrdup(command);
+    return strstr(buf_str(&f->user), "Primary tool: jq")
+               ? "nope ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+               : f->reply;
+}
+
+/* The reply for each call in turn: script's g is an entry, anything else is NONE. */
+static const char *answer_script(const struct fake_model *f)
+{
+    size_t n = f->calls - 1;
+    return n < strlen(f->script) && f->script[n] == 'g' ? f->reply : "NONE\n";
 }
 
 static void test_write_walks_past_bad_drafts(void)
@@ -1009,9 +1003,8 @@ static void test_write_walks_past_bad_drafts(void)
     strlist_push(&sigs, "tshark::-r");
 
     /* jq gets an unusable reply; the others are drafted from one that parses. */
-    test_file("reply", "---\nid: x/slug\ntools: [x]\n---\n" FOUR_SECTIONS("G.", "C"));
-    set_model(&e, "cat > prompt; if grep -q 'Primary tool: jq' prompt; then "
-                  "echo 'nope ghp_abcdefghijklmnopqrstuvwxyz0123456789'; else cat reply; fi");
+    e.fake->reply = "---\nid: x/slug\ntools: [x]\n---\n" FOUR_SECTIONS("G.", "C");
+    e.fake->answer = answer_but_jq;
     memlog_open(&out);
     memlog_open(&err);
 
@@ -1036,17 +1029,17 @@ static void test_write_walks_past_bad_drafts(void)
     memlog_close(&err);
 
     /* A model that cannot answer stops the walk and marks nothing. */
-    set_model(&e, "echo called >> calls; exit 3");
+    e.fake->answer = NULL;
+    e.fake->fail = "HTTP 529: overloaded";
+    e.fake->calls = 0;
     memlog_open(&out);
     memlog_open(&err);
     strlist_free(&sigs);
     strlist_push(&sigs, "tshark::-r");
     strlist_push(&sigs, "jq");
     CHECK_INT(author_write(&e.a, db, &sigs, 0, &out.t, &err.t), -1);
-    char *calls = test_slurp("calls");
-    CHECK_STR(calls, "called\n");
-    free(calls);
-    CHECK(strstr(memlog_read(&err), "status 3") != NULL);
+    CHECK_INT(e.fake->calls, 1);
+    CHECK(strstr(memlog_read(&err), "HTTP 529: overloaded") != NULL);
     sqlite3_prepare_v2(db, "SELECT count(*) FROM queue_marks WHERE sig = 'tshark::-r'", -1, &st,
                        NULL);
     CHECK_INT(sqlite3_step(st), SQLITE_ROW);
@@ -1108,18 +1101,14 @@ static void test_write_stops_after_strikes(void)
         CHECK_INT(logdb_open(":memory:", &db, &b), 0);
         for (size_t n = 0; n < cases[k].sigs; n++)
             log_sig(db, (long long)n + 1, commands[n], &sigs);
-        test_file("replies", cases[k].replies);
-        test_file("reply", "---\nid: x/slug\ntools: [x]\n---\n" FOUR_SECTIONS("G.", "C"));
-        set_model(&e, "cat > /dev/null; echo called >> calls; n=$(wc -l < calls | tr -d ' '); "
-                      "if [ \"$(cut -c$n replies)\" = g ]; then cat reply; else echo NONE; fi");
+        e.fake->script = cases[k].replies;
+        e.fake->reply = "---\nid: x/slug\ntools: [x]\n---\n" FOUR_SECTIONS("G.", "C");
+        e.fake->answer = answer_script;
         memlog_open(&out);
         memlog_open(&err);
         author_write(&e.a, db, &sigs, cases[k].limit, &out.t, &err.t);
         const char *log = memlog_read(&err);
-        char *calls = test_slurp("calls");
-        int ncalls = 0;
-        for (const char *c = calls; c && *c; c++)
-            ncalls += *c == '\n';
+        int ncalls = (int)e.fake->calls;
         const char *last = log, *p;
         while ((p = strstr(last + 1, "vade: drafting ")) != NULL)
             last = p;
@@ -1128,7 +1117,6 @@ static void test_write_stops_after_strikes(void)
             strncmp(last, cases[k].progress, strlen(cases[k].progress)) != 0)
             test_fail(__FILE__, __LINE__, "case %zu: %d calls, stopped %d, log '%s'", k, ncalls,
                       stopped, log);
-        free(calls);
 
         /* A signature an entry lists costs no draft, so it says nothing is drafting. */
         if (k == ARRAY_LEN(cases) - 1) {
@@ -1192,7 +1180,7 @@ static void test_write_bad_draft_kinds(void)
     buf_reset(&err);
 
     /* A model that fails is not. */
-    set_model(&e, "exit 3");
+    e.fake->fail = "HTTP 401: invalid x-api-key";
     CHECK_INT(sig_run(&e, "tar::-t", "tar", "tar", "", &r, &err), -1);
     CHECK_INT(r.bad_draft, 0);
     author_result_free(&r);

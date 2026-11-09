@@ -265,6 +265,14 @@ static void test_kbset(void)
     view_free(&v);
     CHECK(view_get(&all, "git/merge-branch")->kb == &s.project);
     CHECK(view_get(&all, "git/nope") == NULL);
+
+    /* A view keeps its own copies, so a reload underneath it leaves every item readable. */
+    const struct view_item *it = view_get(&all, "git/rebase");
+    CHECK_INT(kb_reload(&s.global, &err), 0);
+    CHECK_INT(kb_reload(&s.project, &err), 0);
+    CHECK_STR(it->e->id, "git/rebase");
+    CHECK_STR(it->e->signatures.v[0], "git:rebase");
+    CHECK(it->kb == &s.global);
     view_free(&all);
     kbset_free(&s);
 

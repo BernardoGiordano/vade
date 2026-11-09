@@ -201,16 +201,14 @@ static char *session_end(const char *session, int agent, int *rc)
 static void test_session_end_bounds_bad_drafts(void)
 {
     const char *home = test_home_begin();
-    struct buf cfg = BUF_INIT, kbroot = BUF_INIT, err = BUF_INIT;
+    struct buf kbroot = BUF_INIT, err = BUF_INIT;
     int rc;
     buf_printf(&kbroot, "%s/kb", home);
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
     CHECK_INT(kb_git_init(kbroot.ptr, &err), 0);
-    chmod(test_file("model", "#!/bin/sh\ncat > /dev/null\necho called >> \"$VADE_HOME/calls\"\n"
-                             "echo NONE\n"),
-          0755);
-    buf_printf(&cfg, "model = \"exec:'%s/model'\"\n", home);
-    test_file("config.toml", cfg.ptr);
+    struct fake_model *model = test_model_begin();
+    model->reply = "NONE\n";
+    test_file("config.toml", "model = \"exec:fake\"\n");
     capture_into_log("jq .a", "s1");
     capture_into_log("rsync -a x y", "s1");
     capture_into_log("tshark -r c", "s1");
@@ -222,10 +220,7 @@ static void test_session_end_bounds_bad_drafts(void)
     CHECK(strstr(log, "vade: drafting 1 of 5  ") != NULL);
     CHECK(strstr(log, "vade: stopped after 3 bad drafts in a row") != NULL);
     free(log);
-    char *calls = test_slurp("calls");
-    CHECK_STR(calls, "called\ncalled\ncalled\n");
-    free(calls);
-    buf_free(&cfg);
+    CHECK_INT(model->calls, 3);
     buf_free(&kbroot);
     buf_free(&err);
     test_home_end();
@@ -234,6 +229,7 @@ static void test_session_end_bounds_bad_drafts(void)
 static void test_session_end(void)
 {
     const char *home = test_home_begin();
+    struct fake_model *model = test_model_begin();
     struct buf cfg = BUF_INIT, kbroot = BUF_INIT, err = BUF_INIT;
     int rc;
 
@@ -252,8 +248,7 @@ static void test_session_end(void)
 
     /* The fake claude records its arguments and replies with two entries, one broken. */
     test_file("reply", agent_reply);
-    test_file("model", "#!/bin/sh\ncat > /dev/null\ncat \"$VADE_HOME/model.reply\"\n");
-    test_file("model.reply", "NO VARIATION\n");
+    model->reply = "NO VARIATION\n";
     chmod(test_file("claude", "#!/bin/sh\n"
                               "printf '%s\\n' \"$@\" > \"$VADE_HOME/claude.argv\"\n"
                               "echo \"disable=$VADE_DISABLE\" >> \"$VADE_HOME/claude.argv\"\n"
@@ -288,14 +283,13 @@ static void test_session_end(void)
 
     /* Without the agent, vade write drafts what is left with the configured model. */
     buf_reset(&cfg);
-    buf_printf(&cfg, "claude = \"%s/claude\"\nmodel = \"exec:'%s/model'\"\n", home, home);
+    buf_printf(&cfg, "claude = \"%s/claude\"\nmodel = \"exec:fake\"\n", home);
     test_file("config.toml", cfg.ptr);
     unlink("claude.argv");
-    test_file("model.reply", "---\nid: rsync/mirror-tree\ntools: [rsync]\n---\n"
-                             "## Goal\nMirror a tree.\n\n## Commands\nrsync -a --delete <a> <b>\n\n"
-                             "## Why these flags\n`--delete` removes extras.\n\n"
-                             "## Gotchas\nA missing slash nests the tree.\n");
-    chmod("model", 0755);
+    model->reply = "---\nid: rsync/mirror-tree\ntools: [rsync]\n---\n"
+                   "## Goal\nMirror a tree.\n\n## Commands\nrsync -a --delete <a> <b>\n\n"
+                   "## Why these flags\n`--delete` removes extras.\n\n"
+                   "## Gotchas\nA missing slash nests the tree.\n";
     log = session_end("s1", 0, &rc);
     CHECK_INT(rc, 0);
     CHECK(strstr(log, "created    rsync/mirror-tree") != NULL);
@@ -308,7 +302,7 @@ static void test_session_end(void)
     setenv("VADE_DISABLE", "0", 1);
     test_file("claude", "#!/bin/sh\necho 'No conversation found; token "
                         "ghp_abcdefghijklmnopqrstuvwxyz0123456789' >&2\nexit 1\n");
-    test_file("model.reply", "garbage\n");
+    model->reply = "garbage\n";
     log = session_end("s2", 1, &rc);
     CHECK_INT(rc, -1);
     CHECK(strstr(log, "exited with status 1: No conversation found") != NULL);
@@ -320,7 +314,7 @@ static void test_session_end(void)
 
     /* NONE adds nothing; a missing binary is reported. */
     test_file("claude", "#!/bin/sh\necho NONE\n");
-    test_file("model.reply", "NO VARIATION\n");
+    model->reply = "NO VARIATION\n";
     capture_into_log("curl -sSf https://example.com", "s3");
     buf_reset(&cfg);
     buf_printf(&cfg, "claude = \"%s/claude\"\n", home);
@@ -386,12 +380,8 @@ static void test_session_end(void)
     test_home_end();
 }
 
-static const char model_script[] = "#!/bin/sh\n"
-                                   "cat > \"$VADE_HOME/prompt\"\n"
-                                   "echo called >> \"$VADE_HOME/model.calls\"\n"
-                                   "cat \"$VADE_HOME/model.reply\"\n";
-
-static void session_config(const char *home, const char *claude_reply)
+/* A fake claude that replies with claude_reply, and the in-memory model, fresh. */
+static struct fake_model *session_config(const char *home, const char *claude_reply)
 {
     struct buf cfg = BUF_INIT;
     test_file("reply", claude_reply);
@@ -399,10 +389,10 @@ static void session_config(const char *home, const char *claude_reply)
                               "printf '%s\\n' \"$@\" > \"$VADE_HOME/claude.argv\"\n"
                               "cat \"$VADE_HOME/reply\"\n"),
           0755);
-    chmod(test_file("model", model_script), 0755);
-    buf_printf(&cfg, "claude = \"%s/claude\"\nmodel = \"exec:'%s/model'\"\n", home, home);
+    buf_printf(&cfg, "claude = \"%s/claude\"\nmodel = \"exec:fake\"\n", home);
     test_file("config.toml", cfg.ptr);
     buf_free(&cfg);
+    return test_model_begin();
 }
 
 static void test_session_end_agent_decides(void)
@@ -410,9 +400,9 @@ static void test_session_end_agent_decides(void)
     const char *home = test_home_begin();
     int rc;
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
-    session_config(home, "NONE\n");
-    test_file("model.reply", "---\nid: pv/copy\ntools: [pv]\n---\n## Goal\nG\n## Commands\nC\n"
-                             "## Why these flags\nW\n## Gotchas\nX\n");
+    struct fake_model *model = session_config(home, "NONE\n");
+    model->reply = "---\nid: pv/copy\ntools: [pv]\n---\n## Goal\nG\n## Commands\nC\n"
+                   "## Why these flags\nW\n## Gotchas\nX\n";
 
     /* The model does not override an agent that declined. */
     capture_into_log("pv a", "s1");
@@ -421,15 +411,14 @@ static void test_session_end_agent_decides(void)
     CHECK(strstr(log, "declined   -                             pv") != NULL);
     CHECK(strstr(log, "created") == NULL);
     free(log);
-    CHECK(access("model.calls", F_OK) != 0);
+    CHECK_INT(model->calls, 0);
     CHECK(access("kb/pv/copy.md", F_OK) != 0);
 
     /* A reply vade cannot read is no decision, so the model still drafts. */
-    session_config(home, "I could not find that conversation.\n");
+    model = session_config(home, "I could not find that conversation.\n");
     capture_into_log("socat a b", "s2");
-    test_file("model.reply",
-              "---\nid: socat/relay\ntools: [socat]\n---\n## Goal\nG\n## Commands\nC\n"
-              "## Why these flags\nW\n## Gotchas\nX\n");
+    model->reply = "---\nid: socat/relay\ntools: [socat]\n---\n## Goal\nG\n## Commands\nC\n"
+                   "## Why these flags\nW\n## Gotchas\nX\n";
     log = session_end("s2", 1, &rc);
     CHECK_INT(rc, 0);
     CHECK(strstr(log, "no entries: I could not") != NULL);
@@ -438,9 +427,9 @@ static void test_session_end_agent_decides(void)
     free(log);
 
     /* A bad reply from the model reaches the log scrubbed. */
-    session_config(home, "I could not find that conversation.\n");
+    model = session_config(home, "I could not find that conversation.\n");
     capture_into_log("dig a", "s3");
-    test_file("model.reply", "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n");
+    model->reply = "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n";
     log = session_end("s3", 1, &rc);
     CHECK_INT(rc, -1);
     CHECK(strstr(log, "the model's reply is not an entry") != NULL);
@@ -488,10 +477,8 @@ static char *recipe_end(const char *home, const char *name, const char *extra, i
     char path[1024];
     buf_printf(&bin, "bin/%s", h->binary);
     chmod(test_file(bin.ptr, fake_agent), 0755);
-    chmod(test_file("model", model_script), 0755);
-    test_file("model.reply", pv_entry);
-    buf_printf(&cfg, "%s = \"%s/%s\"\nmodel = \"exec:'%s/model'\"\n%s", h->binary, home, bin.ptr,
-               home, extra);
+    test_model_begin()->reply = pv_entry;
+    buf_printf(&cfg, "%s = \"%s/%s\"\nmodel = \"exec:fake\"\n%s", h->binary, home, bin.ptr, extra);
     test_file("config.toml", cfg.ptr);
     capture_into_log("pv a", "s1");
     snprintf(path, sizeof path, "%s/session.log", home);
@@ -585,13 +572,14 @@ static void test_session_end_project(void)
     buf_printf(&kbroot, "%s/kb", home);
     CHECK_INT(kb_git_init(kbroot.ptr, &err), 0);
     buf_printf(&project, "%s/app", home);
-    session_config(home, "---\nid: deploy.sh/prod\ntools: [deploy.sh]\nscope: project\n"
-                         "signatures: [\"deploy.sh::--prod\"]\n---\n## Goal\nG\n## Commands\nC\n"
-                         "## Why these flags\nW\n## Gotchas\nX\n"
-                         "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
-                         "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
-                         "## Why these flags\nW\n## Gotchas\nX\n");
-    test_file("model.reply", "garbage\n");
+    struct fake_model *model = session_config(
+        home, "---\nid: deploy.sh/prod\ntools: [deploy.sh]\nscope: project\n"
+              "signatures: [\"deploy.sh::--prod\"]\n---\n## Goal\nG\n## Commands\nC\n"
+              "## Why these flags\nW\n## Gotchas\nX\n"
+              "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
+              "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
+              "## Why these flags\nW\n## Gotchas\nX\n");
+    model->reply = "garbage\n";
     capture_into_log("./deploy.sh --prod", "s1");
     capture_into_log("tar -cf a.tar a", "s1");
 
@@ -623,10 +611,10 @@ static void test_session_end_project(void)
     home = test_home_begin();
     test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\n");
     buf_printf(&project, "%s/app", home);
-    session_config(home, "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
-                         "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
-                         "## Why these flags\nW\n## Gotchas\nX\n");
-    test_file("model.reply", "garbage\n");
+    model = session_config(home, "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
+                                 "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
+                                 "## Why these flags\nW\n## Gotchas\nX\n");
+    model->reply = "garbage\n";
     capture_into_log("tar -cf a.tar a", "s1");
     snprintf(path, sizeof path, "%s/session.log", home);
     f = fopen(path, "w");

@@ -1039,10 +1039,7 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
         buf_puts(err, "no model is configured; set model in config.toml");
         rc = -1;
     } else if (near) {
-        char *id = xstrdup(near->e->id);
-        struct kb *kb = owner(a, near->kb);
-        rc = enrich(a, kb, id, c, r, err);
-        free(id);
+        rc = enrich(a, owner(a, near->kb), near->e->id, c, r, err);
     } else {
         rc = create(a, &v, c, r, err);
     }

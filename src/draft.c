@@ -6,6 +6,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+static model_complete_fn complete_exec, complete_api;
+
+static struct {
+    model_complete_fn *complete;
+    void *ctx;
+} intercept;
+
+void model_intercept(model_complete_fn *complete, void *ctx)
+{
+    intercept.complete = complete;
+    intercept.ctx = complete ? ctx : NULL;
+}
+
 int model_init(struct model *m, const struct config *c, struct buf *err)
 {
     memset(m, 0, sizeof *m);
@@ -38,6 +51,11 @@ int model_init(struct model *m, const struct config *c, struct buf *err)
     m->curl = xstrdup(c->curl);
     m->max_tokens = c->model_max_tokens;
     m->timeout = c->model_timeout > 3600 ? 3600 : (int)c->model_timeout;
+    m->complete = m->kind == MODEL_EXEC ? complete_exec : complete_api;
+    if (intercept.complete) {
+        m->complete = intercept.complete;
+        m->ctx = intercept.ctx;
+    }
     return 0;
 }
 
@@ -57,8 +75,9 @@ static void trim_end(struct buf *b)
         b->ptr[--b->len] = '\0';
 }
 
-static int run_exec(const struct model *m, const char *system, const char *user, struct buf *reply,
-                    struct buf *err)
+/* The exec: adapter. */
+static int complete_exec(const struct model *m, const char *system, const char *user,
+                         struct buf *reply, struct buf *err)
 {
     struct buf input = BUF_INIT, perr = BUF_INIT;
     const char *argv[] = {"/bin/sh", "-c", m->name, NULL};
@@ -173,12 +192,10 @@ static int run_curl(const struct model *m, const char *config, struct buf *body,
     return 0;
 }
 
-int model_complete(const struct model *m, const char *system, const char *user, struct buf *reply,
-                   struct buf *err)
+/* The anthropic: and openai: adapter, which differ only in the JSON they send and read. */
+static int complete_api(const struct model *m, const char *system, const char *user,
+                        struct buf *reply, struct buf *err)
 {
-    if (m->kind == MODEL_EXEC)
-        return run_exec(m, system, user, reply, err);
-
     const char *key = m->key_env ? getenv(m->key_env) : NULL;
     if (m->kind == MODEL_ANTHROPIC && (!key || !*key)) {
         buf_printf(err, "%s is not set; it holds the API key for %s", m->key_env, m->spec);
@@ -257,4 +274,10 @@ int model_complete(const struct model *m, const char *system, const char *user, 
         free(cols[k]);
     sqlite3_close(db);
     return rc;
+}
+
+int model_complete(const struct model *m, const char *system, const char *user, struct buf *reply,
+                   struct buf *err)
+{
+    return m->complete(m, system, user, reply, err);
 }

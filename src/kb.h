@@ -17,6 +17,10 @@
 
 #define KB_INDEX_HEADER "id\ttools\taliases\tsignatures"
 
+/*
+ * kb_reload, kb_reindex, kb_scan and kb_index_parse replace ents, so a pointer
+ * into them, such as kb_get's, does not survive any of them.
+ */
 struct kb {
     char *root;
     char *scope; /* "global", or the project name */
@@ -91,6 +95,11 @@ struct kbset {
     int has_project;
 };
 
+/*
+ * A view owns a copy of each entry's index fields, so it stays readable when a
+ * base reloads underneath it. An item's kb points at a base in the kbset, so a
+ * view must not outlive its kbset.
+ */
 struct view_item {
     const struct entry *e;
     const struct kb *kb;
@@ -99,7 +108,7 @@ struct view_item {
 struct view {
     struct view_item *v;
     size_t n;
-    size_t cap;
+    struct entry *ents; /* the copies the items point at */
 };
 
 /* Load the global base and, when cwd is inside one, the project base. */

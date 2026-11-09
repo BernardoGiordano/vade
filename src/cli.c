@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -52,8 +53,8 @@
 #define STR_(x) #x
 #define STR(x)  STR_(x)
 
-/* Print the usage of the command named name, NULL for the query. Returns 2, its exit status. */
-static int usage(const char *name, struct term *t);
+/* Print c's usage. Returns 2, its exit status. */
+static int usage(const struct cli_command *c, struct term *t);
 
 static const char kb_readme[] =
     "# vade knowledge base\n"
@@ -71,6 +72,24 @@ static int parse_count(const char *s, size_t *out)
         return -1;
     *out = (size_t)n;
     return 0;
+}
+
+/* Read the count option name took into *out, which keeps its default when the option is absent. */
+static int count_opt(const struct cli_args *a, const char *name, size_t *out, struct term *err)
+{
+    const char *v = cli_opt(a, name);
+    if (v && parse_count(v, out) != 0) {
+        term_say(err, "%s needs a positive number", name);
+        return -1;
+    }
+    return 0;
+}
+
+/* The words after the options, one space between each. */
+static void join_words(const struct cli_args *a, struct buf *out)
+{
+    for (int k = 0; k < a->n; k++)
+        buf_printf(out, "%s%s", k ? " " : "", a->words[k]);
 }
 
 /* vade new ----------------------------------------------------------------- */
@@ -115,25 +134,16 @@ static void queue_table(const struct worth_list *rows, size_t limit, struct term
     term_table_free(&tb);
 }
 
-static int cmd_new(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_new(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
     struct worth_list rows = {NULL, 0, 0};
     long long captured = 0;
     size_t limit = QUEUE_SHOWN;
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--all") == 0) {
-            limit = 0;
-        } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-            if (parse_count(argv[++i], &limit) != 0) {
-                term_say(err, "-n needs a positive number");
-                return 2;
-            }
-        } else {
-            term_say(err, "unknown argument '%s'", argv[i]);
-            return 2;
-        }
-    }
+    if (count_opt(args, "-n", &limit, err) != 0)
+        return 2;
+    if (cli_opt(args, "--all"))
+        limit = 0;
 
     struct buf e = BUF_INIT;
     struct kbset kbs;
@@ -170,12 +180,10 @@ static int cmd_new(int argc, char *const argv[], FILE *in, struct term *out, str
 
 /* vade capture, vade sig --------------------------------------------------- */
 
-static int cmd_capture(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_capture(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    (void)argv;
+    (void)args;
     (void)out;
-    if (argc != 2)
-        return usage("capture", err);
     struct buf input = BUF_INIT, e = BUF_INIT;
     struct capture c;
     sqlite3 *db = NULL;
@@ -197,22 +205,12 @@ static int cmd_capture(int argc, char *const argv[], FILE *in, struct term *out,
     return rc;
 }
 
-static void join_args(int argc, char *const argv[], int from, struct buf *out)
-{
-    for (int i = from; i < argc; i++) {
-        if (i > from)
-            buf_putc(out, ' ');
-        buf_puts(out, argv[i]);
-    }
-}
-
-static int cmd_sig(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_sig(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    if (argc < 3)
-        return usage("sig", err);
+    (void)err;
     struct buf cmd = BUF_INIT;
-    join_args(argc, argv, 2, &cmd);
+    join_words(args, &cmd);
     struct analysis a;
     analyze(cmd.ptr, &a);
     if (a.dropped) {
@@ -487,21 +485,11 @@ done:
     return rc;
 }
 
-static int cmd_init(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_init(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    int project = 0;
-    const char *url = NULL;
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--project") == 0) {
-            project = 1;
-        } else if (argv[i][0] != '-' && !url) {
-            url = argv[i];
-        } else {
-            term_say(err, "unexpected argument '%s'", argv[i]);
-            return 2;
-        }
-    }
+    int project = cli_opt(args, "--project") != NULL;
+    const char *url = args->n ? args->words[0] : NULL;
     if (project && url) {
         term_say(err, "a project knowledge base lives in the project's own repository, so "
                       "--project takes no URL");
@@ -544,12 +532,10 @@ static int reindex_one(struct kb *kb, struct term *out, struct term *err)
     return rc;
 }
 
-static int cmd_index(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_index(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    (void)argv;
+    (void)args;
     (void)in;
-    if (argc != 2)
-        return usage("index", err);
     struct ctx c;
     int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
     if (rc == 0 && c.kbs.has_project && reindex_one(&c.kbs.project, out, err) != 0)
@@ -632,15 +618,15 @@ static int list_hits(const struct lookup *l, const char *query, FILE *in, struct
     return -1;
 }
 
-static int cmd_query(int argc, char *const argv[], int from, enum show how, FILE *in,
-                     struct term *out, struct term *err)
+static int cmd_query(const struct cli_args *args, enum show how, FILE *in, struct term *out,
+                     struct term *err)
 {
     struct buf q = BUF_INIT;
     struct ctx c;
-    join_args(argc, argv, from, &q);
+    join_words(args, &q);
     if (q.len == 0) {
         buf_free(&q);
-        return usage(from > 1 ? argv[1] : NULL, err);
+        return usage(args->cmd, err);
     }
     int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
     if (rc == 0) {
@@ -685,22 +671,20 @@ static int cmd_query(int argc, char *const argv[], int from, enum show how, FILE
     return rc;
 }
 
-static int cmd_lookup(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+/* vade <query>, and vade -- <query>, where everything after -- is the query. */
+static int cmd_lookup(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    return cmd_query(argc, argv, 1, SHOW_CARD, in, out, err);
+    return cmd_query(args, SHOW_CARD, in, out, err);
 }
 
-/* vade -- <query>: everything after -- is the query. */
-static int cmd_literal(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_full(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    return cmd_query(argc, argv, 2, SHOW_CARD, in, out, err);
+    return cmd_query(args, SHOW_FULL, in, out, err);
 }
 
-/* vade --full or --raw, then a query, with a -- of its own allowed before it. */
-static int cmd_whole(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_raw(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    int from = argc > 2 && strcmp(argv[2], "--") == 0 ? 3 : 2;
-    return cmd_query(argc, argv, from, argv[1][2] == 'f' ? SHOW_FULL : SHOW_RAW, in, out, err);
+    return cmd_query(args, SHOW_RAW, in, out, err);
 }
 
 /* vade list ---------------------------------------------------------------- */
@@ -732,12 +716,10 @@ static void list_table(const struct view *v, struct term *out)
     term_table_free(&tb);
 }
 
-static int cmd_list(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_list(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    if (argc > 3 || (argc == 3 && argv[2][0] == '-'))
-        return usage("list", err);
-    const char *tool = argc == 3 ? argv[2] : NULL;
+    const char *tool = args->n ? args->words[0] : NULL;
     struct ctx c;
     int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
     if (rc == 0) {
@@ -811,19 +793,15 @@ static int why_one(struct ctx *c, struct kb *target, sqlite3 *db, const struct i
     return rc;
 }
 
-static int cmd_why(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_why(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    int from = 2, project = 0;
-    if (from < argc && strcmp(argv[from], "--project") == 0) {
-        project = 1;
-        from++;
-    }
+    int project = cli_opt(args, "--project") != NULL;
     struct buf cmd = BUF_INIT;
-    join_args(argc, argv, from, &cmd);
+    join_words(args, &cmd);
     if (cmd.len == 0) {
         buf_free(&cmd);
-        return usage("why", err);
+        return usage(args->cmd, err);
     }
 
     struct analysis an;
@@ -868,13 +846,13 @@ static int cmd_why(int argc, char *const argv[], FILE *in, struct term *out, str
 /* vade write --------------------------------------------------------------- */
 
 /* The run a dry run stands for, and how far it goes. */
-static void dry_run_hint(int argc, char *const argv[], size_t want, struct term *out)
+static void dry_run_hint(const struct cli_args *a, size_t want, struct term *out)
 {
     struct buf cmd = BUF_INIT, what = BUF_INIT;
     buf_puts(&cmd, "vade");
-    for (int i = 1; i < argc; i++)
-        if (strcmp(argv[i], "--dry-run") != 0)
-            buf_printf(&cmd, " %s", argv[i]);
+    for (int i = 1; i < a->argc; i++)
+        if (strcmp(a->argv[i], "--dry-run") != 0)
+            buf_printf(&cmd, " %s", a->argv[i]);
     if (want)
         buf_printf(&what, "drafts in this order until %zu %s stored", want,
                    want == 1 ? "is" : "are");
@@ -886,43 +864,23 @@ static void dry_run_hint(int argc, char *const argv[], size_t want, struct term 
     buf_free(&what);
 }
 
-static int cmd_write(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_write(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    struct strlist sigs = STRLIST_INIT;
-    const char *session = NULL;
+    const char *session = cli_opt(args, "--session");
     size_t limit = 1;
-    int project = 0, all = 0, dry = 0;
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--all") == 0) {
-            all = 1;
-        } else if (strcmp(argv[i], "--dry-run") == 0) {
-            dry = 1;
-        } else if (strcmp(argv[i], "--project") == 0) {
-            project = 1;
-        } else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
-            session = argv[++i];
-        } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-            if (parse_count(argv[++i], &limit) != 0) {
-                term_say(err, "-n needs a positive number");
-                strlist_free(&sigs);
-                return 2;
-            }
-        } else if (argv[i][0] != '-') {
-            strlist_add(&sigs, argv[i]);
-        } else {
-            term_say(err, "unknown argument '%s'", argv[i]);
-            strlist_free(&sigs);
-            return 2;
-        }
-    }
-    if (dry && sigs.n) {
+    int project = cli_opt(args, "--project") != NULL, dry = cli_opt(args, "--dry-run") != NULL;
+    if (count_opt(args, "-n", &limit, err) != 0)
+        return 2;
+    if (dry && args->n) {
         term_say(err, "--dry-run shows what the queue would draft; name no signatures");
-        strlist_free(&sigs);
         return 2;
     }
-    if (all || (session && limit == 1))
+    if (cli_opt(args, "--all") || (session && limit == 1))
         limit = 0;
+    struct strlist sigs = STRLIST_INIT;
+    for (int k = 0; k < args->n; k++)
+        strlist_add(&sigs, args->words[k]);
 
     struct ctx c;
     struct kb *target = NULL;
@@ -961,7 +919,7 @@ static int cmd_write(int argc, char *const argv[], FILE *in, struct term *out, s
 
     if (rc == 0 && dry && sigs.n > 0) {
         queue_table(&queue, want, out);
-        dry_run_hint(argc, argv, want, out);
+        dry_run_hint(args, want, out);
     } else if (rc == 0 && sigs.n > 0) {
         struct author a;
         ctx_author(&c, target, &a);
@@ -978,20 +936,10 @@ static int cmd_write(int argc, char *const argv[], FILE *in, struct term *out, s
 
 /* vade add ----------------------------------------------------------------- */
 
-static int cmd_add(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_add(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    const char *file = NULL;
-    int project = 0;
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--project") == 0) {
-            project = 1;
-        } else if (!file && (argv[i][0] != '-' || strcmp(argv[i], "-") == 0)) {
-            file = argv[i];
-        } else {
-            term_say(err, "unexpected argument '%s'", argv[i]);
-            return 2;
-        }
-    }
+    const char *file = args->n ? args->words[0] : NULL;
+    int project = cli_opt(args, "--project") != NULL;
 
     struct buf text = BUF_INIT, e = BUF_INIT;
     int rc;
@@ -1129,15 +1077,13 @@ static int edit_loop(struct ctx *c, const struct kb *kb, const char *id, const c
     return rc;
 }
 
-static int cmd_edit(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_edit(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    if (argc != 3 || argv[2][0] == '-')
-        return usage("edit", err);
     struct ctx c;
     struct view v;
     struct buf path = BUF_INIT, before = BUF_INIT, dir = BUF_INIT, file = BUF_INIT;
     const struct view_item *it = NULL;
-    const char *id = argv[2];
+    const char *id = args->words[0];
     int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
     memset(&v, 0, sizeof v);
     if (rc == 0) {
@@ -1197,17 +1143,9 @@ static void not_queued(const struct view *v, sqlite3 *db, const char *sig, struc
     buf_free(&e);
 }
 
-static int cmd_skip(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_skip(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    if (argc < 3)
-        return usage("skip", err);
-    for (int i = 2; i < argc; i++) {
-        if (argv[i][0] == '-') {
-            term_say(err, "unknown argument '%s'", argv[i]);
-            return 2;
-        }
-    }
     struct buf e = BUF_INIT;
     struct kbset kbs;
     struct view v;
@@ -1227,12 +1165,13 @@ static int cmd_skip(int argc, char *const argv[], FILE *in, struct term *out, st
     if (rc != 0)
         term_say(err, "%s", buf_str(&e));
     int missed = 0;
-    for (int i = 2; rc == 0 && i < argc; i++) {
-        if (!strlist_has(&queued, argv[i])) {
-            not_queued(&v, db, argv[i], err);
+    for (int k = 0; rc == 0 && k < args->n; k++) {
+        const char *sig = args->words[k];
+        if (!strlist_has(&queued, sig)) {
+            not_queued(&v, db, sig, err);
             missed = 1;
-        } else if (logdb_decline(db, argv[i], now_ms(), &e) == 0) {
-            term_status(out, TONE_PLAIN, TERM_WORD, "skipped", "%s", argv[i]);
+        } else if (logdb_decline(db, sig, now_ms(), &e) == 0) {
+            term_status(out, TONE_PLAIN, TERM_WORD, "skipped", "%s", sig);
         } else {
             term_say(err, "%s", e.ptr);
             rc = -1;
@@ -1275,12 +1214,10 @@ static int digest_deliver(const char *file, const char *text, struct term *err)
     return rc;
 }
 
-static int cmd_digest(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_digest(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    int once = argc == 3 && strcmp(argv[2], "--once") == 0;
-    if (argc > 2 && !once)
-        return usage("digest", err);
+    int once = cli_opt(args, "--once") != NULL;
     if (once && disabled())
         return 0;
 
@@ -1369,17 +1306,11 @@ static int quiz_ask_grade(sqlite3 *db, const char *id, FILE *in, struct term *ou
     return 0;
 }
 
-static int cmd_quiz(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_quiz(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     size_t limit = QUIZ_COUNT;
-    if (argc == 4 && strcmp(argv[2], "-n") == 0) {
-        if (parse_count(argv[3], &limit) != 0) {
-            term_say(err, "-n needs a positive number");
-            return 2;
-        }
-    } else if (argc != 2) {
-        return usage("quiz", err);
-    }
+    if (count_opt(args, "-n", &limit, err) != 0)
+        return 2;
 
     struct ctx c;
     struct view v;
@@ -1471,12 +1402,10 @@ static void sync_report(const struct sync_result *r, const char *root, int ok, s
                   root);
 }
 
-static int cmd_sync(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_sync(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    (void)argv;
+    (void)args;
     (void)in;
-    if (argc != 2)
-        return usage("sync", err);
     struct ctx c;
     struct kb *target = NULL;
     int rc = ctx_open(&c, err) == 0 && (target = ctx_target(&c, 0, err)) != NULL ? 0 : 1;
@@ -1660,21 +1589,14 @@ static int redact_kb(struct ctx *c, struct kb *kb, const struct strlist *values,
     return rc;
 }
 
-static int cmd_redact(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_redact(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    int with_value = 0;
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--value") == 0 && !with_value) {
-            with_value = 1;
-        } else if (argv[i][0] != '-') {
-            term_say(err,
-                     "give values on stdin with --value, never as arguments, which your "
-                     "shell's history keeps. Remove this line from that history, then run vade "
-                     "redact --value and type the value there; that takes it out of log.db too.");
-            return 2;
-        } else {
-            return usage("redact", err);
-        }
+    int with_value = cli_opt(args, "--value") != NULL;
+    if (args->n) {
+        term_say(err, "give values on stdin with --value, never as arguments, which your "
+                      "shell's history keeps. Remove this line from that history, then run vade "
+                      "redact --value and type the value there; that takes it out of log.db too.");
+        return 2;
     }
     struct strlist values = STRLIST_INIT;
     if (with_value && read_values(in, err, &values) != 0) {
@@ -1827,55 +1749,48 @@ static int hook_wrap_work(const char *session, const char *cwd)
  * model on exit 2, and a shell prompt must never stall or complain. It hands
  * its input to a worker, which is vade again under CLI_HOOK_WORKER.
  */
-static int cmd_hook(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_hook(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)out;
-    const char *adapter = argc > 2 ? argv[2] : "";
+    const char *adapter = args->words[0];
     const struct harness *h = harness_named(adapter);
     int shell = strcmp(adapter, "shell") == 0, wrap = strcmp(adapter, "wrap") == 0;
     int contract = strcmp(adapter, "contract") == 0;
-    int agent = 1, has_exit = 0, code = 0, bad = !h && !shell && !wrap && !contract;
-    const char *cwd = NULL, *session = NULL;
-    for (int i = 3; i < argc && !bad; i++) {
+    int agent = !cli_opt(args, "--no-agent"), code = 0;
+    const char *exit_code = cli_opt(args, "--exit-code"), *cwd = cli_opt(args, "--cwd"),
+               *session = cli_opt(args, "--session");
+
+    /* Each option belongs to the adapters its usage form names. */
+    int bad = (!h && !shell && !wrap && !contract) || (!h && !agent) || (!shell && exit_code) ||
+              (!shell && !wrap && (cwd || session)) ||
+              (wrap && (!session || !harness_valid_session(session)));
+    if (exit_code) {
         char *end;
-        if (h && strcmp(argv[i], "--no-agent") == 0) {
-            agent = 0;
-        } else if (shell && strcmp(argv[i], "--exit-code") == 0 && i + 1 < argc) {
-            long v = strtol(argv[++i], &end, 10);
-            bad = *end || end == argv[i] || v < 0 || v > INT_MAX;
-            has_exit = 1;
-            code = (int)v;
-        } else if ((shell || wrap) && strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
-            cwd = argv[++i];
-        } else if ((shell || wrap) && strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
-            session = argv[++i];
-        } else {
-            bad = 1;
-        }
+        long v = strtol(exit_code, &end, 10);
+        bad |= *end || end == exit_code || v < 0 || v > INT_MAX;
+        code = (int)v;
     }
-    if (wrap && (!session || !harness_valid_session(session)))
-        bad = 1;
     if (bad) {
-        usage("hook", err);
+        usage(args->cmd, err);
         log_error("vade hook", "unknown adapter or argument");
         return 0;
     }
 
     struct buf input = BUF_INIT, e = BUF_INIT;
     int rc = 0;
-    if (strcmp(argv[1], CLI_HOOK_WORKER) == 0) {
-        rc = proc_worker_begin(argv, HOOK_MAX_INPUT, &input, &e);
+    if (strcmp(args->cmd->name, CLI_HOOK_WORKER) == 0) {
+        rc = proc_worker_begin(args->argv, HOOK_MAX_INPUT, &input, &e);
         if (rc != 0)
             log_error("vade hook", buf_str(&e));
         else
             rc = h || contract ? hook_payload_work(h, input.ptr, agent)
                  : wrap        ? hook_wrap_work(session, cwd)
-                               : hook_shell_work(input.ptr, cwd, session, has_exit, code);
+                               : hook_shell_work(input.ptr, cwd, session, exit_code != NULL, code);
     } else if (read_all(in, HOOK_MAX_INPUT, &input) != 0) {
         log_error("vade hook", "input unreadable or over 16 MiB");
     } else if (!disabled()) {
-        const char **worker = xreallocarray(NULL, (size_t)argc + 1, sizeof *worker);
-        memcpy(worker, argv, ((size_t)argc + 1) * sizeof *worker);
+        const char **worker = xreallocarray(NULL, (size_t)args->argc + 1, sizeof *worker);
+        memcpy(worker, args->argv, ((size_t)args->argc + 1) * sizeof *worker);
         worker[1] = CLI_HOOK_WORKER;
         if (proc_detach(worker, input.ptr, input.len, &e) != 0)
             log_error("vade hook", buf_str(&e));
@@ -1946,23 +1861,13 @@ static void wrap_end(const char *vade, const char *agent, const char *session, s
 }
 
 /* Exits with the agent's own status, so a script around it sees no difference. */
-static int cmd_wrap(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_wrap(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    const char *agent = NULL;
-    int from = 2;
-    for (; from < argc && argv[from][0] == '-'; from++) {
-        if (strcmp(argv[from], "--") == 0) {
-            from++;
-            break;
-        }
-        if (strcmp(argv[from], "--agent") != 0 || ++from >= argc)
-            return usage("wrap", err);
-        agent = argv[from];
-    }
-    if (from >= argc || (agent && !*agent))
-        return usage("wrap", err);
-    const char *program = argv[from];
+    const char *agent = cli_opt(args, "--agent");
+    if (agent && !*agent)
+        return usage(args->cmd, err);
+    const char *program = args->words[0];
     if (!agent)
         agent = sig_basename(program);
 
@@ -1980,7 +1885,7 @@ static int cmd_wrap(int argc, char *const argv[], FILE *in, struct term *out, st
 
     struct buf self = BUF_INIT, shim = BUF_INIT, session = BUF_INIT, e = BUF_INIT;
     int status = 1;
-    self_path(argv[0], &self);
+    self_path(args->argv[0], &self);
     if (shim_path(self.ptr, &shim) != 0) {
         term_say(err, "no vade-sh beside %s or on PATH, so nothing would capture %s", self.ptr,
                  agent);
@@ -1988,7 +1893,7 @@ static int cmd_wrap(int argc, char *const argv[], FILE *in, struct term *out, st
         buf_printf(&session, "wrap-%lld-%ld", now_ms(), (long)getpid());
         fflush(out->f);
         fflush(err->f);
-        if (shim_wrap(shim.ptr, agent, session.ptr, (const char *const *)(argv + from), &status,
+        if (shim_wrap(shim.ptr, agent, session.ptr, (const char *const *)args->words, &status,
                       &e) != 0) {
             term_say(err, "%s", e.ptr);
             status = 127;
@@ -2005,17 +1910,14 @@ static int cmd_wrap(int argc, char *const argv[], FILE *in, struct term *out, st
 
 /* vade shell-init, vade setup, vade mcp --------------------------------------- */
 
-static int cmd_shell_init(int argc, char *const argv[], FILE *in, struct term *out,
-                          struct term *err)
+static int cmd_shell_init(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    if (argc != 3)
-        return usage("shell-init", err);
     struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
     struct config cfg;
     memset(&cfg, 0, sizeof cfg);
-    self_path(argv[0], &self);
-    int rc = install_shell_init(argv[2], self.ptr, &text);
+    self_path(args->argv[0], &self);
+    int rc = install_shell_init(args->words[0], self.ptr, &text);
 
     /* A broken config.toml must not stop a shell from starting up. */
     if (rc == 0 && config_load(&cfg, &e) == 0 && cfg.digest_shell)
@@ -2024,7 +1926,7 @@ static int cmd_shell_init(int argc, char *const argv[], FILE *in, struct term *o
     if (rc == 0)
         term_raw(out, text.ptr);
     else
-        term_say(err, "no snippet for '%s'; use zsh or bash", argv[2]);
+        term_say(err, "no snippet for '%s'; use zsh or bash", args->words[0]);
     buf_free(&self);
     buf_free(&text);
     buf_free(&e);
@@ -2078,28 +1980,16 @@ static int setup_harness(const struct harness *h, const char *self, int yes, FIL
     return rc;
 }
 
-static int cmd_setup(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_setup(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    const struct harness *h = NULL;
-    int json = 0, print = 0, yes = 0, bad = 0;
-    for (int i = 2; i < argc && !bad; i++) {
-        int *flag = strcmp(argv[i], "--json") == 0    ? &json
-                    : strcmp(argv[i], "--print") == 0 ? &print
-                    : strcmp(argv[i], "--yes") == 0   ? &yes
-                                                      : NULL;
-        if (flag) {
-            bad = *flag;
-            *flag = 1;
-        } else {
-            h = harness_named(argv[i]);
-            bad = !h;
-        }
-    }
-    if (bad || !h || json + print + yes > 1)
-        return usage("setup", err);
+    const struct harness *h = harness_named(args->words[0]);
+    int json = cli_opt(args, "--json") != NULL, print = cli_opt(args, "--print") != NULL;
+    int yes = cli_opt(args, "--yes") != NULL;
+    if (!h || json + print + yes > 1)
+        return usage(args->cmd, err);
     struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
     int rc = 0;
-    self_path(argv[0], &self);
+    self_path(args->argv[0], &self);
     if (!json && !print) {
         rc = setup_harness(h, self.ptr, yes, in, out, err);
     } else {
@@ -2136,13 +2026,12 @@ static void checkup_close(struct checkup *k)
     buf_free(&k->self);
 }
 
-static int cmd_doctor(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_doctor(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    if (argc != 2)
-        return usage("doctor", err);
+    (void)err;
     struct checkup k;
-    checkup_open(&k, argv[0]);
+    checkup_open(&k, args->argv[0]);
     enum doctor_level lv = doctor_run(&k.env, out);
     checkup_close(&k);
     return lv == DOCTOR_FAIL ? 1 : 0;
@@ -2158,17 +2047,10 @@ static int cmd_status(char *const argv[], struct term *out)
     return 0;
 }
 
-static int cmd_mcp(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_mcp(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    const char *project = NULL;
+    const char *project = cli_opt(args, "--project");
     char cwd[PATH_MAX];
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--project") == 0 && i + 1 < argc && !project) {
-            project = argv[++i];
-        } else {
-            return usage("mcp", err);
-        }
-    }
 
     /* Claude Code names the project in the server's environment. */
     const char *env = getenv("CLAUDE_PROJECT_DIR");
@@ -2309,12 +2191,20 @@ static int word_captured(const char *w, int nth, int bare)
 }
 
 static int word_help(const char *w, int nth, int bare);
+static int helps(const char *w);
 
-static int cmd_help(int argc, char *const argv[], FILE *in, struct term *out, struct term *err);
-static int cmd_version(int argc, char *const argv[], FILE *in, struct term *out, struct term *err);
-static int cmd_completion(int argc, char *const argv[], FILE *in, struct term *out,
+static int cmd_help(const struct cli_args *args, FILE *in, struct term *out, struct term *err);
+static int cmd_version(const struct cli_args *args, FILE *in, struct term *out, struct term *err);
+static int cmd_completion(const struct cli_args *args, FILE *in, struct term *out,
                           struct term *err);
-static int cmd_complete(int argc, char *const argv[], FILE *in, struct term *out, struct term *err);
+static int cmd_complete(const struct cli_args *args, FILE *in, struct term *out, struct term *err);
+
+/* vade hook's options, which its detached worker reads as well. */
+#define HOOK_FLAGS                                                                                 \
+    {{"--no-agent", NULL, "skip the agent's own run at session end"},                              \
+     {"--exit-code", "N", "the status the line exited with"},                                      \
+     {"--cwd", "DIR", "the directory it ran in"},                                                  \
+     {"--session", "ID", "the shell session it ran in, or the vade wrap that ended"}}
 
 /* In the order vade help lists them. */
 static const struct cli_command commands[] = {
@@ -2322,6 +2212,9 @@ static const struct cli_command commands[] = {
         .group = CLI_LOOKUP,
         .usage = "<query>",
         .summary = "the entry for a command, signature, id or phrase",
+        .read = CLI_TEXT,
+        .least = 1,
+        .most = CLI_MANY,
         .run = cmd_lookup,
     },
     {
@@ -2329,22 +2222,29 @@ static const struct cli_command commands[] = {
         .group = CLI_LOOKUP,
         .usage = "--full <query>",
         .summary = "every section of the entry",
+        .read = CLI_TEXT,
+        .least = 1,
+        .most = CLI_MANY,
         .dynamic = "ids",
-        .run = cmd_whole,
+        .run = cmd_full,
     },
     {
         .name = "--raw",
         .group = CLI_LOOKUP,
         .usage = "--raw <query>",
         .summary = "the entry's file as it is",
+        .read = CLI_TEXT,
+        .least = 1,
+        .most = CLI_MANY,
         .dynamic = "ids",
-        .run = cmd_whole,
+        .run = cmd_raw,
     },
     {
         .name = "list",
         .group = CLI_LOOKUP,
         .usage = "list [<tool>]",
         .summary = "the entries, or those that involve a tool",
+        .most = 1,
         .dynamic = "tools",
         .fits = word_tool,
         .run = cmd_list,
@@ -2355,6 +2255,9 @@ static const struct cli_command commands[] = {
         .usage = "why [--project] '<command>'",
         .summary = "what a command's flags do, drafting what is missing",
         .flags = {{"--project", NULL, "draft into the project knowledge base"}},
+        .read = CLI_TEXT,
+        .least = 1,
+        .most = CLI_MANY,
         .fits = word_command,
         .run = cmd_why,
     },
@@ -2391,8 +2294,11 @@ static const struct cli_command commands[] = {
         .group = CLI_LOOKUP,
         .usage = "-- <query>",
         .summary = "look up a query that is also a command name",
+        .read = CLI_RAW,
+        .least = 1,
+        .most = CLI_MANY,
         .dynamic = "ids",
-        .run = cmd_literal,
+        .run = cmd_lookup,
     },
 
     {
@@ -2401,6 +2307,7 @@ static const struct cli_command commands[] = {
         .usage = "init [<git-url>]\ninit --project",
         .summary = "start $VADE_HOME/kb, or clone yours",
         .flags = {{"--project", NULL, "start one in .vade/kb for the current project"}},
+        .most = 1,
         .fits = word_url,
         .run = cmd_init,
     },
@@ -2414,6 +2321,7 @@ static const struct cli_command commands[] = {
                   {"--session", "ID", "draft for what one agent session ran"},
                   {"--project", NULL, "store drafts in the project knowledge base"},
                   {"--dry-run", NULL, "show what the queue would draft, and call no model"}},
+        .most = CLI_MANY,
         .dynamic = "sigs",
         .fits = word_signature,
         .run = cmd_write,
@@ -2424,6 +2332,7 @@ static const struct cli_command commands[] = {
         .usage = "add [--project] [<file>]",
         .summary = "store an entry written elsewhere, from a file or stdin",
         .flags = {{"--project", NULL, "store it in the project knowledge base"}},
+        .most = 1,
         .fits = word_file,
         .run = cmd_add,
     },
@@ -2432,6 +2341,8 @@ static const struct cli_command commands[] = {
         .group = CLI_BUILD,
         .usage = "edit <id>",
         .summary = "change an entry in $EDITOR, stored once it validates",
+        .least = 1,
+        .most = 1,
         .dynamic = "ids",
         .fits = word_id,
         .run = cmd_edit,
@@ -2441,6 +2352,8 @@ static const struct cli_command commands[] = {
         .group = CLI_BUILD,
         .usage = "skip <signature>...",
         .summary = "take signatures off the write queue",
+        .least = 1,
+        .most = CLI_MANY,
         .dynamic = "sigs",
         .fits = word_captured,
         .run = cmd_skip,
@@ -2467,6 +2380,7 @@ static const struct cli_command commands[] = {
         .usage = "redact [--value]",
         .summary = "rescrub log.db, logs and entries with today's rules",
         .flags = {{"--value", NULL, "also remove values read on stdin"}},
+        .most = CLI_MANY,
         .fits = word_any,
         .run = cmd_redact,
     },
@@ -2479,6 +2393,8 @@ static const struct cli_command commands[] = {
         .flags = {{"--yes", NULL, "change the settings without asking"},
                   {"--print", NULL, "show how to set it up by hand"},
                   {"--json", NULL, "print the hooks alone"}},
+        .least = 1,
+        .most = 1,
         .dynamic = "harnesses",
         .fits = word_one,
         .run = cmd_setup,
@@ -2490,6 +2406,9 @@ static const struct cli_command commands[] = {
         .summary = "start an agent that has no hooks, and write entries when it exits",
         .flags = {{"--agent", "NAME",
                    "the name to log its commands under (default the program's)"}},
+        .read = CLI_TEXT,
+        .least = 1,
+        .most = CLI_MANY,
         .fits = word_program,
         .run = cmd_wrap,
     },
@@ -2498,6 +2417,8 @@ static const struct cli_command commands[] = {
         .group = CLI_SETUP,
         .usage = "shell-init zsh|bash",
         .summary = "print the snippet that logs the commands you type",
+        .least = 1,
+        .most = 1,
         .words = "zsh bash",
         .fits = word_one,
         .run = cmd_shell_init,
@@ -2507,6 +2428,8 @@ static const struct cli_command commands[] = {
         .group = CLI_SETUP,
         .usage = "completion zsh|bash",
         .summary = "print the snippet that completes vade's commands",
+        .least = 1,
+        .most = 1,
         .words = "zsh bash",
         .fits = word_one,
         .run = cmd_completion,
@@ -2524,6 +2447,9 @@ static const struct cli_command commands[] = {
         .group = CLI_SETUP,
         .usage = "sig '<command>'",
         .summary = "show how vade redacts and signs a command line",
+        .read = CLI_TEXT,
+        .least = 1,
+        .most = CLI_MANY,
         .fits = word_command,
         .run = cmd_sig,
     },
@@ -2534,8 +2460,10 @@ static const struct cli_command commands[] = {
         .usage = "help [<command>]\nhelp --all",
         .summary = "list the commands, or one command's options",
         .flags = {{"--all", NULL, "list plumbing too"}},
+        .most = 1,
         .dynamic = "commands",
         .fits = word_help,
+        .dashed = helps,
         .run = cmd_help,
     },
     {
@@ -2564,10 +2492,10 @@ static const struct cli_command commands[] = {
                  "hook shell [--exit-code N] [--cwd DIR] [--session ID]\n"
                  "hook wrap --session ID [--cwd DIR]",
         .summary = "handle an agent's or a shell's hook, read on stdin",
-        .flags = {{"--no-agent", NULL, "skip the agent's own run at session end"},
-                  {"--exit-code", "N", "the status the line exited with"},
-                  {"--cwd", "DIR", "the directory it ran in"},
-                  {"--session", "ID", "the shell session it ran in, or the vade wrap that ended"}},
+        .flags = HOOK_FLAGS,
+        .least = 1,
+        .most = 1,
+        .exits_zero = 1,
         .words = "shell wrap contract",
         .dynamic = "harnesses",
         .fits = word_one,
@@ -2583,8 +2511,18 @@ static const struct cli_command commands[] = {
         .run = cmd_mcp,
     },
 
-    {.name = "__complete", .group = CLI_HIDDEN, .run = cmd_complete},
-    {.name = CLI_HOOK_WORKER, .group = CLI_HIDDEN, .run = cmd_hook},
+    {.name = "__complete",
+     .group = CLI_HIDDEN,
+     .read = CLI_RAW,
+     .most = CLI_MANY,
+     .run = cmd_complete},
+    {.name = CLI_HOOK_WORKER,
+     .group = CLI_HIDDEN,
+     .flags = HOOK_FLAGS,
+     .least = 1,
+     .most = 1,
+     .exits_zero = 1,
+     .run = cmd_hook},
 };
 
 static const char *const group_titles[] = {
@@ -2638,12 +2576,18 @@ static const struct cli_command *command_named(const char *word)
     return NULL;
 }
 
+/* A command vade help can describe. */
+static int helps(const char *w)
+{
+    const struct cli_command *c = command_named(w);
+    return c && c->group != CLI_HIDDEN;
+}
+
 /* Exactly one bare word, and it names a command vade help can describe. */
 static int word_help(const char *w, int nth, int bare)
 {
-    const struct cli_command *c = command_named(w);
     (void)nth;
-    return bare == 1 && c && c->group != CLI_HIDDEN;
+    return bare == 1 && helps(w);
 }
 
 /* usage: vade and the first form, then each further form under it. */
@@ -2661,10 +2605,9 @@ static void put_usage(const struct cli_command *c, struct term *t)
     buf_free(&b);
 }
 
-static int usage(const char *name, struct term *t)
+static int usage(const struct cli_command *c, struct term *t)
 {
-    const struct cli_command *c = command_named(name);
-    if (c && c->usage)
+    if (c->usage)
         put_usage(c, t);
     return 2;
 }
@@ -2739,13 +2682,13 @@ static void command_help(const struct cli_command *c, struct term *out)
     term_table_free(&tb);
 }
 
-static int cmd_help(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_help(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    int all = argc == 3 && strcmp(argv[2], "--all") == 0;
-    const struct cli_command *c = argc == 3 && !all ? command_named(argv[2]) : NULL;
-    if (argc > 3 || (argc == 3 && !all && (!c || c->group == CLI_HIDDEN)))
-        return usage("help", err);
+    int all = cli_opt(args, "--all") != NULL;
+    const struct cli_command *c = args->n ? command_named(args->words[0]) : NULL;
+    if ((all && args->n) || (args->n && !helps(args->words[0])))
+        return usage(args->cmd, err);
     if (c)
         command_help(c, out);
     else
@@ -2753,10 +2696,9 @@ static int cmd_help(int argc, char *const argv[], FILE *in, struct term *out, st
     return 0;
 }
 
-static int cmd_version(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_version(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    (void)argc;
-    (void)argv;
+    (void)args;
     (void)in;
     (void)err;
     term_line(out, "vade %s", VADE_VERSION);
@@ -2765,30 +2707,27 @@ static int cmd_version(int argc, char *const argv[], FILE *in, struct term *out,
 
 /* vade completion, vade __complete ----------------------------------------- */
 
-static int cmd_completion(int argc, char *const argv[], FILE *in, struct term *out,
-                          struct term *err)
+static int cmd_completion(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    if (argc != 3)
-        return usage("completion", err);
     struct buf self = BUF_INIT, text = BUF_INIT;
-    self_path(argv[0], &self);
-    int rc = complete_script(argv[2], self.ptr, commands, ARRAY_LEN(commands), &text);
+    self_path(args->argv[0], &self);
+    int rc = complete_script(args->words[0], self.ptr, commands, ARRAY_LEN(commands), &text);
     if (rc == 0)
         term_raw(out, text.ptr);
     else
-        term_say(err, "no snippet for '%s'; use zsh or bash", argv[2]);
+        term_say(err, "no snippet for '%s'; use zsh or bash", args->words[0]);
     buf_free(&self);
     buf_free(&text);
     return rc == 0 ? 0 : 2;
 }
 
 /* Candidates for the completion scripts. Stays quiet: a shell is reading its output. */
-static int cmd_complete(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
+static int cmd_complete(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
     (void)err;
-    const char *kind = argc == 3 ? argv[2] : "";
+    const char *kind = args->n == 1 ? args->words[0] : "";
     struct buf e = BUF_INIT;
     struct kbset kbs;
     char cwd[PATH_MAX];
@@ -2838,28 +2777,83 @@ static int cmd_complete(int argc, char *const argv[], FILE *in, struct term *out
     return 0;
 }
 
-/* Dispatch ----------------------------------------------------------------- */
+/* Reading a line ------------------------------------------------------------ */
 
-/* Whether w takes the next word as its value in c. */
-static int takes_value(const struct cli_command *c, const char *w)
+/* The index of c's option spelled w, or -1. */
+static int flag_index(const struct cli_command *c, const char *w)
 {
-    for (size_t k = 0; k < CLI_FLAGS && c->flags[k].name; k++)
-        if (c->flags[k].arg && strcmp(w, c->flags[k].name) == 0)
-            return 1;
-    return 0;
+    for (int k = 0; k < CLI_FLAGS && c->flags[k].name; k++)
+        if (strcmp(c->flags[k].name, w) == 0)
+            return k;
+    return -1;
 }
 
-/* The index of the next bare word at or after i, or argc. Options belong to the command. */
-static int next_bare(const struct cli_command *c, int argc, char *const argv[], int i)
+static void refuse(struct buf *err, int *bad, const char *fmt, ...) VADE_PRINTF(3, 4);
+
+/* Say only the first thing wrong with a line. */
+static void refuse(struct buf *err, int *bad, const char *fmt, ...)
 {
-    for (; i < argc; i++) {
+    va_list ap;
+    if ((*bad)++)
+        return;
+    va_start(ap, fmt);
+    buf_vprintf(err, fmt, ap);
+    va_end(ap);
+}
+
+int cli_parse(const struct cli_command *c, int argc, char *const argv[], struct cli_args *a,
+              struct buf *err)
+{
+    int options = c->read != CLI_RAW, bad = 0;
+    memset(a, 0, sizeof *a);
+    a->cmd = c;
+    a->argc = argc;
+    a->argv = argv;
+    a->words = xcalloc((size_t)argc + 1, sizeof *a->words);
+    for (int i = c->name ? 2 : 1; i < argc; i++) {
         const char *w = argv[i];
-        if (w[0] != '-' || !w[1])
-            return i;
-        i += takes_value(c, w);
+        if (options && strcmp(w, "--") == 0) {
+            options = 0;
+            continue;
+        }
+        int k = options ? flag_index(c, w) : -1;
+        if (!options || w[0] != '-' || !w[1] || (k < 0 && c->dashed && c->dashed(w))) {
+            a->words[a->n++] = argv[i];
+            options = options && c->read == CLI_WORDS;
+            continue;
+        }
+        const char *v = k < 0 ? NULL : !c->flags[k].arg ? "" : i + 1 < argc ? argv[++i] : NULL;
+        if (k < 0)
+            refuse(err, &bad, "unknown option '%s'", w);
+        else if (!v)
+            refuse(err, &bad, "%s needs %s", w, c->flags[k].arg);
+        else if (a->opt[k])
+            refuse(err, &bad, "%s is given twice", w);
+        else
+            a->opt[k] = v;
     }
-    return argc;
+    if (a->n < c->least || (c->most != CLI_MANY && a->n > c->most))
+        bad++;
+    return bad ? -1 : 0;
 }
+
+void cli_args_free(struct cli_args *a)
+{
+    free(a->words);
+    memset(a, 0, sizeof *a);
+}
+
+const char *cli_opt(const struct cli_args *a, const char *name)
+{
+    int k = flag_index(a->cmd, name);
+
+    /* A command asked for an option its row does not list. */
+    if (k < 0)
+        abort();
+    return a->opt[k];
+}
+
+/* Dispatch ----------------------------------------------------------------- */
 
 /*
  * A word that names a command claims the line only when the arguments fit that
@@ -2870,13 +2864,15 @@ static int command_fits(const struct cli_command *c, int argc, char *const argv[
 {
     if (!c->fits || (argc > 2 && argv[2][0] == '-' && argv[2][1]))
         return 1;
-    int bare = 0, nth = 0;
-    for (int i = next_bare(c, argc, argv, 2); i < argc; i = next_bare(c, argc, argv, i + 1))
-        bare++;
-    for (int i = next_bare(c, argc, argv, 2); i < argc; i = next_bare(c, argc, argv, i + 1))
-        if (!c->fits(argv[i], nth++, bare))
-            return 0;
-    return 1;
+    struct cli_args a;
+    struct buf e = BUF_INIT;
+    cli_parse(c, argc, argv, &a, &e);
+    int fits = 1;
+    for (int k = 0; k < a.n && fits; k++)
+        fits = c->fits(a.words[k], k, a.n);
+    cli_args_free(&a);
+    buf_free(&e);
+    return fits;
 }
 
 /* --help or -h right after a command asks for its help, except after --, which passes it on. */
@@ -2884,6 +2880,29 @@ static int wants_help(const struct cli_command *c, int argc, char *const argv[])
 {
     return argc > 2 && (strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0) && c->name &&
            c->group != CLI_HIDDEN && strcmp(c->name, "--") != 0;
+}
+
+/* Run c on the line, or say what is wrong with it. */
+static int run(const struct cli_command *c, int argc, char *const argv[], FILE *in,
+               struct term *out, struct term *err)
+{
+    struct cli_args a;
+    struct buf e = BUF_INIT;
+    int rc;
+    if (cli_parse(c, argc, argv, &a, &e) == 0) {
+        rc = c->run(&a, in, out, err);
+    } else {
+        if (e.len)
+            term_say(err, "%s", e.ptr);
+        rc = usage(c, err);
+        if (c->exits_zero) {
+            log_error("vade hook", e.len ? e.ptr : "wrong number of arguments");
+            rc = 0;
+        }
+    }
+    cli_args_free(&a);
+    buf_free(&e);
+    return rc;
 }
 
 static int dispatch(int argc, char *const argv[], FILE *in, struct term *out, struct term *err)
@@ -2905,7 +2924,7 @@ static int dispatch(int argc, char *const argv[], FILE *in, struct term *out, st
         command_help(c, out);
         return 0;
     }
-    return c->run(argc, argv, in, out, err);
+    return run(c, argc, argv, in, out, err);
 }
 
 int cli_main(int argc, char *const argv[], FILE *in, FILE *out, FILE *err)

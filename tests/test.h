@@ -55,6 +55,25 @@ FILE *test_tmpfile(void);
 void test_stderr_begin(void);
 char *test_stderr_end(void);
 
+/*
+ * The in-memory model. Each call counts itself, keeps the prompt it was sent,
+ * and answers with reply, or fails with fail when that is set. When answer is
+ * set, it picks the reply instead, and a NULL from it fails with fail.
+ */
+struct fake_model {
+    const char *reply;
+    const char *fail;
+    const char *(*answer)(const struct fake_model *f);
+    const char *script; /* for answer to read */
+    size_t calls;
+    struct buf system; /* the last call's prompt */
+    struct buf user;
+};
+
+/* Reset the in-memory model and route every model model_init builds through it until
+   test_home_end. */
+struct fake_model *test_model_begin(void);
+
 /* The worker test_proc starts through proc_detach; main dispatches here on TEST_PROC_WORKER. */
 #define TEST_PROC_WORKER "__proc-worker"
 int test_proc_worker(char *const argv[]);

@@ -112,6 +112,41 @@ static void test_exec(void)
     test_home_end();
 }
 
+/* A transport that answers with its context, the model key and the prompt it was sent. */
+static int echo_transport(const struct model *m, const char *system, const char *user,
+                          struct buf *reply, struct buf *err)
+{
+    (void)err;
+    buf_printf(reply, "%s|%s|%s|%s", (const char *)m->ctx, m->spec, system, user);
+    return 0;
+}
+
+static void test_intercept(void)
+{
+    test_home_begin();
+    static char tag[] = "supplied";
+    struct buf reply = BUF_INIT, err = BUF_INIT;
+
+    /* A supplied transport stands in for any kind's adapter, and no process starts. */
+    model_intercept(echo_transport, tag);
+    struct model m = exec_model("anthropic:m");
+    CHECK_INT(model_complete(&m, "sys", "user", &reply, &err), 0);
+    CHECK_STR(reply.ptr, "supplied|anthropic:m|sys|user");
+    model_free(&m);
+
+    /* NULL gives each kind its adapter back. */
+    model_intercept(NULL, NULL);
+    buf_reset(&reply);
+    m = exec_model("exec:echo adapter");
+    CHECK(m.ctx == NULL);
+    CHECK_INT(model_complete(&m, "s", "u", &reply, &err), 0);
+    CHECK_STR(reply.ptr, "adapter\n");
+    model_free(&m);
+    buf_free(&reply);
+    buf_free(&err);
+    test_home_end();
+}
+
 static void test_http(void)
 {
     static const struct {
@@ -266,6 +301,7 @@ void suite_draft(void)
     RUN(test_init);
     RUN(test_curl_option);
     RUN(test_exec);
+    RUN(test_intercept);
     RUN(test_http);
     RUN(test_anthropic_request);
 }

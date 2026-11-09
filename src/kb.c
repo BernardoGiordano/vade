@@ -546,32 +546,70 @@ void kbset_free(struct kbset *s)
     memset(s, 0, sizeof *s);
 }
 
-void kbset_view(const struct kbset *s, struct view *out)
+/* Copy the fields index.tsv holds, which are all a view reads. */
+static void copy_listing(struct entry *dst, const struct entry *src)
+{
+    memset(dst, 0, sizeof *dst);
+    dst->id = xstrdup(src->id);
+    for (size_t k = 0; k < src->tools.n; k++)
+        strlist_push(&dst->tools, src->tools.v[k]);
+    for (size_t k = 0; k < src->aliases.n; k++)
+        strlist_push(&dst->aliases, src->aliases.v[k]);
+    for (size_t k = 0; k < src->signatures.n; k++)
+        strlist_push(&dst->signatures, src->signatures.v[k]);
+}
+
+/* Room for n items, so the copies never move once an item points at one. */
+static void view_alloc(struct view *out, size_t n)
 {
     memset(out, 0, sizeof *out);
-    if (s->has_project) {
-        for (size_t k = 0; k < s->project.n; k++) {
-            struct view_item it = {&s->project.ents[k], &s->project};
-            VEC_PUSH(out->v, out->n, out->cap, it);
-        }
+    if (n) {
+        out->v = xcalloc(n, sizeof *out->v);
+        out->ents = xcalloc(n, sizeof *out->ents);
     }
-    if (s->has_global) {
-        for (size_t k = 0; k < s->global.n; k++) {
-            const struct entry *e = &s->global.ents[k];
-            if (s->has_project && kb_get(&s->project, e->id))
-                continue;
-            struct view_item it = {e, &s->global};
-            VEC_PUSH(out->v, out->n, out->cap, it);
-        }
-    }
+}
+
+static void view_add(struct view *out, const struct entry *e, const struct kb *kb)
+{
+    struct entry *copy = &out->ents[out->n];
+    copy_listing(copy, e);
+    out->v[out->n].e = copy;
+    out->v[out->n].kb = kb;
+    out->n++;
+}
+
+static int shadowed(const struct kbset *s, const struct entry *e)
+{
+    return s->has_project && kb_get(&s->project, e->id) != NULL;
+}
+
+void kbset_view(const struct kbset *s, struct view *out)
+{
+    size_t n = s->has_project ? s->project.n : 0;
+    for (size_t k = 0; s->has_global && k < s->global.n; k++)
+        n += !shadowed(s, &s->global.ents[k]);
+    view_alloc(out, n);
+    for (size_t k = 0; s->has_project && k < s->project.n; k++)
+        view_add(out, &s->project.ents[k], &s->project);
+    for (size_t k = 0; s->has_global && k < s->global.n; k++)
+        if (!shadowed(s, &s->global.ents[k]))
+            view_add(out, &s->global.ents[k], &s->global);
+}
+
+static int involves(const struct view_item *it, const char *tool)
+{
+    return !tool || strlist_has(&it->e->tools, tool);
 }
 
 void view_involving(const struct view *v, const char *tool, struct view *out)
 {
-    memset(out, 0, sizeof *out);
+    size_t n = 0;
     for (size_t k = 0; k < v->n; k++)
-        if (!tool || strlist_has(&v->v[k].e->tools, tool))
-            VEC_PUSH(out->v, out->n, out->cap, v->v[k]);
+        n += involves(&v->v[k], tool);
+    view_alloc(out, n);
+    for (size_t k = 0; k < v->n; k++)
+        if (involves(&v->v[k], tool))
+            view_add(out, v->v[k].e, v->v[k].kb);
 }
 
 const struct view_item *view_get(const struct view *v, const char *id)
@@ -584,6 +622,9 @@ const struct view_item *view_get(const struct view *v, const char *id)
 
 void view_free(struct view *v)
 {
+    for (size_t k = 0; k < v->n; k++)
+        entry_free(&v->ents[k]);
+    free(v->ents);
     free(v->v);
     memset(v, 0, sizeof *v);
 }
