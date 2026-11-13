@@ -130,9 +130,9 @@ static const char agent_intro[] =
 
 static const char agent_existing[] =
     "\n"
-    "The handbook already has these entries for the same tools. A draft that shares\n"
-    "a command with one of them joins it as a variation, so name operations by what\n"
-    "they do and never reuse one of these ids for something new:\n"
+    "The handbook already has these entries for the same tools. A draft becomes a new\n"
+    "entry unless it names one of them, so never reuse one of these ids for something\n"
+    "new:\n"
     "\n";
 
 static const char agent_request[] =
@@ -169,6 +169,11 @@ static const char agent_request[] =
     "is worth an entry, reply with only: NONE\n";
 
 static const char agent_note[] =
+    "\n"
+    "A draft that teaches the same task as one of the existing entries, with other\n"
+    "flags or one more step, joins it as a variation when its frontmatter adds the\n"
+    "line extends: <that id>. A different task is a new entry, even when it runs the\n"
+    "same program.\n"
     "\n"
     "When an existing entry already teaches an operation above, reply for it with the\n"
     "frontmatter alone, and vade records the signature on that entry:\n"

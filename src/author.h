@@ -25,12 +25,15 @@
  * A model and an agent both produce drafts, and one intake decides what
  * becomes of a draft, whichever wrote it, against what the base holds:
  *
- *   every signature listed     known, and nothing changes
- *   a coarse signature shared  the draft joins that entry as a variation
- *   neither                    a new entry, under an id no entry uses
+ *   every signature listed  known, and nothing changes
+ *   extends: <id>           the draft joins that entry as a variation, titled
+ *                           by its goal, with the signatures of programs its
+ *                           commands run
+ *   neither                 a new entry, under an id no entry uses
  *
- * An existing entry is never replaced. Drafting runs outside the write lock;
- * the lock covers only the decision and the write.
+ * Sharing a program never joins two operations; only the drafter does. An
+ * existing entry is never replaced. Drafting runs outside the write lock; the
+ * lock covers only the decision and the write.
  */
 
 struct author {
@@ -46,7 +49,7 @@ struct author {
 enum author_outcome {
     AUTHOR_KNOWN,     /* an entry already lists the signature */
     AUTHOR_CREATED,   /* a new entry */
-    AUTHOR_ENRICHED,  /* a variation appended to the entry of the same coarse signature */
+    AUTHOR_ENRICHED,  /* a variation appended to an existing entry */
     AUTHOR_NOTED,     /* the signature joined that entry; its flags fell below the threshold */
     AUTHOR_DUPLICATE, /* the model matched the operation to an existing entry */
     AUTHOR_ADDED,     /* a new entry written elsewhere */

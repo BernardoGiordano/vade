@@ -580,14 +580,42 @@ static void test_intake_decisions(void)
          "---\nid: tar/make-tgz\ntools: [tar]\nsignatures: [\"tar::-c,-f,-z\"]\n---\n"
          "" FOUR_SECTIONS("Other.", "tar"),
          0, AUTHOR_KNOWN, "tar/create-archive", "Hand corrected.", NULL},
-        {"the same coarse signature joins the entry as a variation",
+        {"sharing a program is no reason to join",
          "---\nid: tar/create-gzip-verbose\ntools: [tar, gzip]\naliases: [verbose tgz]\n"
          "signatures: [\"tar::-c,-f,-v,-z\"]\n---\n" FOUR_SECTIONS("Show files.", "tar -cvzf a b"),
-         0, AUTHOR_ENRICHED, "tar/create-archive", "### tar -cvzf a b\nShow files.\n", NULL},
+         0, AUTHOR_ADDED, "tar/create-gzip-verbose", "Show files.", NULL},
+        {"a draft that names an entry joins it, titled by its goal and keeping its commands",
+         "---\nid: tar/create-gzip-verbose\ntools: [tar]\nextends: tar/create-archive\n"
+         "signatures: [\"tar::-c,-f,-v,-z\"]\n---\n" FOUR_SECTIONS("Show files.", "tar -cvzf a b"),
+         0, AUTHOR_ENRICHED, "tar/create-archive",
+         "## Variations\n\n### Show files\n\n```\ntar -cvzf a b\n```\n\nWhy Show files.\n\n"
+         "Gotcha Show files.\n",
+         NULL},
+        {"the rest of the goal follows the commands",
+         "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
+         "signatures: [\"tar::-f,-t\"]\n---\n" FOUR_SECTIONS("List it. Nothing is unpacked.",
+                                                             "```sh\n# read only\ntar -tf a\n```"),
+         0, AUTHOR_ENRICHED, "tar/create-archive",
+         "### List it\n\n```\n# read only\ntar -tf a\n```\n\nNothing is unpacked.\n\nWhy ", NULL},
         {"a variation keeps the draft's reasons and gotchas",
-         "---\nid: tar/other\ntools: [tar]\nsignatures: [\"tar::-t\"]\n---\n"
-         "" FOUR_SECTIONS("List.", "tar -t"),
+         "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
+         "signatures: [\"tar::-t\"]\n---\n" FOUR_SECTIONS("List.", "tar -t"),
          0, AUTHOR_ENRICHED, "tar/create-archive", "Why List.\n\nGotcha List.", NULL},
+        {"naming an entry changes nothing when every signature is listed",
+         "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
+         "signatures: [\"tar::-c,-f,-z\"]\n---\n" FOUR_SECTIONS("Again.", "tar -czf a b"),
+         0, AUTHOR_KNOWN, "tar/create-archive", "Hand corrected.", NULL},
+        {"a draft can only join an entry in its base",
+         "---\nid: tar/other\ntools: [tar]\nextends: tar/missing\n"
+         "signatures: [\"tar::-t\"]\n---\n" FOUR_SECTIONS("List.", "tar -t"),
+         -1, AUTHOR_KNOWN, NULL, NULL,
+         "tar/other extends 'tar/missing', which is not an entry in the global base"},
+        {"a draft whose commands run none of its signatures' programs cannot join",
+         "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
+         "signatures: [\"gzip::-d\"]\n---\n" FOUR_SECTIONS("List.", "tar -t"),
+         -1, AUTHOR_KNOWN, NULL, NULL,
+         "tar/other extends tar/create-archive, but none of its commands runs a program its "
+         "signatures name"},
         {"an id in use with another coarse signature gets a number",
          "---\nid: tar/create-archive\ntools: [tar]\nsignatures: [gzip]\n---\n"
          "" FOUR_SECTIONS("Sub.", "tar other"),
@@ -669,21 +697,37 @@ static void test_intake_fold_details(void)
     author_result_free(&r);
     buf_reset(&err);
 
-    CHECK_INT(author_add(&e.a,
-                         "---\nid: tar/other\ntools: [tar, gzip]\n"
-                         "aliases: [verbose tgz, make a tgz]\nsignatures: [\"tar::-v\", "
-                         "\"tar::-c,-f,-z\"]\n---\n" FOUR_SECTIONS(
-                             "Show.", "tar -v") "## Variations\n### tar -vv\nMore.\n",
-                         &r, &err),
-              0);
+    /* Only the signatures of programs the commands run move, with those programs; aliases stay. */
+    static const char extends[] =
+        "---\nid: tar/other\ntools: [tar, gzip, strings]\nextends: tar/create-archive\n"
+        "aliases: [verbose tgz, make a tgz]\n"
+        "signatures: [\"tar::-v\", \"tar::-c,-f,-z\", \"gzip::-d\", \"strings::-a\"]\n---\n"
+        "## Goal\nShow.\n## Commands\n```sh\ncd <dir>\ntar -v \\\n  -f x\ngzip -d x\n```\n"
+        "## Why these flags\nWhy Show.\n## Gotchas\nGotcha Show.\n"
+        "## Variations\n### tar -vv\nMore.\n";
+    CHECK_INT(author_add(&e.a, extends, &r, &err), 0);
     CHECK_INT(r.outcome, AUTHOR_ENRICHED);
     CHECK_INT(r.committed, 1);
     author_result_free(&r);
     char *text = entry_file(&e, "tar/create-archive");
     CHECK(strstr(text, "tools: [tar, gzip]\n") != NULL);
-    CHECK(strstr(text, "aliases: [make a tgz, verbose tgz]\n") != NULL);
-    CHECK(strstr(text, "signatures: [\"tar::-c,-f,-z\", tar::-v]\n") != NULL);
-    CHECK(strstr(text, "### tar -vv\nMore.") != NULL);
+    CHECK(strstr(text, "aliases: [make a tgz]\n") != NULL);
+    CHECK(strstr(text, "signatures: [\"tar::-c,-f,-z\", tar::-v, gzip::-d]\n") != NULL);
+    CHECK(strstr(text, "### Show\n\n```\ncd <dir>\ntar -v \\\n  -f x\ngzip -d x\n```\n\n"
+                       "Why Show.\n\nGotcha Show.\n\n### tar -vv\nMore.\n") != NULL);
+
+    /* What reads the entry finds the variation's commands under its title. */
+    struct entry stored;
+    struct strlist commands = STRLIST_INIT, texts = STRLIST_INIT;
+    CHECK_INT(entry_parse(text, &stored, &err), 0);
+    entry_variations(stored.body, &commands, &texts);
+    CHECK_INT(commands.n, 2);
+    CHECK_STR(commands.v[0], "cd <dir>\ntar -v \\\n  -f x\ngzip -d x");
+    CHECK_STR(texts.v[0], "Show. Why Show. Gotcha Show.");
+    CHECK_STR(commands.v[1], "tar -vv");
+    entry_free(&stored);
+    strlist_free(&commands);
+    strlist_free(&texts);
     free(text);
 
     /* A draft's signature already on the entry does not repeat it, and a new entry drops it too. */
@@ -724,7 +768,7 @@ static void test_intake_sees_other_writers(void)
     author_result_free(&r);
     CHECK_INT(e.kbs.global.n, 1);
 
-    /* Now with a sibling: the stale copy would create; the intake folds. */
+    /* A draft from the stale copy names an entry only the base on disk holds, and joins it. */
     kbset_free(&other);
     CHECK_INT(kbset_open(&other, e.home, &err), 0);
     struct kbset stale;
@@ -739,8 +783,8 @@ static void test_intake_sees_other_writers(void)
     author_result_free(&r);
     CHECK_INT(stale.global.n, 1);
     CHECK_INT(author_add(&second,
-                         "---\nid: jq/compact\ntools: [jq]\nsignatures: [\"jq::-c\"]\n---\n"
-                         "" FOUR_SECTIONS("Compact.", "jq -c .a"),
+                         "---\nid: jq/compact\ntools: [jq]\nextends: jq/pick\n"
+                         "signatures: [\"jq::-c\"]\n---\n" FOUR_SECTIONS("Compact.", "jq -c .a"),
                          &r, &err),
               0);
     CHECK_INT(r.outcome, AUTHOR_ENRICHED);

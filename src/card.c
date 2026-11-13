@@ -11,7 +11,7 @@
 
 /* What the card shows as the command. */
 struct pick {
-    char *commands; /* the Commands section, or one variation's command line */
+    char *commands; /* the Commands section, or one variation's commands */
     char *prose;    /* the variation's text; NULL for the Commands section */
     char *fine;     /* the signature of its first command, or NULL */
     int variation;  /* commands is a variation's */
@@ -86,7 +86,7 @@ static void pick_variation(const struct entry *e, const char *fine, int score, s
     int best = score;
     size_t at = commands.n;
     for (size_t k = 0; k < commands.n; k++) {
-        int f = fit(commands.v[k], fine);
+        int f = best_line(commands.v[k], fine);
         if (f > best) {
             best = f;
             at = k;

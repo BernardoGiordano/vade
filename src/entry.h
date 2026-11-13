@@ -30,6 +30,7 @@ struct entry {
     struct strlist signatures;
     char *verified; /* YYYY-MM-DD */
     char *scope;    /* "global" or a project name */
+    char *extends;  /* in a draft, the id of the entry it varies */
     char *front;    /* frontmatter lines between the --- delimiters */
     char *body;
 };
@@ -102,7 +103,11 @@ void entry_flag_notes(const char *body, const char *fine, struct strlist *out);
 /* The body as a reader sees it: the Commands section in a code fence when it has none. */
 void entry_body_fenced(const char *body, struct buf *out);
 
-/* Each variation's command, from its ### heading without backticks, and the text under it. */
+/*
+ * Each variation's commands and the text under it. A ### heading names the
+ * command, without backticks, unless a code fence right under it holds the
+ * commands. Then the heading is a title, and it opens the text as a sentence.
+ */
 void entry_variations(const char *body, struct strlist *commands, struct strlist *texts);
 
 /* The first line of the Commands section that uses flag, else its first line, or NULL. */

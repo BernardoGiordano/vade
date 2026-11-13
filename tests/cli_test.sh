@@ -776,6 +776,7 @@ ENTRY
 ---
 id: find/delete-empty-dirs
 tools: [find]
+extends: find/large-files
 aliases: [remove hollow folders]
 signatures: ["find::-delete,-empty,-type"]
 ---

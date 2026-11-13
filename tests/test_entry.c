@@ -616,6 +616,52 @@ static void test_command(void)
     CHECK(entry_command("## Commands\n\n## Gotchas\nG\n", "-x") == NULL);
 }
 
+/* A variation is headed by its command, or titled with its commands in a fence right under it. */
+static void test_variations(void)
+{
+    static const struct {
+        const char *section;
+        const char *commands; /* joined by | */
+        const char *texts;
+    } cases[] = {
+        {"### `git merge --squash <b>`\nOne commit.\nNo merge.\n", "git merge --squash <b>",
+         "One commit. No merge."},
+        {"### Squash a branch\n\n```sh\ngit merge --squash <b>\n\n  git commit\n```\n\nOne.\n",
+         "git merge --squash <b>\n  git commit", "Squash a branch. One."},
+        {"### Why not?\n```\nx\n```\nBecause.\n", "x", "Why not? Because."},
+        {"### Title alone\n```\nx\n```\n", "x", "Title alone"},
+        {"### tar -x\nUnpack:\n```\n### inside a fence\n```\n### tar -t\n", "tar -x|tar -t",
+         "Unpack: ``` ### inside a fence ```|"},
+        {"Before any.\n```\n### fenced\n```\n### a\nA.\n", "a", "A."},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct strlist commands = STRLIST_INIT, texts = STRLIST_INIT;
+        struct buf body = BUF_INIT, got = BUF_INIT, gtexts = BUF_INIT;
+        buf_printf(&body, "## Goal\nG\n## Variations\n%s", cases[k].section);
+        entry_variations(body.ptr, &commands, &texts);
+        join(&commands, &got);
+        join(&texts, &gtexts);
+        CHECK_STR(got.ptr, cases[k].commands);
+        CHECK_STR(gtexts.ptr, cases[k].texts);
+        strlist_free(&commands);
+        strlist_free(&texts);
+        buf_free(&body);
+        buf_free(&got);
+        buf_free(&gtexts);
+    }
+
+    /* Every command a titled variation holds is one of the entry's commands. */
+    struct strlist all = STRLIST_INIT;
+    struct buf got = BUF_INIT;
+    entry_commands("## Commands\ngit merge <b>\n## Variations\n### Squash\n```\n"
+                   "git merge --squash <b>\n# then\ngit commit\n```\nOne.\n",
+                   &all);
+    join(&all, &got);
+    CHECK_STR(got.ptr, "git merge <b>|git merge --squash <b>|git commit");
+    strlist_free(&all);
+    buf_free(&got);
+}
+
 void suite_entry(void)
 {
     RUN(test_parse);
@@ -633,4 +679,5 @@ void suite_entry(void)
     RUN(test_flag_notes);
     RUN(test_body_fenced);
     RUN(test_command);
+    RUN(test_variations);
 }

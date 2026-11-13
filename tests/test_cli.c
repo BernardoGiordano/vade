@@ -1614,7 +1614,8 @@ static void test_add_stream(void)
                                  "## Goal\nPick a field.\n## Commands\njq .a\n"
                                  "## Why these flags\nNone.\n## Gotchas\nQuote the filter.\n"
                                  "---\nid: Bad Id\ntools: [jq]\nsignatures: [jq]\n---\n## Goal\nx\n"
-                                 "---\nid: jq/raw-output\ntools: [jq]\nsignatures: [jq::-r]\n---\n"
+                                 "---\nid: jq/raw-output\ntools: [jq]\nsignatures: [jq::-r]\n"
+                                 "extends: jq/select-field\n---\n"
                                  "## Goal\nPrint strings bare.\n## Commands\njq -r .a\n"
                                  "## Why these flags\n`-r` drops quotes.\n## Gotchas\nNone.\n";
     r = CLI(stream, "add");

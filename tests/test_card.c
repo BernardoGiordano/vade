@@ -29,6 +29,13 @@ static const char make_entry[] = "---\n"
                                  "## Why these flags\nNothing special.\n\n"
                                  "## Gotchas\nNone.\n";
 
+static const char titled_entry[] =
+    "---\nid: tar/create-archive\ntools: [tar]\n---\n"
+    "## Goal\nPack.\n\n## Commands\ntar -czf a d\n\n## Why these flags\n`-t` lists.\n\n"
+    "## Gotchas\nNone.\n\n## Variations\n\n### List an archive\n\n```\ncd <dir>\ntar -tzf "
+    "a\n```\n\n"
+    "Nothing unpacks.\n";
+
 #define TAR_HEAD      "# tar/create-archive\n"
 #define TAR_NOTES_CZF "\n- `-c` creates.\n- `-z` gzips.\n- `-f` names the archive.\n"
 #define TAR_GOTCHAS   "\n## Gotchas\n\nIt overwrites.\n"
@@ -67,6 +74,10 @@ static void test_views(void)
         {make_entry, CARD_FULL, NULL,
          "# make/build\n\n## Goal\nBuild it.\n\n## Commands\n```sh\nmake -j8\n```\n\n"
          "## Why these flags\nNothing special.\n\n## Gotchas\nNone.\n\n> project app\n"},
+        /* A titled variation shows its title and every command its fence holds. */
+        {titled_entry, CARD_QUERY, "tar::-f,-t,-z",
+         TAR_HEAD "\nVariation: List an archive. Nothing unpacks.\n\n```\ncd <dir>\ntar -tzf a\n"
+                  "```\n\n- `-t` lists.\n\n## Gotchas\n\nNone.\n\n> global\n"},
         {"---\nid: a/b\ntools: [a]\n---\n## Goal\nG.\n", CARD_QUERY, "a::-x",
          "# a/b\n\nG.\n\n> global\n"},
     };

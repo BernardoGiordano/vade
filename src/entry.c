@@ -19,7 +19,8 @@ enum {
     KEY_ALIASES = 4,
     KEY_SIGS = 8,
     KEY_VERIFIED = 16,
-    KEY_SCOPE = 32
+    KEY_SCOPE = 32,
+    KEY_EXTENDS = 64
 };
 
 struct line {
@@ -268,7 +269,8 @@ static int front_value(struct entry *e, const char *key, size_t klen, const char
         const char *name;
         unsigned bit;
     } known[] = {{"id", KEY_ID},           {"tools", KEY_TOOLS},       {"aliases", KEY_ALIASES},
-                 {"signatures", KEY_SIGS}, {"verified", KEY_VERIFIED}, {"scope", KEY_SCOPE}};
+                 {"signatures", KEY_SIGS}, {"verified", KEY_VERIFIED}, {"scope", KEY_SCOPE},
+                 {"extends", KEY_EXTENDS}};
     unsigned bit = 0;
     for (size_t k = 0; k < ARRAY_LEN(known); k++)
         if (strlen(known[k].name) == klen && memcmp(known[k].name, key, klen) == 0)
@@ -286,7 +288,8 @@ static int front_value(struct entry *e, const char *key, size_t klen, const char
     if (!list)
         return set_scalar(bit == KEY_ID         ? &e->id
                           : bit == KEY_VERIFIED ? &e->verified
-                                                : &e->scope,
+                          : bit == KEY_SCOPE    ? &e->scope
+                                                : &e->extends,
                           v, vn);
     if (vn == 0 || v[0] == '#') {
         *block = list;
@@ -378,6 +381,7 @@ void entry_free(struct entry *e)
     strlist_free(&e->signatures);
     free(e->verified);
     free(e->scope);
+    free(e->extends);
     free(e->front);
     free(e->body);
     memset(e, 0, sizeof *e);
@@ -933,12 +937,11 @@ char *entry_command(const char *body, const char *flag)
     return first;
 }
 
-void entry_commands(const char *body, struct strlist *out)
+/* Each command line of text, with lines that end in a backslash joined to the next. */
+static void command_lines(const char *text, struct strlist *out)
 {
-    char *section = entry_section(body, "Commands");
-    struct strlist variations = STRLIST_INIT, texts = STRLIST_INIT;
     struct buf command = BUF_INIT;
-    const char *p = section ? section : "";
+    const char *p = text;
     struct line l;
     while (next_line(&p, &l)) {
         const char *s = l.s;
@@ -946,8 +949,6 @@ void entry_commands(const char *body, struct strlist *out)
         trim(&s, &n);
         if (!command.len && (n == 0 || is_fence(&l) || s[0] == '#'))
             continue;
-
-        /* A trailing backslash carries the command on to the next line. */
         if (n && s[n - 1] == '\\') {
             buf_put(&command, s, n - 1);
             buf_putc(&command, ' ');
@@ -959,13 +960,19 @@ void entry_commands(const char *body, struct strlist *out)
     }
     if (command.len)
         strlist_add(out, buf_str(&command));
+    buf_free(&command);
+}
+
+void entry_commands(const char *body, struct strlist *out)
+{
+    char *section = entry_section(body, "Commands");
+    struct strlist variations = STRLIST_INIT, texts = STRLIST_INIT;
+    command_lines(section ? section : "", out);
     entry_variations(body, &variations, &texts);
     for (size_t k = 0; k < variations.n; k++)
-        if (*variations.v[k])
-            strlist_add(out, variations.v[k]);
+        command_lines(variations.v[k], out);
     strlist_free(&variations);
     strlist_free(&texts);
-    buf_free(&command);
     free(section);
 }
 
@@ -1045,43 +1052,87 @@ void entry_body_fenced(const char *body, struct buf *out)
     }
 }
 
+/* A titled variation's text opens with its title, as a sentence. */
+static void push_variation(const struct buf *head, const struct buf *code, const struct buf *text,
+                           int titled, struct strlist *commands, struct strlist *texts)
+{
+    struct buf lead = BUF_INIT;
+    if (titled) {
+        buf_puts(&lead, buf_str(head));
+        if (head->len && text->len)
+            buf_puts(&lead, strchr(".!?:", head->ptr[head->len - 1]) ? " " : ". ");
+    }
+    buf_puts(&lead, buf_str(text));
+    strlist_push(commands, buf_str(titled ? code : head));
+    strlist_push(texts, buf_str(&lead));
+    buf_free(&lead);
+}
+
 void entry_variations(const char *body, struct strlist *commands, struct strlist *texts)
 {
     char *section = entry_section(body, "Variations");
-    struct buf text = BUF_INIT;
+    struct buf head = BUF_INIT, code = BUF_INIT, text = BUF_INIT;
     const char *p = section ? section : "";
     struct line l;
-    int open = 0;
+    enum { LEAD, CODE, PROSE } at = LEAD;
+    int open = 0, titled = 0, fence = 0;
     while (next_line(&p, &l)) {
-        const char *s = l.s;
-        size_t n = l.n;
-        if (starts(&l, "### ")) {
+        if (!fence && starts(&l, "### ")) {
             if (open)
-                strlist_push(texts, buf_str(&text));
-            s += 4;
-            n -= 4;
+                push_variation(&head, &code, &text, titled, commands, texts);
+            const char *s = l.s + 4;
+            size_t n = l.n - 4;
             while (n && strchr(" \t`", s[n - 1]))
                 n--;
             while (n && strchr(" \t`", *s)) {
                 s++;
                 n--;
             }
-            char *command = xstrndup(s, n);
-            strlist_push(commands, command);
-            free(command);
+            buf_reset(&head);
+            buf_put(&head, s, n);
+            buf_reset(&code);
             buf_reset(&text);
             open = 1;
+            titled = 0;
+            at = LEAD;
             continue;
         }
+        const char *s = l.s;
+        size_t n = l.n;
         trim(&s, &n);
-        if (open && n) {
-            if (text.len)
-                buf_putc(&text, ' ');
-            buf_put(&text, s, n);
+        int delim = is_fence(&l);
+        if (!open || n == 0) {
+            fence ^= delim;
+            continue;
         }
+
+        /* A fence right under the heading holds the commands, so the heading is a title. */
+        if (at == LEAD && delim) {
+            titled = fence = 1;
+            at = CODE;
+            continue;
+        }
+        if (at == CODE) {
+            if (delim) {
+                fence = 0;
+                at = PROSE;
+            } else {
+                if (code.len)
+                    buf_putc(&code, '\n');
+                buf_put(&code, l.s, l.n);
+            }
+            continue;
+        }
+        at = PROSE;
+        fence ^= delim;
+        if (text.len)
+            buf_putc(&text, ' ');
+        buf_put(&text, s, n);
     }
     if (open)
-        strlist_push(texts, buf_str(&text));
+        push_variation(&head, &code, &text, titled, commands, texts);
+    buf_free(&head);
+    buf_free(&code);
     buf_free(&text);
     free(section);
 }

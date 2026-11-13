@@ -134,6 +134,7 @@ static void test_agent_prompt(void)
     CHECK(strstr(out.ptr, "already has these entries") != NULL);
     CHECK(strstr(out.ptr, "- git/rebase: squash fixups\n") != NULL);
     CHECK(strstr(out.ptr, "frontmatter alone") != NULL);
+    CHECK(strstr(out.ptr, "line extends: <that id>.") != NULL);
     CHECK(strstr(out.ptr, "scope: project") != NULL);
     CHECK(strstr(out.ptr, "-Y 'line one' ") != NULL);
     CHECK(strstr(out.ptr, "\xc3\xa9...\n") != NULL);

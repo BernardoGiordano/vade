@@ -359,6 +359,15 @@ static void result_known(const struct kb *kb, const char *id, struct author_resu
     r->path = buf_detach(&path);
 }
 
+/* The first entry in kb that lists sig. */
+static const struct entry *entry_listing(const struct kb *kb, const char *sig)
+{
+    for (size_t k = 0; k < kb->n; k++)
+        if (strlist_has(&kb->ents[k].signatures, sig))
+            return &kb->ents[k];
+    return NULL;
+}
+
 /* Add sig to an entry's signatures and mark it verified today. */
 static void add_signature(struct author *a, struct entry *e, const char *sig)
 {
@@ -376,107 +385,148 @@ static int alias_fits(const char *alias)
     return *alias && strlen(alias) <= ALIAS_LEN && !strpbrk(alias, "|\t\n");
 }
 
-/* A draft's aliases and tools join e, which keeps its own first. */
-static void adopt_names(struct entry *e, const struct entry *draft)
+/* The programs sigs name, "git:merge:--no-ff" naming git. */
+static void sig_programs(const struct strlist *sigs, struct strlist *out)
 {
-    struct strlist aliases = STRLIST_INIT, tools = STRLIST_INIT;
-    for (size_t k = 0; k < e->aliases.n; k++)
-        strlist_push(&aliases, e->aliases.v[k]);
-    for (size_t k = 0; k < draft->aliases.n && aliases.n < ALIASES_MAX; k++)
-        if (alias_fits(draft->aliases.v[k]))
-            strlist_add(&aliases, draft->aliases.v[k]);
+    for (size_t k = 0; k < sigs->n; k++) {
+        char *program = xstrndup(sigs->v[k], strcspn(sigs->v[k], ":"));
+        if (entry_valid_tool(program))
+            strlist_add(out, program);
+        free(program);
+    }
+}
+
+/* tools join e's own, which stay first. */
+static void add_tools(struct entry *e, const struct strlist *tools)
+{
+    struct strlist all = STRLIST_INIT;
     for (size_t k = 0; k < e->tools.n; k++)
-        strlist_push(&tools, e->tools.v[k]);
-    for (size_t k = 0; k < draft->tools.n; k++)
-        if (entry_valid_tool(draft->tools.v[k]))
-            strlist_add(&tools, draft->tools.v[k]);
-    entry_set_list(e, "aliases", &aliases);
-    entry_set_list(e, "tools", &tools);
-    strlist_free(&aliases);
-    strlist_free(&tools);
+        strlist_push(&all, e->tools.v[k]);
+    for (size_t k = 0; k < tools->n; k++)
+        strlist_add(&all, tools->v[k]);
+    entry_set_list(e, "tools", &all);
+    strlist_free(&all);
 }
 
 /*
- * Join sigs to the entry id in kb, with draft's names when there is a draft and
- * variation as new prose when there is one. With every signature listed already,
- * nothing changes. The caller holds the lock.
+ * Join sigs to the entry id in kb, with the programs they name when with_tools
+ * is set and variation as new prose when there is one. Aliases never move. A
+ * signature any entry in kb lists stays where it is, and with every one listed
+ * already, nothing changes. The caller holds the lock.
  */
 static int fold(struct author *a, struct kb *kb, const char *id, const struct strlist *sigs,
-                const struct entry *draft, const char *variation, enum author_outcome outcome,
+                int with_tools, const char *variation, enum author_outcome outcome,
                 struct author_result *r, struct buf *err)
 {
     struct entry e;
     struct buf msg = BUF_INIT;
+    struct strlist fresh = STRLIST_INIT;
+    const struct entry *listed = NULL;
     if (kb_read_entry(kb, id, &e, err) != 0)
         return -1;
-    int fresh = 0, rc = 0;
-    for (size_t k = 0; k < sigs->n; k++)
-        fresh += !strlist_has(&e.signatures, sigs->v[k]);
-    if (!fresh) {
-        result_known(kb, id, r);
+    for (size_t k = 0; k < sigs->n; k++) {
+        const struct entry *has = entry_listing(kb, sigs->v[k]);
+        if (!has)
+            strlist_push(&fresh, sigs->v[k]);
+        listed = listed ? listed : has;
+    }
+    int rc = 0;
+    if (!fresh.n) {
+        result_known(kb, listed ? listed->id : id, r);
     } else {
-        for (size_t k = 0; k < sigs->n; k++)
-            add_signature(a, &e, sigs->v[k]);
-        if (draft)
-            adopt_names(&e, draft);
+        for (size_t k = 0; k < fresh.n; k++)
+            add_signature(a, &e, fresh.v[k]);
+        if (with_tools) {
+            struct strlist tools = STRLIST_INIT;
+            sig_programs(&fresh, &tools);
+            add_tools(&e, &tools);
+            strlist_free(&tools);
+        }
         if (variation) {
             entry_add_variation(&e, variation);
-            buf_printf(&msg, "vade: enrich %s with %s", id, sigs->v[0]);
+            buf_printf(&msg, "vade: enrich %s with %s", id, fresh.v[0]);
         } else {
-            buf_printf(&msg, "vade: note %s in %s", sigs->v[0], id);
+            buf_printf(&msg, "vade: note %s in %s", fresh.v[0], id);
         }
         r->outcome = outcome;
         rc = store(a, kb, &e, msg.ptr, r, err);
     }
     entry_free(&e);
+    strlist_free(&fresh);
     buf_free(&msg);
     return rc;
 }
 
 static int fold_locked(struct author *a, struct kb *kb, const char *id, const struct strlist *sigs,
-                       const struct entry *draft, const char *variation,
-                       enum author_outcome outcome, struct author_result *r, struct buf *err)
+                       int with_tools, const char *variation, enum author_outcome outcome,
+                       struct author_result *r, struct buf *err)
 {
     int lock;
     if (write_begin(a, &lock, err) != 0)
         return -1;
-    int rc = fold(a, kb, id, sigs, draft, variation, outcome, r, err);
+    int rc = fold(a, kb, id, sigs, with_tools, variation, outcome, r, err);
     kb_unlock(lock);
     return rc;
 }
 
-/* A whole draft rewritten as one variation, so a fold loses none of its prose. */
+static int is_fence_line(const char *s)
+{
+    return strncmp(s + strspn(s, " \t"), "```", 3) == 0;
+}
+
+/* The code of a Commands section: what its fences hold, or every line when it has none. */
+static void commands_code(const char *section, struct buf *out)
+{
+    int fenced = 0, in = 0;
+    for (const char *p = section; *p && !fenced; p += *p == '\n') {
+        fenced = is_fence_line(p);
+        p += strcspn(p, "\n");
+    }
+    for (const char *p = section; *p;) {
+        size_t n = strcspn(p, "\n");
+        const char *s = p;
+        p += n + (p[n] == '\n');
+        if (is_fence_line(s))
+            in = !in;
+        else if (strspn(s, " \t") < n && (in || !fenced))
+            buf_printf(out, "%.*s\n", (int)n, s);
+    }
+}
+
+/*
+ * A whole draft as one variation, so a fold loses none of it: titled by the
+ * first sentence of its goal, then its commands in a fence, the rest of its
+ * goal, its reasons, its gotchas and its own variations.
+ */
 static void draft_variation(const struct entry *e, struct buf *out)
 {
-    static const char *const sections[] = {"Goal", "Why these flags", "Gotchas", "Variations"};
-    char *command = entry_command(e->body, NULL);
-    buf_printf(out, "### %s", command ? command : e->id);
-    free(command);
+    static const char *const sections[] = {"Why these flags", "Gotchas", "Variations"};
+    char *goal = entry_section(e->body, "Goal");
+    char *first = entry_sentences(goal ? goal : "", 1);
+    char *commands = entry_section(e->body, "Commands");
+    const char *rest = goal ? goal + strlen(first) : "";
+    size_t n = strlen(first);
+    struct buf title = BUF_INIT;
+    while (n && first[n - 1] == '.')
+        first[--n] = '\0';
+    one_line(first, n, &title);
+    buf_printf(out, "### %s\n\n```\n", title.len ? title.ptr : e->id);
+    commands_code(commands ? commands : "", out);
+    buf_puts(out, "```\n");
+    while (isspace((unsigned char)*rest))
+        rest++;
+    if (*rest)
+        buf_printf(out, "\n%s\n", rest);
     for (size_t k = 0; k < ARRAY_LEN(sections); k++) {
         char *text = entry_section(e->body, sections[k]);
         if (text)
-            buf_printf(out, "\n%s%s", k ? "\n" : "", text);
+            buf_printf(out, "\n%s\n", text);
         free(text);
     }
-    buf_putc(out, '\n');
-}
-
-/* The first entry in kb that lists sig, or with coarse set, that shares its coarse signature. */
-static const struct entry *entry_listing(const struct kb *kb, const char *sig, int coarse)
-{
-    char *want = coarse ? entry_sig_coarse(sig) : xstrdup(sig);
-    const struct entry *found = NULL;
-    for (size_t k = 0; k < kb->n && !found; k++) {
-        const struct strlist *sigs = &kb->ents[k].signatures;
-        for (size_t m = 0; m < sigs->n && !found; m++) {
-            char *have = coarse ? entry_sig_coarse(sigs->v[m]) : xstrdup(sigs->v[m]);
-            if (strcmp(have, want) == 0)
-                found = &kb->ents[k];
-            free(have);
-        }
-    }
-    free(want);
-    return found;
+    free(goal);
+    free(first);
+    free(commands);
+    buf_free(&title);
 }
 
 /* Give e an id no entry in kb uses yet. */
@@ -545,53 +595,122 @@ static struct kb *intake_prepare(struct author *a, struct entry *e, struct buf *
     return entry_check(e, err) != 0 || entry_check_body(e->body, err) != 0 ? NULL : kb;
 }
 
-/* Decide what a finished, scrubbed draft does to kb, and do it. */
+/* The programs the commands of e run, its variations' included. */
+static void commands_run(const struct entry *e, struct strlist *out)
+{
+    struct strlist commands = STRLIST_INIT;
+    entry_commands(e->body, &commands);
+    for (size_t k = 0; k < commands.n; k++) {
+        struct analysis an;
+        analyze(commands.v[k], &an);
+        for (size_t m = 0; m < an.ninv && !an.dropped; m++)
+            strlist_add(out, an.inv[m].tool);
+        analysis_free(&an);
+    }
+    strlist_free(&commands);
+}
+
+enum place_kind {
+    PLACE_KNOWN,  /* every signature is listed already */
+    PLACE_EXTEND, /* the draft joins the entry it names as a variation */
+    PLACE_NEW,
+};
+
+struct placement {
+    enum place_kind kind;
+    char *id;            /* the entry that lists a signature, or the one the draft extends */
+    struct strlist sigs; /* what the draft adds */
+};
+
+/*
+ * Decide where draft e goes in kb, the base it belongs in. A signature an entry
+ * lists stays there. A draft joins an entry only when it names it with extends,
+ * and brings only the signatures of programs its commands run. Any other draft
+ * is a new entry. Returns -1, with why in err, when the draft cannot go anywhere.
+ */
+static int place(const struct kb *kb, const struct entry *e, struct placement *p, struct buf *err)
+{
+    struct strlist fresh = STRLIST_INIT, runs = STRLIST_INIT;
+    memset(p, 0, sizeof *p);
+    for (size_t k = 0; k < e->signatures.n; k++) {
+        const char *sig = e->signatures.v[k];
+        const struct entry *has = entry_listing(kb, sig);
+        if (has) {
+            p->id = p->id ? p->id : xstrdup(has->id);
+            continue;
+        }
+        strlist_push(&p->sigs, sig);
+        if (!restates(&e->signatures, sig))
+            strlist_push(&fresh, sig);
+    }
+    int rc = 0;
+    if (fresh.n == 0) {
+        p->kind = PLACE_KNOWN;
+    } else if (!e->extends) {
+        p->kind = PLACE_NEW;
+    } else if (!kb_get(kb, e->extends)) {
+        buf_printf(err, "%s extends '%s', which is not an entry in the %s base", e->id, e->extends,
+                   kb->project ? "project" : "global");
+        rc = -1;
+    } else {
+        p->kind = PLACE_EXTEND;
+        free(p->id);
+        p->id = xstrdup(e->extends);
+        strlist_free(&p->sigs);
+        commands_run(e, &runs);
+        for (size_t k = 0; k < fresh.n; k++) {
+            char *program = xstrndup(fresh.v[k], strcspn(fresh.v[k], ":"));
+            if (strlist_has(&runs, program))
+                strlist_push(&p->sigs, fresh.v[k]);
+            free(program);
+        }
+        if (p->sigs.n == 0) {
+            buf_printf(err,
+                       "%s extends %s, but none of its commands runs a program its "
+                       "signatures name",
+                       e->id, e->extends);
+            rc = -1;
+        }
+    }
+    strlist_free(&fresh);
+    strlist_free(&runs);
+    return rc;
+}
+
+static void placement_free(struct placement *p)
+{
+    free(p->id);
+    strlist_free(&p->sigs);
+}
+
+/* Place a finished, scrubbed draft in kb, and write what that changes. */
 static int intake(struct author *a, struct kb *kb, struct entry *e, enum author_outcome created,
                   struct author_result *r, struct buf *err)
 {
     int lock;
     if (write_begin(a, &lock, err) != 0)
         return -1;
-    struct strlist unlisted = STRLIST_INIT, fresh = STRLIST_INIT;
-    struct buf msg = BUF_INIT;
-    char *known = NULL, *near = NULL;
-    for (size_t k = 0; k < e->signatures.n; k++) {
-        const char *sig = e->signatures.v[k];
-        const struct entry *has = entry_listing(kb, sig, 0);
-        if (has) {
-            known = known ? known : xstrdup(has->id);
-            continue;
-        }
-        strlist_push(&unlisted, sig);
-        if (!restates(&e->signatures, sig))
-            strlist_push(&fresh, sig);
-    }
-    for (size_t k = 0; k < fresh.n && !near; k++) {
-        const struct entry *has = entry_listing(kb, fresh.v[k], 1);
-        near = has ? xstrdup(has->id) : NULL;
-    }
-
-    int rc = 0;
-    if (fresh.n == 0) {
-        result_known(kb, known, r);
-    } else if (near) {
-        struct buf text = BUF_INIT;
+    struct placement p;
+    struct buf msg = BUF_INIT, text = BUF_INIT;
+    int rc = place(kb, e, &p, err);
+    if (rc != 0) {
+        r->bad_draft = 1;
+    } else if (p.kind == PLACE_KNOWN) {
+        result_known(kb, p.id, r);
+    } else if (p.kind == PLACE_EXTEND) {
         draft_variation(e, &text);
-        rc = fold(a, kb, near, &fresh, e, text.ptr, AUTHOR_ENRICHED, r, err);
-        buf_free(&text);
+        rc = fold(a, kb, p.id, &p.sigs, 1, text.ptr, AUTHOR_ENRICHED, r, err);
     } else {
-        entry_set_list(e, "signatures", &unlisted);
+        entry_set_list(e, "signatures", &p.sigs);
         unique_id(kb, e);
         buf_printf(&msg, "vade: add %s", e->id);
         r->outcome = created;
         rc = store(a, kb, e, msg.ptr, r, err);
     }
     kb_unlock(lock);
-    strlist_free(&unlisted);
-    strlist_free(&fresh);
+    placement_free(&p);
     buf_free(&msg);
-    free(known);
-    free(near);
+    buf_free(&text);
     return rc;
 }
 
@@ -614,7 +733,7 @@ static int enrich(struct author *a, struct kb *kb, const char *id, const struct 
     if (rc == 0) {
         body = unwrap(reply.ptr);
         if (strncmp(body, "NO VARIATION", 12) == 0) {
-            rc = fold_locked(a, kb, id, &sigs, NULL, NULL, AUTHOR_NOTED, r, err);
+            rc = fold_locked(a, kb, id, &sigs, 0, NULL, AUTHOR_NOTED, r, err);
         } else {
             const char *h = line_starting(body, "### ");
             const char *nl = h ? strchr(h, '\n') : NULL;
@@ -627,7 +746,7 @@ static int enrich(struct author *a, struct kb *kb, const char *id, const struct 
                 rc = -1;
             } else {
                 r->scrubbed = entry_scrub(h, &clean);
-                rc = fold_locked(a, kb, id, &sigs, NULL, clean.ptr, AUTHOR_ENRICHED, r, err);
+                rc = fold_locked(a, kb, id, &sigs, 0, clean.ptr, AUTHOR_ENRICHED, r, err);
             }
         }
     }
@@ -664,7 +783,7 @@ static int note_duplicate(struct author *a, const struct view *v, const char *re
     } else {
         struct strlist sigs = STRLIST_INIT;
         strlist_push(&sigs, c->fine);
-        rc = fold_locked(a, owner(a, it->kb), id, &sigs, NULL, NULL, AUTHOR_DUPLICATE, r, err);
+        rc = fold_locked(a, owner(a, it->kb), id, &sigs, 0, NULL, AUTHOR_DUPLICATE, r, err);
         strlist_free(&sigs);
     }
     free(id);
@@ -801,7 +920,7 @@ static int edit_reachable(const char *before, const struct entry *e, struct buf 
 static int edit_fits(const struct kb *kb, const char *id, const struct entry *e, struct buf *err)
 {
     for (size_t k = 0; k < e->signatures.n; k++) {
-        const struct entry *has = entry_listing(kb, e->signatures.v[k], 0);
+        const struct entry *has = entry_listing(kb, e->signatures.v[k]);
         if (has && strcmp(has->id, id) != 0) {
             buf_printf(err, "signature '%s' already belongs to %s", e->signatures.v[k], has->id);
             return -1;
@@ -1174,7 +1293,7 @@ static int take_note(struct author *a, const struct entry *e, struct author_resu
             }
         }
         if (rc == 0)
-            rc = fold_locked(a, kb, e->id, &e->signatures, e, NULL, AUTHOR_NOTED, r, err);
+            rc = fold_locked(a, kb, e->id, &e->signatures, 1, NULL, AUTHOR_NOTED, r, err);
     }
     view_free(&v);
     return rc;
