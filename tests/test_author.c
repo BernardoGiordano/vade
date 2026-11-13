@@ -916,6 +916,51 @@ static void test_intake_project_stays_out_of_global(void)
     CHECK(strstr(global, "tar::-c,-f,-j") != NULL);
     free(global);
 
+    /* A draft with no scope that names a global entry joins it there. */
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: tar/list-archive\ntools: [tar]\nextends: tar/create-archive\n"
+                         "signatures: [\"tar::-f,-t\"]\n---\n" FOUR_SECTIONS("List.", "tar -tf a"),
+                         &r, &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_ENRICHED);
+    author_result_free(&r);
+    global = entry_file(&e, "tar/create-archive");
+    CHECK(strstr(global, "### List\n") != NULL);
+    free(global);
+
+    /* The same variation again brings only its signature. */
+    CHECK_INT(
+        author_add(&e.a,
+                   "---\nid: tar/list-verbose\ntools: [tar]\nextends: tar/create-archive\n"
+                   "signatures: [\"tar::-f,-t,-v\"]\n---\n" FOUR_SECTIONS("List.", "tar -tvf a"),
+                   &r, &err),
+        0);
+    CHECK_INT(r.outcome, AUTHOR_NOTED);
+    author_result_free(&r);
+    global = entry_file(&e, "tar/create-archive");
+    CHECK(strstr(global, "tar::-f,-t,-v") != NULL);
+    CHECK(strstr(strstr(global, "### List\n") + 1, "### List\n") == NULL);
+    free(global);
+
+    /* One whose scope keeps it in the project becomes a new entry there, naming nothing. */
+    CHECK_INT(author_add(&e.a,
+                         "---\nid: tar/unpack-release\ntools: [tar]\nscope: project\n"
+                         "extends: tar/create-archive\nsignatures: [\"tar::-f,-x\"]\n---\n"
+                         "" FOUR_SECTIONS("Unpack.", "tar -xf a"),
+                         &r, &err),
+              0);
+    CHECK_INT(r.outcome, AUTHOR_ADDED);
+    author_result_free(&r);
+    struct buf path = BUF_INIT;
+    buf_printf(&path, "%s/app/.vade/kb/tar/unpack-release.md", e.home);
+    char *unpack = test_slurp(path.ptr);
+    CHECK(unpack && strstr(unpack, "Unpack.") && !strstr(unpack, "extends:"));
+    free(unpack);
+    buf_free(&path);
+    global = entry_file(&e, "tar/create-archive");
+    CHECK(strstr(global, "Unpack.") == NULL);
+    free(global);
+
     /* The model is told it may choose, and its choice routes the same way. */
     CHECK_INT(sig_run(&e, "rsync::-a", "rsync", "rsync",
                       "---\nid: rsync/mirror\ntools: [rsync]\nscope: global\n---\n"

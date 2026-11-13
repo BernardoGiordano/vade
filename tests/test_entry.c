@@ -366,6 +366,12 @@ static void test_sections(void)
     e.body = xstrdup("## Variations\n### a\nA.\n\n## See also\ngit/x\n");
     entry_add_variation(&e, "### b\nB.");
     CHECK_STR(e.body, "## Variations\n### a\nA.\n\n### b\nB.\n\n## See also\ngit/x\n");
+
+    /* A variation under a heading the section already has is not added twice. */
+    CHECK_INT(entry_add_variation(&e, "\n### a \nSaid again.\n"), 1);
+    CHECK_INT(entry_add_variation(&e, "### See also\nNot a variation.\n"), 0);
+    CHECK(strstr(e.body, "Said again.") == NULL);
+    CHECK(strstr(e.body, "Not a variation.") != NULL);
     free(e.body);
 }
 

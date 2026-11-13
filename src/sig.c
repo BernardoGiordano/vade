@@ -248,11 +248,29 @@ static const struct embed embeds[] = {
 };
 
 static const char *const shells[] = {"bash", "dash", "fish", "ksh", "mksh", "sh", "zsh"};
+static const char shell_valopts[] = " -O -o --init-file --rcfile ";
+
+/*
+ * Programs that run a script named by their first operand and pass it the
+ * words after it, with the options of their own that take a value. A shell
+ * and any python count too.
+ */
+static const struct embed interpreters[] = {
+    {"lua", " -e -l "},
+    {"node", " -C -r --conditions --import --loader --require "},
+    {"nodejs", " -C -r --conditions --import --loader --require "},
+    {"perl", " -E -e "},
+    {"php", " -c -d -z "},
+    {"Rscript", " -e "},
+    {"ruby", " -C -E -I -e -r "},
+};
 
 static const char ssh_valopts[] =
     " -B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w ";
 static const char watch_valopts[] = " -n --interval ";
 static const char python_valopts[] = " -W -X ";
+
+static size_t skip_options(const char *const *argv, size_t argc, size_t j, const char *valopts);
 
 static const char *const trivial[] = {
     ".",       ":",        "[",        "[[",     "alias",   "bg",      "break", "cd",       "clear",
@@ -685,6 +703,19 @@ static int add_bare_bundle(const char *tool, const char *coarse, const char *wor
     return 1;
 }
 
+/* The value options of tool when it is an interpreter, or NULL when it is not. */
+static const char *interpreter(const char *tool)
+{
+    if (strncmp(tool, "python", 6) == 0)
+        return python_valopts;
+    if (tool_listed(shells, ARRAY_LEN(shells), tool))
+        return shell_valopts;
+    for (size_t k = 0; k < ARRAY_LEN(interpreters); k++)
+        if (strcmp(tool, interpreters[k].tool) == 0)
+            return interpreters[k].opts;
+    return NULL;
+}
+
 void sig_derive(const char *const *argv, size_t argc, struct sig *out)
 {
     static const struct spec nested = {"", "", "", 1};
@@ -735,11 +766,16 @@ void sig_derive(const char *const *argv, size_t argc, struct sig *out)
     if (sub.len)
         buf_printf(&coarse, ":%s", sub.ptr);
 
-    /* The tool's own option words, without global ones and the commands it runs. */
+    /*
+     * The tool's own option words, without global ones, the commands it runs
+     * and, for an interpreter, its script's: python3 run.py --out x.
+     */
     const struct embed *em = embed_find(tool);
     int ambient = root && tool_listed(ambient_tools, ARRAY_LEN(ambient_tools), tool);
+    const char *interp = interpreter(tool);
+    size_t end = interp ? skip_options(argv, argc, 1, interp) : argc;
     size_t *own = xreallocarray(NULL, argc ? argc : 1, sizeof *own), nown = 0;
-    for (size_t k = 1; k < argc && strcmp(argv[k], "--") != 0; k++) {
+    for (size_t k = 1; k < end && strcmp(argv[k], "--") != 0; k++) {
         if (skip[k] || (ambient && global_option(root, argv[k])))
             continue;
         own[nown++] = k;

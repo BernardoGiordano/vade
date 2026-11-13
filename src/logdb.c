@@ -33,6 +33,11 @@ static const char schema[] =
     "  id TEXT    PRIMARY KEY,"
     "  ts INTEGER NOT NULL" /* Unix milliseconds */
     ") STRICT, WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS lookups ("
+    "  id TEXT    PRIMARY KEY,"
+    "  n  INTEGER NOT NULL,"
+    "  ts INTEGER NOT NULL" /* Unix milliseconds of the last one */
+    ") STRICT, WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS quiz ("
     "  id     TEXT    PRIMARY KEY,"
     "  ts     INTEGER NOT NULL," /* Unix milliseconds of the last answer */
@@ -91,6 +96,7 @@ static const struct {
     {"invocations", "argv", STORED_COMMAND, "SELECT capture_id, seq, argv FROM invocations",
      "UPDATE invocations SET argv = ?3 WHERE capture_id = ?1 AND seq = ?2"},
     {"opened", "id", STORED_KEPT, NULL, NULL},
+    {"lookups", "id", STORED_KEPT, NULL, NULL},
     {"quiz", "id", STORED_KEPT, NULL, NULL},
     {"digests", "week", STORED_KEPT, NULL, NULL},
     {"digest_picks", "week", STORED_KEPT, NULL, NULL},
@@ -738,6 +744,39 @@ int logdb_open_last(sqlite3 *db, const char *id, long long *ts_ms, struct buf *e
     sqlite3_finalize(st);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE)
         return fail(db, err, "read opened");
+    return rc == SQLITE_ROW ? 0 : 1;
+}
+
+int logdb_lookup_mark(sqlite3 *db, const char *id, long long ts_ms, struct buf *err)
+{
+    static const char sql[] =
+        "INSERT INTO lookups (id, n, ts) VALUES (?1, 1, ?2)"
+        " ON CONFLICT (id) DO UPDATE SET n = n + 1, ts = MAX(ts, excluded.ts)";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return fail(db, err, "prepare lookups");
+    bind_text(st, 1, id);
+    sqlite3_bind_int64(st, 2, ts_ms);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : fail(db, err, "record lookup");
+}
+
+int logdb_lookup_last(sqlite3 *db, const char *id, long long *n, long long *ts_ms, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT n, ts FROM lookups WHERE id = ?1", -1, &st, NULL) !=
+        SQLITE_OK)
+        return fail(db, err, "prepare lookups");
+    bind_text(st, 1, id);
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        *n = sqlite3_column_int64(st, 0);
+        *ts_ms = sqlite3_column_int64(st, 1);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return fail(db, err, "read lookups");
     return rc == SQLITE_ROW ? 0 : 1;
 }
 

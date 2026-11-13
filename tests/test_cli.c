@@ -1716,10 +1716,11 @@ static void test_project_shelf(void)
     CHECK_INT(mkdir_p(other.ptr, 0755), 0);
     CHECK_INT(kb_git_init(repo.ptr, &err), 0);
     CHECK_INT(kb_git_init(other.ptr, &err), 0);
+    test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
     CHECK_INT(chdir(repo.ptr), 0);
 
-    /* No global base, no .vade/kb, and no --project: an unscoped draft still lands on the
-       repository's own shelf, not nowhere. */
+    /* No .vade/kb and no --project: an unscoped draft still lands on the repository's own
+       shelf, not in the global base. */
     struct result r = CLI("{\"command\": \"jq .a\", \"session_id\": \"s1\"}", "capture");
     result_free(&r);
     struct fake_model *model = use_model();
@@ -1745,6 +1746,7 @@ static void test_project_shelf(void)
     CHECK_INT(kb_find_shelf(other.ptr, &other_shelf, &other_name, &err), 1);
     CHECK(strcmp(other_shelf.ptr, shelf_root.ptr) != 0);
     CHECK_STR(other_name.ptr, "other");
+    CHECK(access(other_shelf.ptr, F_OK) != 0);
     struct result ro = CLI(NULL, "init", "--project");
     CHECK_INT(ro.rc, 0);
     CHECK(strstr(ro.out, "promoted") == NULL);
@@ -1757,6 +1759,7 @@ static void test_project_shelf(void)
     CHECK(strstr(r.out, "with 1 entry promoted from the shelf") != NULL);
     result_free(&r);
     CHECK(access(".vade/kb/jq/pick.md", F_OK) == 0);
+    *strrchr(shelf_root.ptr, '/') = '\0';
     CHECK(access(shelf_root.ptr, F_OK) != 0);
 
     buf_free(&repo);

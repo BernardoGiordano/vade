@@ -704,6 +704,7 @@ static void put_scalar(struct buf *b, const char *s)
     buf_putc(b, '"');
 }
 
+/* Set key's line in the frontmatter to value, or drop it when value is NULL. */
 static void front_put(struct entry *e, const char *key, const char *value)
 {
     struct buf out = BUF_INIT;
@@ -716,14 +717,15 @@ static void front_put(struct entry *e, const char *key, const char *value)
             continue;
         skipping = 0;
         if (!done && l.n > klen && memcmp(l.s, key, klen) == 0 && l.s[klen] == ':') {
-            buf_printf(&out, "%s: %s\n", key, value);
+            if (value)
+                buf_printf(&out, "%s: %s\n", key, value);
             done = skipping = 1;
             continue;
         }
         buf_put(&out, l.s, l.n);
         buf_putc(&out, '\n');
     }
-    if (!done)
+    if (!done && value)
         buf_printf(&out, "%s: %s\n", key, value);
     free(e->front);
     e->front = buf_detach(&out);
@@ -732,16 +734,18 @@ static void front_put(struct entry *e, const char *key, const char *value)
 void entry_set(struct entry *e, const char *key, const char *value)
 {
     struct buf v = BUF_INIT;
-    put_scalar(&v, value);
-    front_put(e, key, v.ptr);
+    if (value)
+        put_scalar(&v, value);
+    front_put(e, key, value ? v.ptr : NULL);
     buf_free(&v);
     char **field = strcmp(key, "id") == 0         ? &e->id
                    : strcmp(key, "verified") == 0 ? &e->verified
                    : strcmp(key, "scope") == 0    ? &e->scope
+                   : strcmp(key, "extends") == 0  ? &e->extends
                                                   : NULL;
     if (field) {
         free(*field);
-        *field = xstrdup(value);
+        *field = value ? xstrdup(value) : NULL;
     }
 }
 
@@ -1231,13 +1235,36 @@ void entry_variations(const char *body, struct strlist *commands, struct strlist
     free(section);
 }
 
-void entry_add_variation(struct entry *e, const char *text)
+/* Whether a line of [start, end) repeats the heading that opens t. */
+static int has_heading(const char *start, const char *end, const char *t, size_t tn)
+{
+    const char *h = t;
+    size_t hn = strcspn(t, "\n");
+    hn = hn < tn ? hn : tn;
+    trim(&h, &hn);
+    if (hn <= 4 || strncmp(h, "### ", 4) != 0)
+        return 0;
+    struct line l;
+    for (const char *p = start; p < end && next_line(&p, &l);) {
+        const char *s = l.s;
+        size_t n = l.n;
+        trim(&s, &n);
+        if (n == hn && memcmp(s, h, hn) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+int entry_add_variation(struct entry *e, const char *text)
 {
     const char *start, *end, *t = text;
     size_t tn = strlen(text);
     struct buf b = BUF_INIT;
     trim(&t, &tn);
-    if (find_section(e->body, "Variations", &start, &end)) {
+    int found = find_section(e->body, "Variations", &start, &end);
+    if (found && has_heading(start, end, t, tn))
+        return 1;
+    if (found) {
         size_t keep = (size_t)(end - e->body);
         while (keep && isspace((unsigned char)e->body[keep - 1]))
             keep--;
@@ -1260,6 +1287,7 @@ void entry_add_variation(struct entry *e, const char *text)
     }
     free(e->body);
     e->body = buf_detach(&b);
+    return 0;
 }
 
 /* Secrets ------------------------------------------------------------------ */

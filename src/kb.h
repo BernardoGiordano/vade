@@ -35,18 +35,23 @@ struct kb {
 /* $VADE_HOME/kb. */
 int kb_global_root(struct buf *root, struct buf *err);
 
-/* The nearest .vade/kb at or above dir that is not the global base. Returns 1 when found. */
+/*
+ * The nearest .vade/kb at or above dir that is not a global base, this vade's
+ * or the default one in $HOME/.vade. Returns 1 when found.
+ */
 int kb_find_project(const char *dir, struct buf *root, struct buf *name);
 
 /*
  * dir's shelf: $VADE_HOME/shelf/<key>/kb, where key comes from dir's git remote, or its
- * repository's path when it has none. root and name are set as kb_find_project's are, and
- * the directory is created so a later kb_load never fails on it. Returns 1 when dir is
- * inside a git work tree, 0 when it is not, -1 on an error (root and name are untouched).
+ * repository's path when it has none. root and name are set as kb_find_project's are. The
+ * directory appears with the first entry written there, and kb_load reads a missing one as
+ * empty. Returns 1 when dir is inside a git work tree other than the global base's, 0 when
+ * it is not, -1 on an error (root and name are untouched).
  */
 int kb_find_shelf(const char *dir, struct buf *root, struct buf *name, struct buf *err);
 
-/* Load root/index.tsv, or scan the entry files when there is no index yet. */
+/* Load root/index.tsv, or scan the entry files when there is no index yet. A missing root is an
+   empty base. */
 int kb_load(struct kb *kb, const char *root, const char *scope, int project, struct buf *err);
 void kb_free(struct kb *kb);
 
@@ -72,6 +77,7 @@ int kb_index_parse(const char *text, struct kb *kb, struct buf *warn, struct buf
 const struct entry *kb_get(const struct kb *kb, const char *id);
 
 int kb_read_entry(const struct kb *kb, const char *id, struct entry *e, struct buf *err);
+/* Write e's file, refusing one larger than ENTRY_MAX_SIZE, which no read would load. */
 int kb_write_entry(const struct kb *kb, const struct entry *e, struct buf *err);
 void kb_entry_path(const struct kb *kb, const char *id, struct buf *path);
 
@@ -121,8 +127,8 @@ struct view {
     struct entry *ents; /* the copies the items point at */
 };
 
-/* Load the global base and, when cwd is inside a project (one with its own .vade/kb, or
-   failing that its shelf), the project base. */
+/* Load the global base and, when cwd is inside a project, the project base: its own .vade/kb,
+   or failing that, once the global base exists, its shelf. */
 int kbset_open(struct kbset *s, const char *cwd, struct buf *err);
 void kbset_free(struct kbset *s);
 

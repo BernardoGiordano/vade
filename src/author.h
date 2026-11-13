@@ -31,8 +31,10 @@
  *                           commands run
  *   neither                 a new entry, under an id no entry uses
  *
- * Sharing a program never joins two operations; only the drafter does. An
- * existing entry is never replaced. Drafting runs outside the write lock; the
+ * Sharing a program never joins two operations; only the drafter does. A
+ * draft with no scope goes to the base of the entry it names. One whose scope
+ * puts it in the other base becomes a new entry there. An existing entry is
+ * never replaced. Drafting runs outside the write lock; the
  * lock covers only the decision and the write.
  */
 

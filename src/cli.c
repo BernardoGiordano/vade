@@ -442,13 +442,14 @@ static int init_project(const char *cwd, struct term *out, struct term *err)
         term_say(err, "%s", e.ptr);
         goto done;
     }
+    found = found && stat(shelf_root.ptr, &st) == 0 && S_ISDIR(st.st_mode);
     if (mkdir_p(root.ptr, 0755) != 0) {
         term_say(err, "create %s: %s", root.ptr, strerror(errno));
         goto done;
     }
 
     size_t promoted = 0;
-    if (found == 1) {
+    if (found) {
         struct kb dst;
         memset(&dst, 0, sizeof dst);
         dst.root = xstrdup(root.ptr);
@@ -458,6 +459,9 @@ static int init_project(const char *cwd, struct term *out, struct term *err)
         kb_free(&dst);
         if (!ok)
             goto done;
+
+        /* The shelf's own directory holds nothing but its kb. */
+        *strrchr(shelf_root.ptr, '/') = '\0';
         if (remove_tree(shelf_root.ptr) != 0)
             term_say(out, "the shelf at %s could not be removed: %s; remove it by hand",
                      shelf_root.ptr, strerror(errno));

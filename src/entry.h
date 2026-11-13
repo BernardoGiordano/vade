@@ -51,7 +51,7 @@ int entry_check_body(const char *body, struct buf *err);
 /* Whether a section says no more than None, Nothing or N/A, as a list item or not. */
 int entry_says_none(const char *section);
 
-/* Set a frontmatter key, replacing its line or adding one. */
+/* Set a frontmatter key, replacing its line or adding one. A NULL value drops the key. */
 void entry_set(struct entry *e, const char *key, const char *value);
 void entry_set_list(struct entry *e, const char *key, const struct strlist *items);
 
@@ -61,8 +61,12 @@ void entry_text(const struct entry *e, struct buf *out);
 /* Text of the section with this heading, trimmed, or NULL. */
 char *entry_section(const char *body, const char *name);
 
-/* Append text as the last item of the Variations section, creating it when missing. */
-void entry_add_variation(struct entry *e, const char *text);
+/*
+ * Append text as the last item of the Variations section, creating it when
+ * missing. Returns 1, changing nothing, when a variation already has the
+ * ### heading text opens with.
+ */
+int entry_add_variation(struct entry *e, const char *text);
 
 /*
  * Split a stream of entries written back to back, as an agent replies. Each

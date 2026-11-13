@@ -297,10 +297,11 @@ static void test_tools(void)
 }
 
 /*
- * A lookup that renders a card marks that entry opened in log.db, the way the
- * CLI's own reads do. Several matches and an id it cannot read mark nothing.
+ * A lookup that renders a card counts a lookup of that entry in log.db, and
+ * leaves opened, the person's own reading, alone. Several matches and an id it
+ * cannot read count nothing.
  */
-static void test_marks_opened(void)
+static void test_counts_lookups(void)
 {
     struct mcp m;
     struct buf err = BUF_INIT, reply = BUF_INIT;
@@ -312,17 +313,20 @@ static void test_marks_opened(void)
     CHECK_INT(mcp_open(&m, NULL, &err), 0);
 
     mcp_handle(&m, LOOKUP("git merge --no-ff topic"), &reply);
+    mcp_handle(&m, LOOKUP("git/merge-branch"), &reply);
     mcp_handle(&m, LOOKUP("git"), &reply);       /* several matches */
     mcp_handle(&m, LOOKUP("git/ghost"), &reply); /* its file is gone */
     mcp_close(&m);
 
     sqlite3 *db = NULL;
-    long long ts = 0;
+    long long n = 0, ts = 0;
     CHECK_INT(capture_open(&db, &err), 0);
-    CHECK_INT(logdb_open_last(db, "git/merge-branch", &ts, &err), 0);
+    CHECK_INT(logdb_lookup_last(db, "git/merge-branch", &n, &ts, &err), 0);
+    CHECK_INT(n, 2);
     CHECK(ts > 0);
-    CHECK_INT(logdb_open_last(db, "git/rebase-autosquash", &ts, &err), 1);
-    CHECK_INT(logdb_open_last(db, "git/ghost", &ts, &err), 1);
+    CHECK_INT(logdb_lookup_last(db, "git/rebase-autosquash", &n, &ts, &err), 1);
+    CHECK_INT(logdb_lookup_last(db, "git/ghost", &n, &ts, &err), 1);
+    CHECK_INT(logdb_open_last(db, "git/merge-branch", &ts, &err), 1);
     sqlite3_close(db);
 
     buf_free(&err);
@@ -383,6 +387,6 @@ void suite_mcp(void)
 {
     RUN(test_protocol);
     RUN(test_tools);
-    RUN(test_marks_opened);
+    RUN(test_counts_lookups);
     RUN(test_serve);
 }

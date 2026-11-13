@@ -16,8 +16,9 @@
  *   vade_lookup(query)  the entry for a command, signature, id or phrase
  *   vade_list(tool)     the entries that involve a tool, or all of them
  *
- * A vade_lookup that renders an entry's card marks it opened in log.db, the
- * disposable state the CLI's own reads already write to.
+ * A vade_lookup that renders an entry's card counts a lookup of it in log.db,
+ * the disposable state the CLI's own reads already write to. That count stays
+ * apart from what the person opened, which schedules vade quiz.
  */
 
 #define MCP_MAX_MESSAGE (1u << 20)

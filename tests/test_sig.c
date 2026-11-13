@@ -69,6 +69,13 @@ static void test_derive(void)
         {"foo -Wno-x", "foo", "foo::-Wno-x"},
         {"foo -print0", "foo", "foo::-print0"},
         {"foo -std=c11", "foo", "foo::-std"},
+
+        /* An interpreter's words after its script are the script's own. */
+        {"python3 run.py --out x --part-minutes 5", "python3", "python3"},
+        {"python3.12 -u -W ignore run.py -v", "python3.12", "python3.12::-W,-u"},
+        {"node --require ts-node/register app.js --port 3", "node", "node::--require"},
+        {"bash -x deploy.sh --force", "bash", "bash::-x"},
+        {"ruby -e 'p 1' -w", "ruby", "ruby::-e"},
         {"foo -foo_bar", "foo", "foo::-foo_bar"},
         {"foo -abcdefghi", "foo", "foo::-abcdefghi"},
         {"keytool -list -v -keystore s.p12", "keytool", "keytool::-keystore,-list,-v"},

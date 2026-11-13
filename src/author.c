@@ -297,7 +297,15 @@ static struct kb *route(const struct author *a, const struct entry *e)
         return a->target;
     if (!s->has_project)
         return &s->global;
-    return s->has_global && e->scope && strcmp(e->scope, "global") == 0 ? &s->global : &s->project;
+    if (!s->has_global)
+        return &s->project;
+    if (e->scope)
+        return strcmp(e->scope, "global") == 0 ? &s->global : &s->project;
+
+    /* With no scope, a draft that names an entry goes where that entry is. */
+    if (e->extends && !kb_get(&s->project, e->extends) && kb_get(&s->global, e->extends))
+        return &s->global;
+    return &s->project;
 }
 
 /* Take the write lock and read both bases again, to see what others wrote during a draft. */
@@ -444,13 +452,16 @@ static int fold(struct author *a, struct kb *kb, const char *id, const struct st
             add_tools(&e, &tools);
             strlist_free(&tools);
         }
-        if (variation) {
-            entry_add_variation(&e, variation);
+        r->outcome = outcome;
+        if (variation && entry_add_variation(&e, variation) == 0) {
             buf_printf(&msg, "vade: enrich %s with %s", id, fresh.v[0]);
         } else {
             buf_printf(&msg, "vade: note %s in %s", fresh.v[0], id);
+
+            /* A variation the entry already has adds only its signatures. */
+            if (variation)
+                r->outcome = AUTHOR_NOTED;
         }
-        r->outcome = outcome;
         rc = store(a, kb, &e, msg.ptr, r, err);
     }
     entry_free(&e);
@@ -629,9 +640,12 @@ struct placement {
  * Decide where draft e goes in kb, the base it belongs in. A signature an entry
  * lists stays there. A draft joins an entry only when it names it with extends,
  * and brings only the signatures of programs its commands run. Any other draft
- * is a new entry. Returns -1, with why in err, when the draft cannot go anywhere.
+ * is a new entry, as is one whose scope keeps it out of other, the base that
+ * holds the entry it names. Returns -1, with why in err, when the draft cannot
+ * go anywhere.
  */
-static int place(const struct kb *kb, const struct entry *e, struct placement *p, struct buf *err)
+static int place(const struct kb *kb, const struct kb *other, const struct entry *e,
+                 struct placement *p, struct buf *err)
 {
     struct strlist fresh = STRLIST_INIT, runs = STRLIST_INIT;
     memset(p, 0, sizeof *p);
@@ -649,7 +663,7 @@ static int place(const struct kb *kb, const struct entry *e, struct placement *p
     int rc = 0;
     if (fresh.n == 0) {
         p->kind = PLACE_KNOWN;
-    } else if (!e->extends) {
+    } else if (!e->extends || (!kb_get(kb, e->extends) && other && kb_get(other, e->extends))) {
         p->kind = PLACE_NEW;
     } else if (!kb_get(kb, e->extends)) {
         buf_printf(err, "%s extends '%s', which is not an entry in the %s base", e->id, e->extends,
@@ -695,7 +709,11 @@ static int intake(struct author *a, struct kb *kb, struct entry *e, enum author_
         return -1;
     struct placement p;
     struct buf msg = BUF_INIT, text = BUF_INIT;
-    int rc = place(kb, e, &p, err);
+    struct kbset *s = a->kbs;
+    const struct kb *other = kb == &s->project ? (s->has_global ? &s->global : NULL)
+                             : s->has_project  ? &s->project
+                                               : NULL;
+    int rc = place(kb, other, e, &p, err);
     if (rc != 0) {
         r->bad_draft = 1;
     } else if (p.kind == PLACE_KNOWN) {
@@ -704,6 +722,7 @@ static int intake(struct author *a, struct kb *kb, struct entry *e, enum author_
         draft_variation(e, &text);
         rc = fold(a, kb, p.id, &p.sigs, 1, text.ptr, AUTHOR_ENRICHED, r, err);
     } else {
+        entry_set(e, "extends", NULL);
         entry_set_list(e, "signatures", &p.sigs);
         unique_id(kb, e);
         buf_printf(&msg, "vade: add %s", e->id);

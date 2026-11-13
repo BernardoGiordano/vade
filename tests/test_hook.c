@@ -269,7 +269,7 @@ static void test_session_end(void)
     CHECK(strstr(log, "asking ") != NULL && strstr(log, "on 2 signatures") != NULL);
     CHECK(strstr(log, "added      make/parallel-test") != NULL);
     CHECK(strstr(log, "vade: rejected a draft: ") != NULL);
-    CHECK(strstr(log, "no drafts: no model is configured") != NULL);
+    CHECK(strstr(log, "1 signature left for vade write: no model is configured") != NULL);
     free(log);
     CHECK(access("kb/make/parallel-test.md", F_OK) == 0);
     char *argv = test_slurp("claude.argv");
@@ -323,6 +323,9 @@ static void test_session_end(void)
     log = session_end("s3", 1, &rc);
     CHECK(strstr(log, "no entries: NONE") != NULL);
     CHECK(strstr(log, "declined   -                             curl::-S,-f,-s") != NULL);
+
+    /* What the agent covered leaves no model to miss. */
+    CHECK(strstr(log, "no model") == NULL);
     free(log);
 
     /* A session of everyday commands costs no resume and no draft. */

@@ -256,6 +256,24 @@ static void test_opened(void)
     buf_free(&err);
 }
 
+static void test_lookups(void)
+{
+    sqlite3 *db;
+    struct buf err = BUF_INIT;
+    long long n = -1, ts = -1;
+    CHECK_INT(logdb_open(":memory:", &db, &err), 0);
+    CHECK_INT(logdb_lookup_last(db, "git/x", &n, &ts, &err), 1);
+    CHECK_INT(n, -1);
+    CHECK_INT(logdb_lookup_mark(db, "git/x", 900, &err), 0);
+    CHECK_INT(logdb_lookup_mark(db, "git/x", 700, &err), 0);
+    CHECK_INT(logdb_lookup_last(db, "git/x", &n, &ts, &err), 0);
+    CHECK_INT(n, 2);
+    CHECK_INT(ts, 900);
+    CHECK_INT(logdb_open_last(db, "git/x", &ts, &err), 1);
+    sqlite3_close(db);
+    buf_free(&err);
+}
+
 static int record_use(const struct queue_item *u, void *ud)
 {
     struct buf *b = ud;
@@ -609,6 +627,7 @@ void suite_logdb(void)
     RUN(test_error_paths);
     RUN(test_schema_version);
     RUN(test_opened);
+    RUN(test_lookups);
     RUN(test_agent_uses);
     RUN(test_user_sigs);
     RUN(test_digest_storage);

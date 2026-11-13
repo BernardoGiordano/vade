@@ -33,18 +33,34 @@ static int is_dir(const char *path)
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+/* Whether path is this vade's global base, or the default one in $HOME/.vade. */
+static int is_global(const char *path)
+{
+    struct buf global = BUF_INIT, gerr = BUF_INIT;
+    char gpath[PATH_MAX];
+    const char *home = getenv("HOME");
+    int is = kb_global_root(&global, &gerr) == 0 && realpath(global.ptr, gpath) &&
+             strcmp(path, gpath) == 0;
+    buf_reset(&global);
+    if (!is && home && *home) {
+        buf_printf(&global, "%s/.vade/kb", home);
+        is = realpath(global.ptr, gpath) && strcmp(path, gpath) == 0;
+    }
+    buf_free(&global);
+    buf_free(&gerr);
+    return is;
+}
+
 int kb_find_project(const char *dir, struct buf *root, struct buf *name)
 {
-    struct buf global = BUF_INIT, gerr = BUF_INIT, cand = BUF_INIT;
-    char gpath[PATH_MAX], cpath[PATH_MAX];
-    int have_global = kb_global_root(&global, &gerr) == 0 && realpath(global.ptr, gpath);
+    struct buf cand = BUF_INIT;
+    char cpath[PATH_MAX];
     char *cur = xstrdup(dir);
     int found = 0;
     for (;;) {
         buf_reset(&cand);
         buf_printf(&cand, "%s/.vade/kb", strcmp(cur, "/") == 0 ? "" : cur);
-        if (is_dir(cand.ptr) && realpath(cand.ptr, cpath) &&
-            !(have_global && strcmp(cpath, gpath) == 0)) {
+        if (is_dir(cand.ptr) && realpath(cand.ptr, cpath) && !is_global(cpath)) {
             const char *base = strrchr(cur, '/');
             buf_puts(root, cand.ptr);
             buf_puts(name, base && base[1] ? base + 1 : "root");
@@ -60,8 +76,6 @@ int kb_find_project(const char *dir, struct buf *root, struct buf *name)
             *slash = '\0';
     }
     free(cur);
-    buf_free(&global);
-    buf_free(&gerr);
     buf_free(&cand);
     return found;
 }
@@ -103,30 +117,56 @@ static char *git_line(const char *dir, const char *const *args)
     return buf_detach(&out);
 }
 
+/*
+ * A remote as a shelf key: no scheme, credentials or .git suffix, so the ssh
+ * and https spellings of one repository share a shelf and no token reaches a
+ * path.
+ */
+static void remote_key(const char *url, struct buf *out)
+{
+    const char *s = strstr(url, "://");
+    s = s ? s + 3 : url;
+    const char *end = s + strcspn(s, "/");
+    for (const char *p = s; p < end; p++)
+        if (*p == '@')
+            s = p + 1;
+    size_t n = strlen(s);
+    while (n && s[n - 1] == '/')
+        n--;
+    if (n > 4 && strncmp(s + n - 4, ".git", 4) == 0)
+        n -= 4;
+    buf_put(out, s, n);
+}
+
 int kb_find_shelf(const char *dir, struct buf *root, struct buf *name, struct buf *err)
 {
     static const char *const toplevel[] = {"rev-parse", "--show-toplevel", NULL};
     static const char *const remote_url[] = {"remote", "get-url", "origin", NULL};
+    char tpath[PATH_MAX];
     char *top = git_line(dir, toplevel);
-    if (!top)
+
+    /* The global base is a repository of its own, and no project. */
+    if (!top || (realpath(top, tpath) && is_global(tpath))) {
+        free(top);
         return 0;
+    }
     char *remote = git_line(dir, remote_url);
-    struct buf home = BUF_INIT, key = BUF_INIT;
+    struct buf home = BUF_INIT, from = BUF_INIT, key = BUF_INIT;
     int rc = vade_home(&home);
     if (rc != 0) {
         buf_puts(err, "neither VADE_HOME nor HOME is set");
     } else {
-        shelf_key(remote ? remote : top, &key);
+        if (remote)
+            remote_key(remote, &from);
+        else
+            buf_puts(&from, top);
+        shelf_key(from.ptr, &key);
         buf_printf(root, "%s/shelf/%s/kb", home.ptr, key.ptr);
-        if (mkdir_p(root->ptr, 0755) != 0) {
-            buf_printf(err, "create %s: %s", root->ptr, strerror(errno));
-            rc = -1;
-        } else {
-            const char *base = strrchr(top, '/');
-            buf_puts(name, base && base[1] ? base + 1 : "root");
-        }
+        const char *base = strrchr(top, '/');
+        buf_puts(name, base && base[1] ? base + 1 : "root");
     }
     buf_free(&home);
+    buf_free(&from);
     buf_free(&key);
     free(top);
     free(remote);
@@ -346,6 +386,10 @@ int kb_load(struct kb *kb, const char *root, const char *scope, int project, str
     int rc;
     if (read_file(path.ptr, INDEX_MAX_SIZE, &text) == 0) {
         rc = kb_index_parse(text.ptr, kb, &warn, err);
+    } else if (errno == ENOENT && !is_dir(root)) {
+
+        /* A shelf has no directory until something is written to it. */
+        rc = 0;
     } else if (errno == ENOENT) {
         rc = kb_scan(root, kb, &warn, err);
     } else {
@@ -416,12 +460,20 @@ int kb_read_entry(const struct kb *kb, const char *id, struct entry *e, struct b
 int kb_write_entry(const struct kb *kb, const struct entry *e, struct buf *err)
 {
     struct buf path = BUF_INIT, text = BUF_INIT;
+    entry_text(e, &text);
+
+    /* Reads refuse a file past the limit, so no write may make one. */
+    if (text.len > ENTRY_MAX_SIZE) {
+        buf_printf(err, "%s would be %zu bytes, past the %u-byte limit for an entry", e->id,
+                   text.len, ENTRY_MAX_SIZE);
+        buf_free(&text);
+        return -1;
+    }
     kb_entry_path(kb, e->id, &path);
     char *slash = strrchr(path.ptr, '/');
     *slash = '\0';
     int rc = mkdir_p(path.ptr, 0755);
     *slash = '/';
-    entry_text(e, &text);
     if (rc == 0)
         rc = write_file(path.ptr, text.ptr, text.len);
     if (rc != 0)
@@ -598,9 +650,9 @@ int kbset_open(struct kbset *s, const char *cwd, struct buf *err)
     }
     buf_reset(&root);
     int found = rc == 0 && cwd ? kb_find_project(cwd, &root, &name) : 0;
-    if (rc == 0 && cwd && !found) {
-        buf_reset(&root);
-        buf_reset(&name);
+
+    /* Once vade has a global base, a repository with no base of its own has a shelf. */
+    if (rc == 0 && cwd && !found && s->has_global) {
         found = kb_find_shelf(cwd, &root, &name, err);
         rc = found >= 0 ? 0 : -1;
     }

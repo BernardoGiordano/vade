@@ -314,6 +314,23 @@ static int model_entries(struct author *a, sqlite3 *db, const char *session, str
     return rc;
 }
 
+/* What no model leaves undrafted: after an agent ran, only what it left, if anything. */
+static void say_no_model(sqlite3 *db, const struct kbset *kbs, const char *session, int agent,
+                         struct term *log)
+{
+    struct worth_list left = {NULL, 0, 0};
+    struct buf e = BUF_INIT;
+    if (!agent)
+        term_line(log, "no drafts: no model is configured in config.toml");
+    else if (worth_session(db, kbs, session, &left, &e) != 0)
+        term_say(log, "%s", e.ptr);
+    else if (left.n)
+        term_line(log, "%zu signature%s left for vade write: no model is configured in config.toml",
+                  left.n, left.n == 1 ? "" : "s");
+    worth_list_free(&left);
+    buf_free(&e);
+}
+
 int hook_session_end(const char *session, const char *cwd, const struct harness *h, FILE *f)
 {
     struct term t, *log = &t;
@@ -371,7 +388,8 @@ int hook_session_end(const char *session, const char *cwd, const struct harness 
             .review_project = cfg.project_review,
             .route = 1,
         };
-        if (h && cfg.resume && harness_resumes(h))
+        int agent = h && cfg.resume && harness_resumes(h);
+        if (agent)
             agent_entries(&a, db, &cfg, h, session, &q, log);
         buf_reset(&e);
         int m = model_init(&model, &cfg, &e);
@@ -380,7 +398,7 @@ int hook_session_end(const char *session, const char *cwd, const struct harness 
             a.model = &model;
             rc = model_entries(&a, db, session, log);
         } else if (m > 0) {
-            term_line(log, "no drafts: no model is configured in config.toml");
+            say_no_model(db, &kbs, session, agent, log);
         } else {
             term_say(log, "config.toml: %s", e.ptr);
             rc = -1;

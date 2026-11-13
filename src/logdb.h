@@ -8,9 +8,10 @@
 
 /*
  * log.db: raw captures and the invocations derived from them, plus when each
- * entry was last opened and last answered in the quiz, which entries each
- * week's digest picked, what authoring learned about queued signatures, and
- * each agent's last vade wrap. Disposable; nothing in it is committed anywhere.
+ * entry was last opened and last answered in the quiz, how often agents looked
+ * each one up, which entries each week's digest picked, what authoring learned
+ * about queued signatures, and each agent's last vade wrap. Disposable; nothing
+ * in it is committed anywhere.
  */
 
 /* The agent name of commands typed at the user's own shell. */
@@ -172,6 +173,12 @@ int logdb_open_mark(sqlite3 *db, const char *id, long long ts_ms, struct buf *er
 
 /* When the user last read entry id. Returns 1 when they never have. */
 int logdb_open_last(sqlite3 *db, const char *id, long long *ts_ms, struct buf *err);
+
+/* Record that an agent looked entry id up over vade mcp at ts_ms. The quiz never reads this. */
+int logdb_lookup_mark(sqlite3 *db, const char *id, long long ts_ms, struct buf *err);
+
+/* How many times agents looked entry id up, and when last. Returns 1 when they never have. */
+int logdb_lookup_last(sqlite3 *db, const char *id, long long *n, long long *ts_ms, struct buf *err);
 
 /* Record whether the user knew the answer to entry id's question. A yes extends its streak. */
 int logdb_quiz_answer(sqlite3 *db, const char *id, int knew, long long ts_ms, struct buf *err);
