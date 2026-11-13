@@ -89,19 +89,41 @@ static const struct spec specs[] = {
     {"yum", "", "", 1},
 };
 
-/* Commands that run another command given as their remaining arguments. */
+/*
+ * Commands that run another command given as their remaining arguments. A
+ * path of several words matches with the options of each level between them,
+ * so kubectl -n prod exec matches kubectl exec.
+ */
 struct runner {
     const char *path;
     const char *valopts;
-    int npos;        /* positional words between the options and the inner command */
+    int npos;        /* positional words between the options and the inner command, or DASHDASH */
     int transparent; /* the runner is not an invocation of its own */
     const char *own; /* words that make it a command of its own instead of a runner */
 };
+
+/* The inner command follows the first --, as in kubectl exec pod -c app -- ls. */
+#define DASHDASH (-1)
 
 static const char rtk_own[] =
     " cc-economics config deps discover format gain help hook hook-audit init json learn lint "
     "llm-proxy log methods pipe pipeline plugins recall rewrite session smart tasks telemetry "
     "trust untrust verify ";
+
+/* Container runners read one positional word, the container, image or service, before the command.
+ */
+static const char container_exec_valopts[] =
+    " -e --env --env-file -u --user -w --workdir --detach-keys ";
+static const char container_run_valopts[] =
+    " -a --attach --add-host --cap-add --cap-drop --cgroupns --cidfile -c --cpu-shares --cpus "
+    "--cpuset-cpus --device --dns --entrypoint -e --env --env-file --expose --gpus --group-add -h "
+    "--hostname --ip --ipc -l --label --label-file --link --log-driver --log-opt -m --memory "
+    "--memory-swap --mount --name --net --network --network-alias --pid --platform -p --publish "
+    "--pull --restart --runtime --security-opt --shm-size --stop-signal --stop-timeout --sysctl "
+    "--tmpfs --ulimit -u --user --userns -v --volume --volumes-from -w --workdir ";
+static const char compose_exec_valopts[] = " -e --env --index -u --user -w --workdir ";
+static const char compose_run_valopts[] =
+    " --entrypoint -e --env -l --label --name -p --publish -u --user -v --volume -w --workdir ";
 
 static const struct runner runners[] = {
     {"builtin", "", 0, 1, ""},
@@ -110,8 +132,15 @@ static const struct runner runners[] = {
     {"caffeinate", " -t -w ", 0, 1, ""},
     {"command", "", 0, 1, " -v -V "},
     {"doas", " -u -C ", 0, 1, ""},
+    {"docker compose exec", compose_exec_valopts, 1, 0, ""},
+    {"docker compose run", compose_run_valopts, 1, 0, ""},
+    {"docker exec", container_exec_valopts, 1, 0, ""},
+    {"docker run", container_run_valopts, 1, 0, ""},
+    {"docker-compose exec", compose_exec_valopts, 1, 0, ""},
+    {"docker-compose run", compose_run_valopts, 1, 0, ""},
     {"env", " -u -C -S --unset --chdir --split-string ", 0, 1, ""},
     {"exec", " -a ", 0, 1, ""},
+    {"kubectl exec", "", DASHDASH, 0, ""},
     {"nice", " -n --adjustment ", 0, 1, ""},
     {"nohup", "", 0, 1, ""},
     {"npm exec", " -p --package -w --workspace ", 0, 0, ""},
@@ -120,6 +149,8 @@ static const struct runner runners[] = {
     {"pnpm dlx", "", 0, 0, ""},
     {"pnpm exec", "", 0, 0, ""},
     {"pnpx", "", 0, 1, ""},
+    {"podman exec", container_exec_valopts, 1, 0, ""},
+    {"podman run", container_run_valopts, 1, 0, ""},
     {"poetry run", "", 0, 0, ""},
     {"rtk", "", 0, 1, rtk_own},
     {"rtk bypass", "", 0, 1, ""},
@@ -147,17 +178,23 @@ static const char *const attached_tools[] = {
     "mysqlshow", "pg_dump", "pg_restore", "psql",
 };
 
-/* Tools whose single-dash words are names, not bundled letters: find -name, go test -run. */
+/*
+ * Tools whose single-dash words are names, not bundled letters: find -name,
+ * go test -run. A tool missing here still reads them whole in an invocation
+ * where one word shows a name, as -keystore does.
+ */
 static const char *const dash_name_tools[] = {
-    "7z",           "ant",        "c++",    "cc",        "clang",        "clang++",
-    "clang-format", "clang-tidy", "consul", "convert",   "ffmpeg",       "ffplay",
-    "ffprobe",      "find",       "g++",    "gcc",       "gfind",        "go",
-    "gofmt",        "gs",         "hadoop", "hdfs",      "identify",     "install_name_tool",
-    "ip",           "java",       "javac",  "kotlinc",   "ld",           "lipo",
-    "magick",       "mogrify",    "mvn",    "mvnd",      "networksetup", "nmap",
-    "nomad",        "openssl",    "packer", "plutil",    "rustc",        "sox",
-    "sqlite3",      "swiftc",     "tc",     "terraform", "tofu",         "vault",
-    "xcodebuild",   "xcrun",
+    "7z",       "ant",          "c++",          "cc",        "clang",
+    "clang++",  "clang-format", "clang-tidy",   "consul",    "convert",
+    "defaults", "ffmpeg",       "ffplay",       "ffprobe",   "find",
+    "g++",      "gcc",          "gfind",        "go",        "gofmt",
+    "gs",       "hadoop",       "hdfs",         "identify",  "install_name_tool",
+    "ip",       "jarsigner",    "java",         "javac",     "keytool",
+    "kotlinc",  "ld",           "lipo",         "magick",    "mogrify",
+    "mvn",      "mvnd",         "networksetup", "nmap",      "nomad",
+    "openssl",  "packer",       "plutil",       "rustc",     "sox",
+    "sqlite3",  "swiftc",       "tc",           "terraform", "tofu",
+    "vault",    "xcodebuild",   "xcrun",
 };
 
 /* Single-dash words that are names for every tool. */
@@ -218,9 +255,11 @@ static const char watch_valopts[] = " -n --interval ";
 static const char python_valopts[] = " -W -X ";
 
 static const char *const trivial[] = {
-    ".",     ":",      "[",      "[[",      "alias", "cd",     "clear",   "declare", "echo",
-    "exit",  "export", "false",  "history", "local", "printf", "pwd",     "read",    "return",
-    "shift", "sleep",  "source", "test",    "true",  "type",   "unalias", "unset",   "wait",
+    ".",       ":",        "[",        "[[",     "alias",   "bg",      "break", "cd",       "clear",
+    "command", "continue", "declare",  "dirs",   "disown",  "echo",    "exit",  "export",   "false",
+    "fg",      "hash",     "history",  "jobs",   "let",     "local",   "popd",  "printf",   "pushd",
+    "pwd",     "read",     "readonly", "return", "set",     "setopt",  "shift", "shopt",    "sleep",
+    "source",  "test",     "true",     "type",   "typeset", "unalias", "unset", "unsetopt", "wait",
 };
 
 int sig_trivial(const char *tool)
@@ -529,7 +568,33 @@ static void split_bundle(const char *coarse, const char *word, const char *name,
     }
 }
 
-void sig_word_flags(const char *coarse, const char *word, struct strlist *out)
+/*
+ * Whether w is a single-dash word that only a tool with single-dash names
+ * writes: lowercase letters with one repeated apart, as in -keystore. The
+ * switches of a bundle are distinct, and a counted one repeats in place: -vvv.
+ */
+static int shows_name(const char *w)
+{
+    unsigned char seen[26] = {0};
+    size_t n = 1;
+    if (w[0] != '-')
+        return 0;
+    while (w[n] >= 'a' && w[n] <= 'z')
+        n++;
+    if (isalpha((unsigned char)w[n]))
+        return 0;
+    for (size_t k = 1; k < n; k++)
+        if (w[k] != w[k - 1] && seen[w[k] - 'a']++)
+            return 1;
+    return 0;
+}
+
+/*
+ * Add the flags word spells. With names set, the invocation shows that its
+ * tool writes names. A tool with a spec row is known, so only the tables
+ * above say it does: git merge -squash still spells -s, -q and the rest.
+ */
+static void word_flags(const char *coarse, const char *word, int names, struct strlist *out)
 {
     char name[64];
     if (!sig_flag(word, name, sizeof name))
@@ -541,10 +606,17 @@ void sig_word_flags(const char *coarse, const char *word, struct strlist *out)
     } else if (tool_listed(attached_tools, ARRAY_LEN(attached_tools), tool)) {
         name[2] = '\0';
         strlist_add(out, name);
+    } else if (names && !spec_find(tool)) {
+        strlist_add(out, name);
     } else {
         split_bundle(coarse, word, name, out);
     }
     free(tool);
+}
+
+void sig_word_flags(const char *coarse, const char *word, struct strlist *out)
+{
+    word_flags(coarse, word, shows_name(word), out);
 }
 
 static const struct embed *embed_find(const char *tool)
@@ -609,7 +681,7 @@ static int add_bare_bundle(const char *tool, const char *coarse, const char *wor
             return 0;
     dashed[0] = '-';
     memcpy(dashed + 1, word, n + 1);
-    sig_word_flags(coarse, dashed, flags);
+    word_flags(coarse, dashed, 0, flags);
     return 1;
 }
 
@@ -663,17 +735,28 @@ void sig_derive(const char *const *argv, size_t argc, struct sig *out)
     if (sub.len)
         buf_printf(&coarse, ":%s", sub.ptr);
 
+    /* The tool's own option words, without global ones and the commands it runs. */
     const struct embed *em = embed_find(tool);
     int ambient = root && tool_listed(ambient_tools, ARRAY_LEN(ambient_tools), tool);
-    struct strlist flags = STRLIST_INIT;
+    size_t *own = xreallocarray(NULL, argc ? argc : 1, sizeof *own), nown = 0;
     for (size_t k = 1; k < argc && strcmp(argv[k], "--") != 0; k++) {
         if (skip[k] || (ambient && global_option(root, argv[k])))
             continue;
-        if (k > 1 || !add_bare_bundle(tool, coarse.ptr, argv[k], &flags))
-            sig_word_flags(coarse.ptr, argv[k], &flags);
+        own[nown++] = k;
         if (em && word_in(em->opts, argv[k]))
             k = embed_end(argv, argc, k + 1);
     }
+
+    int names = 0;
+    for (size_t m = 0; m < nown && !names; m++)
+        names = shows_name(argv[own[m]]);
+    struct strlist flags = STRLIST_INIT;
+    for (size_t m = 0; m < nown; m++) {
+        size_t k = own[m];
+        if (k > 1 || !add_bare_bundle(tool, coarse.ptr, argv[k], &flags))
+            word_flags(coarse.ptr, argv[k], names, &flags);
+    }
+    free(own);
 
     /* A bundle can end in an ambient option: kubectl get pods -An. */
     if (ambient) {
@@ -755,24 +838,6 @@ int sig_reachable(const char *sig, char **spelled, char **fine)
     return same;
 }
 
-static const struct runner *runner_find(const char *const *argv, size_t argc, size_t *first)
-{
-    const char *tool = sig_basename(argv[0]);
-    const struct runner *bare = NULL;
-    for (size_t k = 0; k < ARRAY_LEN(runners); k++) {
-        const char *p = runners[k].path, *sp = strchr(p, ' ');
-        if (!sp && strcmp(p, tool) == 0)
-            bare = &runners[k];
-        if (sp && argc > 1 && strlen(tool) == (size_t)(sp - p) &&
-            strncmp(p, tool, (size_t)(sp - p)) == 0 && strcmp(sp + 1, argv[1]) == 0) {
-            *first = 2;
-            return &runners[k];
-        }
-    }
-    *first = 1;
-    return bare;
-}
-
 /* Index of the first word after options, skipping values of valopts. */
 static size_t skip_options(const char *const *argv, size_t argc, size_t j, const char *valopts)
 {
@@ -787,6 +852,51 @@ static size_t skip_options(const char *const *argv, size_t argc, size_t j, const
     return j < argc ? j : argc;
 }
 
+/*
+ * Whether argv starts with the words of path, each level's options allowed
+ * before the next word. *first is the index of the word after the last one.
+ */
+static int path_matches(const char *path, const char *const *argv, size_t argc, size_t *first)
+{
+    char level[64] = "";
+    size_t j = 0, len = 0;
+    for (const char *p = path; *p; j++) {
+        size_t n = strcspn(p, " ");
+        if (j > 0) {
+            const struct spec *sp = spec_find(level);
+            j = skip_options(argv, argc, j, sp ? sp->valopts : "");
+            level[len++] = ' ';
+        }
+        const char *w = j == 0 ? sig_basename(argv[0]) : j < argc ? argv[j] : "";
+        if (strlen(w) != n || strncmp(w, p, n) != 0 || len + n >= sizeof level)
+            return 0;
+        memcpy(level + len, p, n);
+        len += n;
+        level[len] = '\0';
+        p += n + (p[n] == ' ');
+    }
+    *first = j;
+    return 1;
+}
+
+/* The runner argv starts with, preferring a path of several words to the tool alone. */
+static const struct runner *runner_find(const char *const *argv, size_t argc, size_t *first)
+{
+    const struct runner *bare = NULL;
+    size_t at;
+    for (size_t k = 0; k < ARRAY_LEN(runners); k++) {
+        if (!path_matches(runners[k].path, argv, argc, &at))
+            continue;
+        if (strchr(runners[k].path, ' ')) {
+            *first = at;
+            return &runners[k];
+        }
+        bare = &runners[k];
+    }
+    *first = 1;
+    return bare;
+}
+
 static int unwrap_runner(const char *const *argv, size_t argc, struct unwrap *u)
 {
     size_t first, j;
@@ -794,19 +904,27 @@ static int unwrap_runner(const char *const *argv, size_t argc, struct unwrap *u)
     if (!r)
         return 0;
     j = first;
-    for (;;) {
-        j = skip_options(argv, argc, j, r->valopts);
-        if (j < argc && strcmp(r->path, "env") == 0 && sig_is_assignment(argv[j])) {
+    if (r->npos == DASHDASH) {
+        while (j < argc && strcmp(argv[j], "--") != 0)
             j++;
-            continue;
+        j++;
+    } else {
+        for (;;) {
+            j = skip_options(argv, argc, j, r->valopts);
+            if (j < argc && strcmp(r->path, "env") == 0 && sig_is_assignment(argv[j])) {
+                j++;
+                continue;
+            }
+            break;
         }
-        break;
+        for (size_t k = first; k <= j && k < argc; k++)
+            if (word_in(r->own, argv[k]))
+                return 0;
+        j += (size_t)r->npos;
     }
-    for (size_t k = first; k <= j && k < argc; k++)
-        if (word_in(r->own, argv[k]))
-            return 0;
-    j += (size_t)r->npos;
-    if (j >= argc)
+
+    /* A command never starts with a dash, as an image's arguments may: docker run img -v. */
+    if (j >= argc || is_option(argv[j]))
         return 0;
     u->self_end = r->transparent ? 0 : j;
     u->next = j;

@@ -71,6 +71,19 @@ static void test_derive(void)
         {"foo -std=c11", "foo", "foo::-std"},
         {"foo -foo_bar", "foo", "foo::-foo_bar"},
         {"foo -abcdefghi", "foo", "foo::-abcdefghi"},
+        {"keytool -list -v -keystore s.p12", "keytool", "keytool::-keystore,-list,-v"},
+        {"keytool -list", "keytool", "keytool::-list"},
+        {"defaults write d k -bool true", "defaults", "defaults::-bool"},
+
+        /* One word that repeats a letter apart shows the tool writes names. */
+        {"foo -list -v -keystore x", "foo", "foo::-keystore,-list,-v"},
+        {"hdiutil attach -nobrowse -readonly x.dmg", "hdiutil", "hdiutil::-nobrowse,-readonly"},
+        {"foo -list", "foo", "foo::-i,-l,-s,-t"},
+        {"foo -xvvf a", "foo", "foo::-f,-v,-x"},
+        {"foo -aBa", "foo", "foo::-B,-a"},
+        {"mysql -hlocalhost -uroot", "mysql", "mysql::-h,-u"},
+        {"git merge -squash", "git:merge", "git:merge:-a,-h,-q,-s,-u"},
+        {"kubectl get pods -nkube-system -v", "kubectl:get", "kubectl:get:-v"},
 
         /* Counts fold into the flag that also spells them. */
         {"head -5 f", "head", "head::-n"},
@@ -158,6 +171,7 @@ static void test_reachable(void)
         {"curl::--data=x", "curl --data=x", "curl::--data"},
         {"rsync::-a,--delete", "rsync -a --delete", "rsync::--delete,-a"},
         {"foo::-std", "foo -std", "foo::-d,-s,-t"},
+        {"foo::-list", "foo -list", "foo::-i,-l,-s,-t"},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         char *spelled, *fine;
@@ -181,9 +195,18 @@ static void test_word_flags(void)
     static const struct {
         const char *coarse, *word, *want;
     } cases[] = {
-        {"tar", "-xzf", "-x -z -f"}, {"head", "-5", "-n"},       {"git:log", "-5", "-n"},
-        {"git:status", "-5", "-5"},  {"find", "-name", "-name"}, {"mysql", "-uroot", "-u"},
-        {"ls", "--all", "--all"},    {"ls", "--all=x", "--all"}, {"ls", "plain", ""},
+        {"tar", "-xzf", "-x -z -f"},
+        {"head", "-5", "-n"},
+        {"git:log", "-5", "-n"},
+        {"git:status", "-5", "-5"},
+        {"find", "-name", "-name"},
+        {"mysql", "-uroot", "-u"},
+        {"ls", "--all", "--all"},
+        {"ls", "--all=x", "--all"},
+        {"ls", "plain", ""},
+        {"keytool", "-list", "-list"},
+        {"foo", "-keystore", "-keystore"},
+        {"foo", "-list", "-l -i -s -t"},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct strlist got = STRLIST_INIT;
@@ -321,6 +344,20 @@ static void test_unwrap(void)
         {"rtk proxy git status", 0, 2, 0, 0},
         {"rtk run git status", 0, 2, 0, 0},
         {"rtk run -c x", 4, 4, 0, 0},
+        {"rtk -v run git status", 0, 3, 0, 0},
+
+        /* A container runner is an invocation of its own, and skips its target. */
+        {"docker exec -i db mysql -uroot", 4, 4, 0, 0},
+        {"docker -H h exec -e A=1 db ls", 7, 7, 0, 0},
+        {"docker run --rm -v a:b img make test", 6, 6, 0, 0},
+        {"docker run --rm img", 4, 4, 0, 0},
+        {"docker run img -v", 4, 4, 0, 0},
+        {"docker compose -f x.yml exec web sh", 6, 6, 0, 0},
+        {"docker-compose run --rm web pytest", 4, 4, 0, 0},
+        {"podman run --rm -it img bash", 5, 5, 0, 0},
+        {"kubectl -n prod exec -it pod -c app -- ls -la", 9, 9, 0, 0},
+        {"kubectl exec pod ls", 4, 4, 0, 0},
+        {"kubectl exec", 2, 2, 0, 0},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         char storage[256];
@@ -346,6 +383,8 @@ static void test_everyday(void)
     } cases[] = {
         {"cd", "cd", 1}, /* every shell builtin */
         {"echo", "echo::-n", 1},
+        {"set", "set::-e,-o,-u", 1},
+        {"command", "command::-v", 1},
         {"ls", "ls::-a,-l", 1}, /* any flags */
         {"git:status", "git:status:-s", 1},
         {"cat", "cat", 1},

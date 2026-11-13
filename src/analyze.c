@@ -28,8 +28,9 @@ struct pass {
     struct seg *segs;
     size_t nsegs;
     size_t capsegs;
-    char **logical; /* per token: redacted text, or NULL when unchanged */
-    char **render;  /* per token: replacement for the raw span, or NULL to keep it */
+    char **logical;         /* per token: redacted text, or NULL when unchanged */
+    char **render;          /* per token: replacement for the raw span, or NULL to keep it */
+    struct strlist defined; /* functions the script defines, which no invocation names */
 };
 
 /* Reserved words that open or close a compound command around a simple one. */
@@ -37,7 +38,7 @@ static const char *const skip_words[] = {"!",  "do",   "done",  "elif",  "else",
                                          "if", "then", "until", "while", "{",    "}"};
 
 /* Reserved words whose header up to the next separator is not a command. */
-static const char *const skip_headers[] = {"case", "for", "function", "select"};
+static const char *const skip_headers[] = {"case", "for", "select"};
 
 static char *analyze_rec(const char *src, int depth, struct analysis *out);
 static void invocations(struct pass *p, const struct seg *s, size_t from, size_t to, int depth,
@@ -81,16 +82,29 @@ static int ends_with(const char *s, const char *suffix)
     return n >= m && strcmp(s + n - m, suffix) == 0;
 }
 
+/* Whether token i opens the () of a function definition whose name is cur's one word. */
+static int defines(const struct pass *p, const struct seg *cur, size_t i)
+{
+    const struct tok *t = &p->lx.toks[i];
+    return cur->n == 1 && cur->nassign == 0 && !p->lx.toks[cur->w[0]].quoted &&
+           strcmp(t->text, "(") == 0 && i + 1 < p->lx.len && p->lx.toks[i + 1].kind == TOK_SEP &&
+           strcmp(p->lx.toks[i + 1].text, ")") == 0;
+}
+
 static void parse(struct pass *p)
 {
     struct seg cur = {0};
-    int skip = 0;
+    int skip = 0, name = 0;
     for (size_t i = 0; i < p->lx.len; i++) {
         const struct tok *t = &p->lx.toks[i];
         if (t->kind == TOK_SEP) {
+            if (defines(p, &cur, i)) {
+                strlist_add(&p->defined, p->lx.toks[cur.w[0]].text);
+                cur.n = 0;
+            }
             seg_finish(p, &cur);
             cur.piped = strcmp(t->text, "|") == 0 || strcmp(t->text, "|&") == 0;
-            skip = 0;
+            skip = name = 0;
             continue;
         }
         if (t->kind == TOK_REDIR) {
@@ -103,7 +117,16 @@ static void parse(struct pass *p)
         }
         if (t->kind != TOK_WORD || skip)
             continue;
+        if (name) {
+            strlist_add(&p->defined, t->text);
+            name = 0;
+            continue;
+        }
         if (cur.n == cur.nassign) {
+            if (!t->quoted && strcmp(t->text, "function") == 0) {
+                name = 1;
+                continue;
+            }
             if (raw_assignment(p, t)) {
                 VEC_PUSH(cur.w, cur.n, cur.cap, i);
                 cur.nassign++;
@@ -239,8 +262,12 @@ static void emit(const struct pass *p, const struct seg *s, size_t from, size_t 
     if (redact_denied(sg.tool, sg.coarse))
         out->dropped = 1;
 
-    /* A tool named by an expansion such as $EDITOR is unknown until run time. */
-    if (sg.tool[0] == '\0' || p->lx.toks[s->w[from]].expands) {
+    /*
+     * A tool named by an expansion such as $EDITOR is unknown until run time,
+     * and a function the script defines is no program.
+     */
+    if (sg.tool[0] == '\0' || p->lx.toks[s->w[from]].expands ||
+        strlist_has(&p->defined, p->lx.toks[s->w[from]].text)) {
         sig_free(&sg);
         return;
     }
@@ -388,6 +415,7 @@ static char *analyze_rec(const char *src, int depth, struct analysis *out)
     free(p.segs);
     free(p.logical);
     free(p.render);
+    strlist_free(&p.defined);
     lex_free(&p.lx);
     return result;
 }

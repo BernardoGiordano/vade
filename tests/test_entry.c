@@ -439,6 +439,8 @@ static void test_flag_notes(void)
         {"`--no-ff` keeps a merge commit. More.", "git:merge:--no-ff",
          "`--no-ff` keeps a merge commit."},
         {"- `-a` archives.\n- `-v` lists.", "rsync::-a,-v", "`-a` archives.|`-v` lists."},
+        {"`-list` prints entries. `-v` adds detail.", "foo::-keystore,-list,-v",
+         "`-list` prints entries.|`-v` adds detail."},
         {"Nothing named here.", "git:merge:--no-ff", ""},
         {"`-a` archives.", NULL, ""},
     };

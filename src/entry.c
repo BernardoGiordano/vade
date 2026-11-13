@@ -804,10 +804,16 @@ static void section_blocks(const char *section, struct strlist *out)
     buf_free(&b);
 }
 
-/* Whether word spells a flag in want for the tool in coarse: -xzf spells -f. */
+/*
+ * Whether word spells a flag in want for the tool in coarse: -xzf spells -f.
+ * A word want lists whole counts too, as -list does beside -keystore.
+ */
 static int spells_wanted(const char *coarse, const char *word, const struct strlist *want)
 {
     struct strlist flags = STRLIST_INIT;
+    char whole[64];
+    if (sig_flag(word, whole, sizeof whole) && strlist_has(want, whole))
+        return 1;
     int hit = 0;
     sig_word_flags(coarse, word, &flags);
     for (size_t k = 0; k < flags.n && !hit; k++)
