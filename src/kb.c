@@ -2,6 +2,7 @@
 
 #include "proc.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,9 @@
 #include <unistd.h>
 
 #define INDEX_MAX_SIZE (1u << 24)
+
+/* A shelf key never outgrows this many bytes, so its path stays well under PATH_MAX. */
+#define SHELF_KEY_MAX 120
 
 int kb_global_root(struct buf *root, struct buf *err)
 {
@@ -60,6 +64,73 @@ int kb_find_project(const char *dir, struct buf *root, struct buf *name)
     buf_free(&gerr);
     buf_free(&cand);
     return found;
+}
+
+/* s, made safe as one path component: an unsafe run collapses to a single '_'. */
+static void shelf_key(const char *s, struct buf *out)
+{
+    int squeeze = 0;
+    for (; *s && out->len < SHELF_KEY_MAX; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (isalnum(c) || c == '.' || c == '-' || c == '_') {
+            buf_putc(out, (char)c);
+            squeeze = 0;
+        } else if (!squeeze) {
+            buf_putc(out, '_');
+            squeeze = 1;
+        }
+    }
+}
+
+/* The one-line answer of running args in dir through git, trimmed, or NULL when git failed,
+   was not found, or had nothing to say. */
+static char *git_line(const char *dir, const char *const *args)
+{
+    struct buf out = BUF_INIT, ignored = BUF_INIT;
+    int status = 1;
+    int rc = kb_git_run(dir, args, 0, &out, &status, &ignored);
+    buf_free(&ignored);
+    if (rc != 0 || status != 0) {
+        buf_free(&out);
+        return NULL;
+    }
+    while (out.len && out.ptr[out.len - 1] == '\n')
+        out.ptr[--out.len] = '\0';
+    if (out.len == 0) {
+        buf_free(&out);
+        return NULL;
+    }
+    return buf_detach(&out);
+}
+
+int kb_find_shelf(const char *dir, struct buf *root, struct buf *name, struct buf *err)
+{
+    static const char *const toplevel[] = {"rev-parse", "--show-toplevel", NULL};
+    static const char *const remote_url[] = {"remote", "get-url", "origin", NULL};
+    char *top = git_line(dir, toplevel);
+    if (!top)
+        return 0;
+    char *remote = git_line(dir, remote_url);
+    struct buf home = BUF_INIT, key = BUF_INIT;
+    int rc = vade_home(&home);
+    if (rc != 0) {
+        buf_puts(err, "neither VADE_HOME nor HOME is set");
+    } else {
+        shelf_key(remote ? remote : top, &key);
+        buf_printf(root, "%s/shelf/%s/kb", home.ptr, key.ptr);
+        if (mkdir_p(root->ptr, 0755) != 0) {
+            buf_printf(err, "create %s: %s", root->ptr, strerror(errno));
+            rc = -1;
+        } else {
+            const char *base = strrchr(top, '/');
+            buf_puts(name, base && base[1] ? base + 1 : "root");
+        }
+    }
+    buf_free(&home);
+    buf_free(&key);
+    free(top);
+    free(remote);
+    return rc == 0 ? 1 : -1;
 }
 
 void kb_free(struct kb *kb)
@@ -526,7 +597,14 @@ int kbset_open(struct kbset *s, const char *cwd, struct buf *err)
         s->has_global = rc == 0;
     }
     buf_reset(&root);
-    if (rc == 0 && cwd && kb_find_project(cwd, &root, &name)) {
+    int found = rc == 0 && cwd ? kb_find_project(cwd, &root, &name) : 0;
+    if (rc == 0 && cwd && !found) {
+        buf_reset(&root);
+        buf_reset(&name);
+        found = kb_find_shelf(cwd, &root, &name, err);
+        rc = found >= 0 ? 0 : -1;
+    }
+    if (rc == 0 && found > 0) {
         rc = kb_load(&s->project, root.ptr, name.ptr, 1, err);
         s->has_project = rc == 0;
     }

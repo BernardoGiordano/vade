@@ -398,27 +398,92 @@ static int write_new(const char *path, const char *text, struct term *err)
     return -1;
 }
 
+static void say_skipped(const char *warn, struct term *err);
+
+/* Copy every entry on the shelf at shelf_root into dst and rebuild dst's index. dst->root
+   must already exist. Leaves the shelf itself alone; the caller removes it once this
+   succeeds. */
+static int promote_shelf(const char *shelf_root, struct kb *dst, struct term *err)
+{
+    struct kb shelf;
+    struct buf warn = BUF_INIT, e = BUF_INIT;
+    memset(&shelf, 0, sizeof shelf);
+    int rc = kb_scan(shelf_root, &shelf, &warn, &e);
+    say_skipped(buf_str(&warn), err);
+    for (size_t k = 0; rc == 0 && k < shelf.n; k++)
+        rc = kb_write_entry(dst, &shelf.ents[k], &e);
+    buf_reset(&warn);
+    if (rc == 0)
+        rc = kb_reindex(dst, &warn, &e);
+    say_skipped(buf_str(&warn), err);
+    if (rc != 0)
+        term_say(err, "%s", e.ptr);
+    kb_free(&shelf);
+    buf_free(&warn);
+    buf_free(&e);
+    return rc;
+}
+
 static int init_project(const char *cwd, struct term *out, struct term *err)
 {
-    struct buf root = BUF_INIT, index = BUF_INIT;
+    struct buf root = BUF_INIT, index = BUF_INIT, shelf_root = BUF_INIT, shelf_name = BUF_INIT,
+               e = BUF_INIT;
     buf_printf(&root, "%s/.vade/kb", cwd);
     buf_printf(&index, "%s/index.tsv", root.ptr);
     int rc = 1;
     struct stat st;
     if (stat(root.ptr, &st) == 0) {
         term_say(err, "%s already exists", root.ptr);
-    } else if (mkdir_p(root.ptr, 0755) != 0) {
+        goto done;
+    }
+
+    int found = kb_find_shelf(cwd, &shelf_root, &shelf_name, &e);
+    if (found < 0) {
+        term_say(err, "%s", e.ptr);
+        goto done;
+    }
+    if (mkdir_p(root.ptr, 0755) != 0) {
         term_say(err, "create %s: %s", root.ptr, strerror(errno));
-    } else if (write_new(index.ptr, KB_INDEX_HEADER "\n", err) == 0) {
+        goto done;
+    }
+
+    size_t promoted = 0;
+    if (found == 1) {
+        struct kb dst;
+        memset(&dst, 0, sizeof dst);
+        dst.root = xstrdup(root.ptr);
+        dst.scope = xstrdup(shelf_name.ptr);
+        int ok = promote_shelf(shelf_root.ptr, &dst, err) == 0;
+        promoted = dst.n;
+        kb_free(&dst);
+        if (!ok)
+            goto done;
+        if (remove_tree(shelf_root.ptr) != 0)
+            term_say(out, "the shelf at %s could not be removed: %s; remove it by hand",
+                     shelf_root.ptr, strerror(errno));
+    } else if (write_new(index.ptr, KB_INDEX_HEADER "\n", err) != 0) {
+        goto done;
+    }
+
+    if (promoted)
+        term_line(out,
+                  "Project knowledge base ready in %s, with %zu entr%s promoted from the shelf.\n"
+                  "vade leaves changes there uncommitted (project_review); commit them with the "
+                  "project.",
+                  root.ptr, promoted, promoted == 1 ? "y" : "ies");
+    else
         term_line(out,
                   "Project knowledge base ready in %s.\n"
                   "vade leaves changes there uncommitted (project_review); commit them with the "
                   "project.",
                   root.ptr);
-        rc = 0;
-    }
+    rc = 0;
+done:
     buf_free(&root);
     buf_free(&index);
+    buf_free(&shelf_root);
+    buf_free(&shelf_name);
+    buf_free(&e);
     return rc;
 }
 

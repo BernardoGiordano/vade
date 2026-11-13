@@ -12,7 +12,9 @@
  *
  * with list items joined by '|'. The global base lives in $VADE_HOME/kb; a
  * project may hold its own in .vade/kb, whose entries shadow global ones
- * with the same id.
+ * with the same id. Until a repository gets one with `vade init --project`,
+ * its project facts land on a shelf under $VADE_HOME/shelf, keyed by the
+ * repository's remote or its path: see kb_find_shelf.
  */
 
 #define KB_INDEX_HEADER "id\ttools\taliases\tsignatures"
@@ -35,6 +37,14 @@ int kb_global_root(struct buf *root, struct buf *err);
 
 /* The nearest .vade/kb at or above dir that is not the global base. Returns 1 when found. */
 int kb_find_project(const char *dir, struct buf *root, struct buf *name);
+
+/*
+ * dir's shelf: $VADE_HOME/shelf/<key>/kb, where key comes from dir's git remote, or its
+ * repository's path when it has none. root and name are set as kb_find_project's are, and
+ * the directory is created so a later kb_load never fails on it. Returns 1 when dir is
+ * inside a git work tree, 0 when it is not, -1 on an error (root and name are untouched).
+ */
+int kb_find_shelf(const char *dir, struct buf *root, struct buf *name, struct buf *err);
 
 /* Load root/index.tsv, or scan the entry files when there is no index yet. */
 int kb_load(struct kb *kb, const char *root, const char *scope, int project, struct buf *err);
@@ -111,7 +121,8 @@ struct view {
     struct entry *ents; /* the copies the items point at */
 };
 
-/* Load the global base and, when cwd is inside one, the project base. */
+/* Load the global base and, when cwd is inside a project (one with its own .vade/kb, or
+   failing that its shelf), the project base. */
 int kbset_open(struct kbset *s, const char *cwd, struct buf *err);
 void kbset_free(struct kbset *s);
 

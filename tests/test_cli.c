@@ -1703,6 +1703,71 @@ static void test_write_session_routes(void)
     test_home_end();
 }
 
+static void test_project_shelf(void)
+{
+    const char *home = test_home_begin();
+    struct buf repo = BUF_INIT, other = BUF_INIT, err = BUF_INIT;
+    struct buf shelf_root = BUF_INIT, shelf_name = BUF_INIT;
+    buf_printf(&repo, "%s/repo", home);
+    buf_printf(&other, "%s/other", home);
+    CHECK_INT(mkdir_p(repo.ptr, 0755), 0);
+    CHECK_INT(mkdir_p(other.ptr, 0755), 0);
+    CHECK_INT(kb_git_init(repo.ptr, &err), 0);
+    CHECK_INT(kb_git_init(other.ptr, &err), 0);
+    CHECK_INT(chdir(repo.ptr), 0);
+
+    /* No global base, no .vade/kb, and no --project: an unscoped draft still lands on the
+       repository's own shelf, not nowhere. */
+    struct result r = CLI("{\"command\": \"jq .a\", \"session_id\": \"s1\"}", "capture");
+    result_free(&r);
+    struct fake_model *model = use_model();
+    model->reply = "---\nid: jq/pick\ntools: [jq]\n---\n"
+                   "## Goal\nPick.\n## Commands\njq .a\n"
+                   "## Why these flags\nNone.\n## Gotchas\nQuote it.\n";
+    r = CLI(NULL, "write", "--session", "s1");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "created    jq/pick") != NULL);
+    result_free(&r);
+
+    CHECK_INT(kb_find_shelf(repo.ptr, &shelf_root, &shelf_name, &err), 1);
+    CHECK_STR(shelf_name.ptr, "repo");
+    struct buf entry_path = BUF_INIT;
+    buf_printf(&entry_path, "%s/jq/pick.md", shelf_root.ptr);
+    CHECK(access(entry_path.ptr, F_OK) == 0);
+    CHECK(access(".vade/kb/jq/pick.md", F_OK) != 0);
+
+    /* A second, unrelated repository has its own shelf, and init --project there promotes
+       nothing, since its shelf holds nothing. */
+    CHECK_INT(chdir(other.ptr), 0);
+    struct buf other_shelf = BUF_INIT, other_name = BUF_INIT;
+    CHECK_INT(kb_find_shelf(other.ptr, &other_shelf, &other_name, &err), 1);
+    CHECK(strcmp(other_shelf.ptr, shelf_root.ptr) != 0);
+    CHECK_STR(other_name.ptr, "other");
+    struct result ro = CLI(NULL, "init", "--project");
+    CHECK_INT(ro.rc, 0);
+    CHECK(strstr(ro.out, "promoted") == NULL);
+    result_free(&ro);
+
+    /* Back in the first repository, init --project promotes the shelf's entry and retires it. */
+    CHECK_INT(chdir(repo.ptr), 0);
+    r = CLI(NULL, "init", "--project");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "with 1 entry promoted from the shelf") != NULL);
+    result_free(&r);
+    CHECK(access(".vade/kb/jq/pick.md", F_OK) == 0);
+    CHECK(access(shelf_root.ptr, F_OK) != 0);
+
+    buf_free(&repo);
+    buf_free(&other);
+    buf_free(&err);
+    buf_free(&shelf_root);
+    buf_free(&shelf_name);
+    buf_free(&entry_path);
+    buf_free(&other_shelf);
+    buf_free(&other_name);
+    test_home_end();
+}
+
 /* The reply for every tool but jq, which gets one that is no entry. */
 static const char *answer_but_jq(const struct fake_model *f)
 {
@@ -2924,6 +2989,7 @@ void suite_cli(void)
     RUN(test_add_stream);
     RUN(test_add_never_replaces);
     RUN(test_write_session_routes);
+    RUN(test_project_shelf);
     RUN(test_write_passes_a_bad_draft);
     RUN(test_write_dry_run);
     RUN(test_digest_command);

@@ -220,6 +220,105 @@ static void test_find_project(void)
     test_home_end();
 }
 
+static void test_find_shelf(void)
+{
+    const char *home = test_home_begin();
+    struct buf root = BUF_INIT, name = BUF_INIT, err = BUF_INIT;
+
+    /* Outside any git work tree, there is no shelf. */
+    CHECK_INT(kb_find_shelf(home, &root, &name, &err), 0);
+    CHECK_STR(buf_str(&root), "");
+
+    /* Inside one, the shelf lives under $VADE_HOME/shelf, named for the repository, and the
+       directory is there so a later kb_load never fails on it. */
+    struct buf repo = BUF_INIT, sub = BUF_INIT;
+    buf_printf(&repo, "%s/work/app", home);
+    CHECK_INT(mkdir_p(repo.ptr, 0755), 0);
+    CHECK_INT(kb_git_init(repo.ptr, &err), 0);
+    CHECK_INT(kb_find_shelf(repo.ptr, &root, &name, &err), 1);
+    CHECK(strstr(root.ptr, "/shelf/") != NULL);
+    CHECK_STR(name.ptr, "app");
+    struct stat st;
+    CHECK(stat(root.ptr, &st) == 0 && S_ISDIR(st.st_mode));
+
+    /* A subdirectory of the same repository shares its shelf. */
+    struct buf root2 = BUF_INIT, name2 = BUF_INIT;
+    buf_printf(&sub, "%s/src/deep", repo.ptr);
+    CHECK_INT(mkdir_p(sub.ptr, 0755), 0);
+    CHECK_INT(kb_find_shelf(sub.ptr, &root2, &name2, &err), 1);
+    CHECK_STR(root2.ptr, root.ptr);
+
+    /* A second, unrelated repository gets a different shelf. */
+    struct buf other = BUF_INIT, root3 = BUF_INIT, name3 = BUF_INIT;
+    buf_printf(&other, "%s/work/other", home);
+    CHECK_INT(mkdir_p(other.ptr, 0755), 0);
+    CHECK_INT(kb_git_init(other.ptr, &err), 0);
+    CHECK_INT(kb_find_shelf(other.ptr, &root3, &name3, &err), 1);
+    CHECK(strcmp(root3.ptr, root.ptr) != 0);
+    CHECK_STR(name3.ptr, "other");
+
+    /* The remote names the shelf, not the path, so two checkouts of it share one. */
+    struct buf checkout_a = BUF_INIT, checkout_b = BUF_INIT;
+    buf_printf(&checkout_a, "%s/checkout-a", home);
+    buf_printf(&checkout_b, "%s/checkout-b", home);
+    CHECK_INT(mkdir_p(checkout_a.ptr, 0755), 0);
+    CHECK_INT(mkdir_p(checkout_b.ptr, 0755), 0);
+    CHECK_INT(kb_git_init(checkout_a.ptr, &err), 0);
+    CHECK_INT(kb_git_init(checkout_b.ptr, &err), 0);
+    static const char *const add_origin[] = {"remote", "add", "origin",
+                                             "https://example.test/shared.git", NULL};
+    int status;
+    CHECK_INT(kb_git_run(checkout_a.ptr, add_origin, 0, NULL, &status, &err), 0);
+    CHECK_INT(status, 0);
+    CHECK_INT(kb_git_run(checkout_b.ptr, add_origin, 0, NULL, &status, &err), 0);
+    CHECK_INT(status, 0);
+    struct buf root4 = BUF_INIT, name4 = BUF_INIT, root5 = BUF_INIT, name5 = BUF_INIT;
+    CHECK_INT(kb_find_shelf(checkout_a.ptr, &root4, &name4, &err), 1);
+    CHECK_INT(kb_find_shelf(checkout_b.ptr, &root5, &name5, &err), 1);
+    CHECK_STR(root4.ptr, root5.ptr);
+    CHECK(strcmp(root4.ptr, root.ptr) != 0);
+
+    /* No home to build a shelf under. */
+    setenv("VADE_HOME", "", 1);
+    char *h = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    unsetenv("HOME");
+    buf_reset(&root);
+    buf_reset(&name);
+    buf_reset(&err);
+    CHECK_INT(kb_find_shelf(repo.ptr, &root, &name, &err), -1);
+    CHECK(err.len > 0);
+    if (h)
+        setenv("HOME", h, 1);
+    free(h);
+    setenv("VADE_HOME", home, 1);
+
+    /* A home that cannot hold a shelf directory. */
+    setenv("VADE_HOME", "/dev/null/vade", 1);
+    buf_reset(&root);
+    buf_reset(&name);
+    buf_reset(&err);
+    CHECK_INT(kb_find_shelf(repo.ptr, &root, &name, &err), -1);
+    setenv("VADE_HOME", home, 1);
+
+    buf_free(&root);
+    buf_free(&name);
+    buf_free(&err);
+    buf_free(&repo);
+    buf_free(&sub);
+    buf_free(&root2);
+    buf_free(&name2);
+    buf_free(&other);
+    buf_free(&root3);
+    buf_free(&name3);
+    buf_free(&checkout_a);
+    buf_free(&checkout_b);
+    buf_free(&root4);
+    buf_free(&name4);
+    buf_free(&root5);
+    buf_free(&name5);
+    test_home_end();
+}
+
 static void test_kbset(void)
 {
     const char *home = test_home_begin();
@@ -230,6 +329,19 @@ static void test_kbset(void)
     CHECK_INT(kbset_open(&s, home, &err), 0);
     CHECK(!s.has_global && !s.has_project);
     kbset_free(&s);
+
+    /* No .vade/kb anywhere, but cwd is inside a git repository: the project base is its
+       shelf, found with no manual step. */
+    struct buf repo = BUF_INIT;
+    buf_printf(&repo, "%s/repo", home);
+    CHECK_INT(mkdir_p(repo.ptr, 0755), 0);
+    CHECK_INT(kb_git_init(repo.ptr, &err), 0);
+    CHECK_INT(kbset_open(&s, repo.ptr, &err), 0);
+    CHECK(!s.has_global && s.has_project);
+    CHECK_STR(s.project.scope, "repo");
+    CHECK_INT(s.project.n, 0);
+    kbset_free(&s);
+    buf_free(&repo);
 
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n"
                                               "git/merge-branch\tgit\tglobal alias\tgit:merge\n"
@@ -473,6 +585,7 @@ void suite_kb(void)
     RUN(test_scan_and_reindex);
     RUN(test_read_write);
     RUN(test_find_project);
+    RUN(test_find_shelf);
     RUN(test_kbset);
     RUN(test_git);
     RUN(test_newest);
