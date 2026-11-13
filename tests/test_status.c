@@ -26,7 +26,7 @@ static const char merge[] = "---\n"
                             "## Goal\nBring main in.\n\n"
                             "## Commands\ngit merge --no-ff main\n\n"
                             "## Why these flags\n`--no-ff` keeps a merge commit.\n\n"
-                            "## Gotchas\nConflicts.\n";
+                            "## Gotchas\n- Conflicts.\n";
 
 /* A fresh home with an executable that stands in for this vade. */
 struct fixture {
@@ -283,7 +283,7 @@ static void test_project_and_broken_log(void)
     test_file("kb/git/merge-branch.md", merge);
     test_file("app/.vade/kb/make/build.md",
               "---\nid: make/build\ntools: [make]\nsignatures: [make]\n---\n"
-              "## Goal\nG\n## Commands\nmake\n## Why these flags\nW\n## Gotchas\nX\n");
+              "## Goal\nG\n## Commands\nmake\n## Why these flags\nW\n## Gotchas\n- X\n");
     snprintf(f.cwd, sizeof f.cwd, "%s/app", f.home);
     test_file("log.db", "not a database at all, just text that is long enough to read\n");
     char *out = render(&f);

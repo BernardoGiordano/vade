@@ -13,7 +13,7 @@ static const char tar_entry[] =
     "## Commands\ntar -czf <archive>.tgz <dir>\n\n"
     "## Why these flags\n"
     "`-c` creates. `-z` gzips. `-f` names the archive. `-x` extracts.\n\n"
-    "## Gotchas\nIt overwrites.\n\n"
+    "## Gotchas\n- It overwrites.\n- Paths stay absolute without `-C`.\n\n"
     "## Variations\n\n"
     "### `tar -xzf <archive>.tgz`\nExtracts\ninstead.\n\n"
     "### tar -tzf <archive>.tgz\n";
@@ -36,9 +36,18 @@ static const char titled_entry[] =
     "a\n```\n\n"
     "Nothing unpacks.\n";
 
+/* Written before Gotchas had to be bullets, and a fold that kept a draft's gotchas. */
+static const char folded_entry[] =
+    "---\nid: jq/pick\ntools: [jq]\n---\n"
+    "## Goal\nPick a field.\n\n## Commands\njq .a\n\n## Why these flags\nNone.\n\n"
+    "## Gotchas\nA missing key prints null.\n\n## Variations\n\n### Print strings bare\n\n"
+    "```\njq -r .a\n```\n\n- A null prints bare too.\n- So does `false`.\n";
+
 #define TAR_HEAD      "# tar/create-archive\n"
+#define TAR_GOTCHAS   "\n## Gotchas\n\n- It overwrites.\n- Paths stay absolute without `-C`.\n"
+#define TAR_COMMANDS  TAR_GOTCHAS "\n## Commands\n"
+#define TAR_GOAL      "\nPack a directory. Keep paths relative.\n"
 #define TAR_NOTES_CZF "\n- `-c` creates.\n- `-z` gzips.\n- `-f` names the archive.\n"
-#define TAR_GOTCHAS   "\n## Gotchas\n\nIt overwrites.\n"
 #define TAR_FOOT      "\n> global, verified 2026-11-07\n"
 
 static void test_views(void)
@@ -49,20 +58,35 @@ static void test_views(void)
         const char *fine;
         const char *want;
     } cases[] = {
-        /* No signature: the goal, the commands, the notes for their flags, the gotchas. */
+        /* An id or a phrase: the gotchas, then the goal, the commands and their flags' notes. */
         {tar_entry, CARD_QUERY, NULL,
-         TAR_HEAD "\nPack a directory. Keep paths relative.\n\n```\ntar -czf <archive>.tgz <dir>\n"
-                  "```\n" TAR_NOTES_CZF TAR_GOTCHAS TAR_FOOT},
-        /* A variation that fits the signature stands in for the goal and the commands. */
+         TAR_HEAD TAR_COMMANDS TAR_GOAL
+         "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
+        /* A command that fits Commands. */
+        {tar_entry, CARD_QUERY, "tar::-c,-f,-z",
+         TAR_HEAD TAR_COMMANDS TAR_GOAL
+         "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
+        /* A command that fits a variation better: it stands in for the goal and the commands. */
         {tar_entry, CARD_QUERY, "tar::-f,-x,-z",
-         TAR_HEAD
+         TAR_HEAD TAR_COMMANDS
          "\nVariation: Extracts instead.\n\n```\ntar -xzf <archive>.tgz\n```\n\n"
-         "- `-z` gzips.\n- `-f` names the archive.\n- `-x` extracts.\n" TAR_GOTCHAS TAR_FOOT},
+         "- `-z` gzips.\n- `-f` names the archive.\n- `-x` extracts.\n" TAR_FOOT},
         /* One with no text keeps the goal. */
         {tar_entry, CARD_QUERY, "tar::-f,-t,-z",
-         TAR_HEAD "\nPack a directory. Keep paths relative.\n\n```\ntar -tzf <archive>.tgz\n```\n\n"
-                  "- `-z` gzips.\n- `-f` names the archive.\n" TAR_GOTCHAS TAR_FOOT},
-        /* An extra flag still fits Commands better than a variation missing one. */
+         TAR_HEAD TAR_COMMANDS TAR_GOAL "\n```\ntar -tzf <archive>.tgz\n```\n\n"
+                                        "- `-z` gzips.\n- `-f` names the archive.\n" TAR_FOOT},
+        /* Gotchas that say None are left out, and the Commands heading with them. */
+        {titled_entry, CARD_QUERY, "tar::-f,-t,-z",
+         TAR_HEAD "\nVariation: List an archive. Nothing unpacks.\n\n```\ncd <dir>\ntar -tzf a\n"
+                  "```\n\n- `-t` lists.\n\n> global\n"},
+        /* Old prose gotchas still lead, and a folded variation's bullets join its text. */
+        {folded_entry, CARD_QUERY, "jq::-r",
+         "# jq/pick\n\n## Gotchas\n\nA missing key prints null.\n\n## Commands\n\n"
+         "Variation: Print strings bare. A null prints bare too. So does `false`.\n\n"
+         "```\njq -r .a\n```\n\n> global\n"},
+        {"---\nid: a/b\ntools: [a]\n---\n## Goal\nG.\n", CARD_QUERY, "a::-x",
+         "# a/b\n\nG.\n\n> global\n"},
+        /* vade why: an extra flag still fits Commands better than a variation missing one. */
         {tar_entry, CARD_FLAGS, "tar::-c,-f,-v,-z",
          TAR_HEAD "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
         /* A signature of another tool fits nothing, so the notes are the commands' own. */
@@ -74,12 +98,6 @@ static void test_views(void)
         {make_entry, CARD_FULL, NULL,
          "# make/build\n\n## Goal\nBuild it.\n\n## Commands\n```sh\nmake -j8\n```\n\n"
          "## Why these flags\nNothing special.\n\n## Gotchas\nNone.\n\n> project app\n"},
-        /* A titled variation shows its title and every command its fence holds. */
-        {titled_entry, CARD_QUERY, "tar::-f,-t,-z",
-         TAR_HEAD "\nVariation: List an archive. Nothing unpacks.\n\n```\ncd <dir>\ntar -tzf a\n"
-                  "```\n\n- `-t` lists.\n\n## Gotchas\n\nNone.\n\n> global\n"},
-        {"---\nid: a/b\ntools: [a]\n---\n## Goal\nG.\n", CARD_QUERY, "a::-x",
-         "# a/b\n\nG.\n\n> global\n"},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
         struct entry e;

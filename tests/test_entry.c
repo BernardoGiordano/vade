@@ -23,7 +23,7 @@ static const char good[] = "---\n"
                            "`--no-ff` keeps the branch.\n"
                            "\n"
                            "## Gotchas\n"
-                           "Conflicts.\n";
+                           "- Conflicts.\n";
 
 static void join(const struct strlist *l, struct buf *out)
 {
@@ -155,16 +155,32 @@ static void test_check(void)
 
 static void test_check_body(void)
 {
-    static const char sections[] =
-        "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n";
+#define FOUR(gotchas) "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\n" gotchas
+    static const char not_bullets[] =
+        "section '## Gotchas' is not a bullet list; start each gotcha with '- '";
+    static const char names_none[] =
+        "section '## Gotchas' names no gotcha; an entry that only explains its flags is not kept";
     static const struct {
         const char *body;
         const char *err;
     } cases[] = {
-        {sections, NULL},
+        {FOUR("- X\n"), NULL},
         {"\n## goal\nG\n## COMMANDS\n```\n## not a heading\n```\n## Why these flags\nW\n"
-         "## Gotchas\nX\n## See also\ngit/x\n## Variations\n### v\nt\n",
+         "## Gotchas\n- X\n## See also\ngit/x\n## Variations\n### v\nt\n",
          NULL},
+        /* An item goes on under it, indented or not, and a fence may stand anywhere. */
+        {FOUR("* X\nand more.\n\n- Y\n\n  Still Y.\n\n```\nfix\n```\n- Z\n"), NULL},
+        {FOUR("- X\n```\nplain line\n\n```\n"), NULL},
+        /* Lines that a renderer runs together. */
+        {FOUR("X.\nY.\n"), not_bullets},
+        {FOUR("- X\n\nY.\n"), not_bullets},
+        {FOUR("- X\n```\nfix\n```\nY.\n"), not_bullets},
+        {FOUR("**Note**: X.\n"), not_bullets},
+        {FOUR("```\nfix\n```\n"), not_bullets},
+        /* Nothing past the flags. */
+        {FOUR("None.\n"), names_none},
+        {FOUR("- n/a\n- Nothing!\n"), names_none},
+        {FOUR("- Nothing prints for a missing key.\n"), NULL},
         {"Intro\n## Goal\nG\n", "text before the first section; the body starts with ## Goal"},
         {"## Goal\nG\n## Notes\nN\n", "unknown section '## Notes'"},
         {"## Goal\nG\n## Goal\nG\n", "section '## Goal' appears twice"},
@@ -179,6 +195,7 @@ static void test_check_body(void)
             CHECK_STR(err.ptr, cases[k].err);
         buf_free(&err);
     }
+#undef FOUR
 }
 
 static void test_validators(void)

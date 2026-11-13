@@ -274,7 +274,7 @@ static const char merge_entry[] = "---\n"
                                   "## Goal\nBring main into a feature branch.\n\n"
                                   "## Commands\ngit merge --no-ff main\n\n"
                                   "## Why these flags\n`--no-ff` keeps a merge commit.\n\n"
-                                  "## Gotchas\nConflicts.\n";
+                                  "## Gotchas\n- Conflicts.\n";
 
 static const char drafted[] = "---\n"
                               "id: git/push-branch\n"
@@ -284,7 +284,7 @@ static const char drafted[] = "---\n"
                               "## Goal\nPublish.\n\n"
                               "## Commands\ngit push -u origin <branch>\n\n"
                               "## Why these flags\n`-u` sets the upstream.\n\n"
-                              "## Gotchas\nRejected pushes.\n";
+                              "## Gotchas\n- Rejected pushes.\n";
 
 /* Name a model in config.toml, and answer for it with the in-memory one. */
 static struct fake_model *use_model(void)
@@ -433,7 +433,7 @@ static void test_words_that_name_commands(void)
 
     /* Arguments that fit a command still reach it. */
     test_file("plain", "---\nid: git/rebase-onto\ntools: [git]\nsignatures: [git:rebase]\n---\n"
-                       "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nG\n");
+                       "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\n- G\n");
     r = CLI(NULL, "add", "plain");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.out, "added      git/rebase-onto") != NULL);
@@ -480,7 +480,7 @@ static void test_query(void)
     result_free(&r);
     r = CLI("---\nid: git/rebase-onto\ntools: [git]\naliases: [move a branch]\n"
             "signatures: [git:rebase]\n---\n## Goal\nReplay a feature branch.\n"
-            "## Commands\ngit rebase --onto <base>\n## Why these flags\nW\n## Gotchas\nG\n",
+            "## Commands\ngit rebase --onto <base>\n## Why these flags\nW\n## Gotchas\n- G\n",
             "add", "-");
     CHECK_INT(r.rc, 0);
     result_free(&r);
@@ -491,8 +491,8 @@ static void test_query(void)
         const char *out; /* substring of stdout */
     } cases[] = {
         {(const char *const[]){"vade", "git", "merge", "--no-ff", "x", NULL}, 0,
-         "\n\nBring main into a feature branch.\n\n```\ngit merge --no-ff main\n```\n\n"
-         "- `--no-ff` keeps a merge commit.\n\n## Gotchas\n\nConflicts.\n"},
+         "\n\n## Gotchas\n\n- Conflicts.\n\n## Commands\n\nBring main into a feature branch.\n\n"
+         "```\ngit merge --no-ff main\n```\n\n- `--no-ff` keeps a merge commit.\n"},
         {(const char *const[]){"vade", "git merge x && git rebase y", NULL}, 0,
          "\n\n# git/rebase-onto\n"},
         {(const char *const[]){"vade", "merge two branches", NULL}, 0,
@@ -549,7 +549,7 @@ static void test_query(void)
     r = CLI(NULL, "init", "--project");
     result_free(&r);
     r = CLI("---\nid: git/merge-branch\ntools: [git]\nsignatures: [git:merge]\n---\n"
-            "## Goal\nProject way.\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nG\n",
+            "## Goal\nProject way.\n## Commands\nC\n## Why these flags\nW\n## Gotchas\n- G\n",
             "add", "--project");
     CHECK_INT(r.rc, 0);
     result_free(&r);
@@ -1579,7 +1579,7 @@ static void test_mcp(void)
     /* The project comes from --project, then $CLAUDE_PROJECT_DIR, then the working directory. */
     test_file("app/.vade/kb/git/merge-branch.md",
               "---\nid: git/merge-branch\ntools: [git]\nsignatures: [git:merge]\n---\n"
-              "## Goal\nProject way.\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nG\n");
+              "## Goal\nProject way.\n## Commands\nC\n## Why these flags\nW\n## Gotchas\n- G\n");
     static const char lookup[] =
         "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\":"
         " \"vade_lookup\", \"arguments\": {\"query\": \"git:merge\"}}}\n";
@@ -1610,15 +1610,16 @@ static void test_add_stream(void)
     test_home_begin();
     struct result r = CLI(NULL, "init");
     result_free(&r);
-    static const char stream[] = "Two entries follow.\n"
-                                 "---\nid: jq/select-field\ntools: [jq]\nsignatures: [jq]\n---\n"
-                                 "## Goal\nPick a field.\n## Commands\njq .a\n"
-                                 "## Why these flags\nNone.\n## Gotchas\nQuote the filter.\n"
-                                 "---\nid: Bad Id\ntools: [jq]\nsignatures: [jq]\n---\n## Goal\nx\n"
-                                 "---\nid: jq/raw-output\ntools: [jq]\nsignatures: [jq::-r]\n"
-                                 "extends: jq/select-field\n---\n"
-                                 "## Goal\nPrint strings bare.\n## Commands\njq -r .a\n"
-                                 "## Why these flags\n`-r` drops quotes.\n## Gotchas\nNone.\n";
+    static const char stream[] =
+        "Two entries follow.\n"
+        "---\nid: jq/select-field\ntools: [jq]\nsignatures: [jq]\n---\n"
+        "## Goal\nPick a field.\n## Commands\njq .a\n"
+        "## Why these flags\nNone.\n## Gotchas\n- Quote the filter.\n"
+        "---\nid: Bad Id\ntools: [jq]\nsignatures: [jq]\n---\n## Goal\nx\n"
+        "---\nid: jq/raw-output\ntools: [jq]\nsignatures: [jq::-r]\n"
+        "extends: jq/select-field\n---\n"
+        "## Goal\nPrint strings bare.\n## Commands\njq -r .a\n"
+        "## Why these flags\n`-r` drops quotes.\n## Gotchas\n- A null prints bare too.\n";
     r = CLI(stream, "add");
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.out, "added      jq/select-field") != NULL);
@@ -1656,7 +1657,7 @@ static void test_add_never_replaces(void)
 
 static const char jq_reply[] = "---\nid: jq/pick\ntools: [jq]\nscope: project\n---\n"
                                "## Goal\nPick.\n## Commands\njq .a\n"
-                               "## Why these flags\nNone.\n## Gotchas\nQuote it.\n";
+                               "## Why these flags\nNone.\n## Gotchas\n- Quote it.\n";
 
 static void test_write_session_routes(void)
 {
@@ -1687,7 +1688,7 @@ static void test_write_session_routes(void)
     result_free(&r);
     model->reply = "---\nid: rg/find\ntools: [rg]\nscope: global\n---\n"
                    "## Goal\nFind.\n## Commands\nrg <text>\n"
-                   "## Why these flags\nNone.\n## Gotchas\nHidden files.\n";
+                   "## Why these flags\nNone.\n## Gotchas\n- Hidden files.\n";
     r = CLI(NULL, "write", "--session", "s2");
     CHECK_INT(r.rc, 0);
     result_free(&r);
@@ -1696,7 +1697,7 @@ static void test_write_session_routes(void)
     result_free(&r);
     model->reply = "---\nid: fd/find\ntools: [fd]\nscope: global\n---\n"
                    "## Goal\nFind.\n## Commands\nfd <text>\n"
-                   "## Why these flags\nNone.\n## Gotchas\nHidden files.\n";
+                   "## Why these flags\nNone.\n## Gotchas\n- Hidden files.\n";
     r = CLI(NULL, "write", "--session", "s3", "--project");
     CHECK_INT(r.rc, 0);
     result_free(&r);
@@ -1724,7 +1725,7 @@ static void test_project_shelf(void)
     struct fake_model *model = use_model();
     model->reply = "---\nid: jq/pick\ntools: [jq]\n---\n"
                    "## Goal\nPick.\n## Commands\njq .a\n"
-                   "## Why these flags\nNone.\n## Gotchas\nQuote it.\n";
+                   "## Why these flags\nNone.\n## Gotchas\n- Quote it.\n";
     r = CLI(NULL, "write", "--session", "s1");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.out, "created    jq/pick") != NULL);
@@ -1789,7 +1790,7 @@ static void test_write_passes_a_bad_draft(void)
     struct fake_model *model = use_model();
     model->reply = "---\nid: rsync/mirror\ntools: [rsync]\n---\n"
                    "## Goal\nMirror.\n## Commands\nrsync -a <a> <b>\n"
-                   "## Why these flags\nNone.\n## Gotchas\nSlashes.\n";
+                   "## Why these flags\nNone.\n## Gotchas\n- Slashes.\n";
     model->answer = answer_but_jq;
 
     /* jq tops the queue and fails, and one run still produces one entry. */
@@ -1805,7 +1806,7 @@ static void test_write_passes_a_bad_draft(void)
     result_free(&r);
     model->reply = "---\nid: tshark/read\ntools: [tshark]\n---\n"
                    "## Goal\nRead.\n## Commands\ntshark -r <f>\n"
-                   "## Why these flags\nNone.\n## Gotchas\nBig files.\n";
+                   "## Why these flags\nNone.\n## Gotchas\n- Big files.\n";
     model->calls = 0;
     r = CLI(NULL, "write");
     CHECK_INT(r.rc, 0);
@@ -1987,7 +1988,7 @@ static const char stale_entry[] = "---\n"
                                   "## Goal\nPrint strings without quotes.\n\n"
                                   "## Commands\njq -r .name\n\n"
                                   "## Why these flags\n`-r` drops the quotes. Handy in pipes.\n\n"
-                                  "## Gotchas\nNone.\n";
+                                  "## Gotchas\n- A null prints bare too.\n";
 
 /* The local date days from now, as vade quiz prints it. */
 static void day_from_now(int days, char *out, size_t cap)
@@ -2380,7 +2381,7 @@ static const char tar_entry[] = "---\n"
                                 "## Goal\nPack a directory.\n\n"
                                 "## Commands\ntar -czf <archive>.tgz <dir>\n\n"
                                 "## Why these flags\n`-z` compresses.\n\n"
-                                "## Gotchas\nPaths are relative.\n";
+                                "## Gotchas\n- Paths are relative.\n";
 
 static const char jq_entry[] = "---\n"
                                "id: jq/select-keys\n"
@@ -2390,7 +2391,7 @@ static const char jq_entry[] = "---\n"
                                "## Goal\nPick keys.\n\n"
                                "## Commands\njq '{a, b}' f.json\n\n"
                                "## Why these flags\nNone.\n\n"
-                               "## Gotchas\nQuote the filter.\n";
+                               "## Gotchas\n- Quote the filter.\n";
 
 static void test_list_command(void)
 {
@@ -2489,7 +2490,7 @@ static void test_list_command(void)
     r = CLI(NULL, "init", "--project");
     result_free(&r);
     r = CLI("---\nid: make/build\ntools: [make]\nsignatures: [make]\n---\n"
-            "## Goal\nG\n## Commands\nmake\n## Why these flags\nW\n## Gotchas\nX\n",
+            "## Goal\nG\n## Commands\nmake\n## Why these flags\nW\n## Gotchas\n- X\n",
             "add", "--project");
     result_free(&r);
     r = CLI(NULL, "list");
@@ -2540,7 +2541,7 @@ static void test_edit_command(void)
     result_free(&r);
     char *before = test_slurp(path.ptr);
     buf_replace(before, "Conflicts.", "Conflicts; git merge --abort backs out.", &good);
-    buf_replace(before, "## Gotchas\nConflicts.\n", "", &bad);
+    buf_replace(before, "## Gotchas\n- Conflicts.\n", "", &bad);
     test_file("good.md", good.ptr);
     test_file("bad.md", bad.ptr);
 

@@ -25,8 +25,8 @@ static const char *const versions[] = {MCP_VERSION, MCP_LEGACY, "2025-06-18", "2
 
 static const char instructions[] =
     "vade is the user's handbook of shell operations, one entry per operation, written "
-    "from commands they and their agents have run. Each entry gives the goal, the "
-    "commands, why the flags matter and what goes wrong. Before running a command you are "
+    "from commands they and their agents have run. Each entry gives what goes wrong, the "
+    "goal, the commands and any flag whose effect surprises. Before running a command you are "
     "unsure of, look it up with vade_lookup: the entry records how this user does it and "
     "what failed before. vade_list shows what the handbook covers for a tool. The server "
     "is read-only.";
@@ -36,7 +36,8 @@ static const char tools_json[] =
     "\"description\":\"Find the user's handbook entry for a shell command (git merge --no-ff "
     "main), a signature (git:merge:--no-ff), an entry id (git/merge-branch) or a phrase "
     "(merge two branches). Returns Markdown with the part of the entry the query asks about: "
-    "the commands that fit it, what their flags do and the gotchas. Pass full to read every "
+    "the gotchas first, then the commands that fit it and what their flags do. Pass full to read "
+    "every "
     "section. When several entries match it lists their ids; look one up by id to read it.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\","
     "\"description\":\"A command line, signature, entry id or phrase\"},"

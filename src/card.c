@@ -162,11 +162,24 @@ static size_t put_notes(const struct entry *e, const char *fine, const struct pi
     return n;
 }
 
-/* The goal or a variation, the commands that fit the query, their flags, the gotchas. */
+/* The Gotchas section, unless it names none. Returns whether it put them. */
+static int put_gotchas(const struct entry *e, struct buf *out)
+{
+    char *gotchas = entry_section(e->body, "Gotchas");
+    int put = gotchas && *gotchas && !entry_says_none(gotchas);
+    if (put)
+        buf_printf(out, "\n## Gotchas\n\n%s\n", gotchas);
+    free(gotchas);
+    return put;
+}
+
+/* The gotchas, then the goal or a variation, the commands that fit the query and their flags. */
 static void put_view(const struct entry *e, enum card_kind kind, const char *fine, struct buf *out)
 {
     struct pick p;
     pick_commands(e, fine, &p);
+    if (kind == CARD_QUERY && put_gotchas(e, out))
+        buf_puts(out, "\n## Commands\n");
     if (p.prose)
         buf_printf(out, "\nVariation: %s\n", p.prose);
     else if (kind == CARD_QUERY)
@@ -175,12 +188,6 @@ static void put_view(const struct entry *e, enum card_kind kind, const char *fin
         put_commands(p.commands, out);
     if (put_notes(e, fine, &p, out) == 0 && kind == CARD_FLAGS && !p.variation)
         put_goal(e, out);
-    if (kind == CARD_QUERY) {
-        char *gotchas = entry_section(e->body, "Gotchas");
-        if (gotchas && *gotchas)
-            buf_printf(out, "\n## Gotchas\n\n%s\n", gotchas);
-        free(gotchas);
-    }
     pick_free(&p);
 }
 

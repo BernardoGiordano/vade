@@ -42,8 +42,14 @@ void entry_free(struct entry *e);
 /* The frontmatter rules every indexed entry meets. */
 int entry_check(const struct entry *e, struct buf *err);
 
-/* The body rules for entries vade writes or accepts: the four sections, each non-empty. */
+/*
+ * The body rules for entries vade writes or accepts: the four sections, each
+ * non-empty, and Gotchas a bullet list that names at least one gotcha.
+ */
 int entry_check_body(const char *body, struct buf *err);
+
+/* Whether a section says no more than None, Nothing or N/A, as a list item or not. */
+int entry_says_none(const char *section);
 
 /* Set a frontmatter key, replacing its line or adding one. */
 void entry_set(struct entry *e, const char *key, const char *value);
@@ -104,9 +110,10 @@ void entry_flag_notes(const char *body, const char *fine, struct strlist *out);
 void entry_body_fenced(const char *body, struct buf *out);
 
 /*
- * Each variation's commands and the text under it. A ### heading names the
- * command, without backticks, unless a code fence right under it holds the
- * commands. Then the heading is a title, and it opens the text as a sentence.
+ * Each variation's commands and the text under it, on one line without list
+ * markers. A ### heading names the command, without backticks, unless a code
+ * fence right under it holds the commands. Then the heading is a title, and it
+ * opens the text as a sentence.
  */
 void entry_variations(const char *body, struct strlist *commands, struct strlist *texts);
 

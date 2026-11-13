@@ -323,7 +323,7 @@ static void test_queue_rules(void)
     test_file("kb/rsync/mirror.md", "---\nid: rsync/mirror\ntools: [rsync]\n"
                                     "signatures: [\"rsync::-a\"]\n---\n"
                                     "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n"
-                                    "## Gotchas\nX\n");
+                                    "## Gotchas\n- X\n");
     CHECK_INT(kb_reindex(&e.kbs.global, &warn, &err), 0);
     CHECK_INT(worth_queue(e.db, &e.kbs, &l, &err), 0);
     lines(&l, &got);

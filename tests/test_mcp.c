@@ -174,7 +174,7 @@ static const char merge_entry[] = "---\n"
                                   "## Goal\nKeep the branch's shape.\n\n"
                                   "## Commands\ngit merge --no-ff main\n\n"
                                   "## Why these flags\n`--no-ff` forces a merge commit.\n\n"
-                                  "## Gotchas\n`git merge --abort` backs out.\n";
+                                  "## Gotchas\n- `git merge --abort` backs out.\n";
 
 static const char rebase_entry[] = "---\n"
                                    "id: git/rebase-autosquash\n"
@@ -218,12 +218,12 @@ static void test_tools(void)
     };
     static const struct exchange cases[] = {
         {LOOKUP("git merge --no-ff topic"), NULL,
-         "\"text\":\"# git/merge-branch\\n\\nKeep the branch's shape.\\n\\n"
-         "```\\ngit merge --no-ff main\\n```\\n\\n- `--no-ff` forces a merge commit.\\n\\n"
-         "## Gotchas\\n\\n`git merge --abort` backs out.\\n\\n> global\\n\""},
+         "\"text\":\"# git/merge-branch\\n\\n## Gotchas\\n\\n- `git merge --abort` backs out.\\n\\n"
+         "## Commands\\n\\nKeep the branch's shape.\\n\\n```\\ngit merge --no-ff main\\n```\\n\\n"
+         "- `--no-ff` forces a merge commit.\\n\\n> global\\n\""},
         {LOOKUP_FULL("git merge --no-ff topic", "true"), NULL,
          "\\n## Why these flags\\n`--no-ff` forces a merge commit.\\n"},
-        {LOOKUP_FULL("git merge", "false"), NULL, "\\n## Gotchas\\n\\n`git merge --abort`"},
+        {LOOKUP_FULL("git merge", "false"), NULL, "\\n## Gotchas\\n\\n- `git merge --abort`"},
         {LOOKUP_FULL("git merge", "\"yes\""), NULL, "takes full, a boolean."},
         {LOOKUP("git merge --squash topic"), NULL,
          "\"text\":\"No entry covers 'git merge --squash topic' exactly; this only matches on "

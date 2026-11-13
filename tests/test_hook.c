@@ -159,7 +159,7 @@ static const char agent_reply[] = "Here are the entries.\n"
                                   "## Goal\nRun the test target on four cores.\n\n"
                                   "## Commands\nmake -j4 test\n\n"
                                   "## Why these flags\n`-j4` runs four jobs.\n\n"
-                                  "## Gotchas\nOutput interleaves.\n"
+                                  "## Gotchas\n- Output interleaves.\n"
                                   "---\n"
                                   "id: rsync/mirror-tree\n"
                                   "tools: [rsync]\n"
@@ -290,7 +290,7 @@ static void test_session_end(void)
     model->reply = "---\nid: rsync/mirror-tree\ntools: [rsync]\n---\n"
                    "## Goal\nMirror a tree.\n\n## Commands\nrsync -a --delete <a> <b>\n\n"
                    "## Why these flags\n`--delete` removes extras.\n\n"
-                   "## Gotchas\nA missing slash nests the tree.\n";
+                   "## Gotchas\n- A missing slash nests the tree.\n";
     log = session_end("s1", 0, &rc);
     CHECK_INT(rc, 0);
     CHECK(strstr(log, "created    rsync/mirror-tree") != NULL);
@@ -403,7 +403,7 @@ static void test_session_end_agent_decides(void)
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
     struct fake_model *model = session_config(home, "NONE\n");
     model->reply = "---\nid: pv/copy\ntools: [pv]\n---\n## Goal\nG\n## Commands\nC\n"
-                   "## Why these flags\nW\n## Gotchas\nX\n";
+                   "## Why these flags\nW\n## Gotchas\n- X\n";
 
     /* The model does not override an agent that declined. */
     capture_into_log("pv a", "s1");
@@ -419,7 +419,7 @@ static void test_session_end_agent_decides(void)
     model = session_config(home, "I could not find that conversation.\n");
     capture_into_log("socat a b", "s2");
     model->reply = "---\nid: socat/relay\ntools: [socat]\n---\n## Goal\nG\n## Commands\nC\n"
-                   "## Why these flags\nW\n## Gotchas\nX\n";
+                   "## Why these flags\nW\n## Gotchas\n- X\n";
     log = session_end("s2", 1, &rc);
     CHECK_INT(rc, 0);
     CHECK(strstr(log, "no entries: I could not") != NULL);
@@ -468,7 +468,7 @@ static const char fake_agent[] = "#!/bin/sh\n"
                                  "echo NONE\n";
 
 static const char pv_entry[] = "---\nid: pv/copy\ntools: [pv]\n---\n## Goal\nG\n## Commands\nC\n"
-                               "## Why these flags\nW\n## Gotchas\nX\n";
+                               "## Why these flags\nW\n## Gotchas\n- X\n";
 
 /* One session end under row name, with a fake of its binary and a model that drafts. */
 static char *recipe_end(const char *home, const char *name, const char *extra, int *rc)
@@ -576,10 +576,10 @@ static void test_session_end_project(void)
     struct fake_model *model = session_config(
         home, "---\nid: deploy.sh/prod\ntools: [deploy.sh]\nscope: project\n"
               "signatures: [\"deploy.sh::--prod\"]\n---\n## Goal\nG\n## Commands\nC\n"
-              "## Why these flags\nW\n## Gotchas\nX\n"
+              "## Why these flags\nW\n## Gotchas\n- X\n"
               "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
               "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
-              "## Why these flags\nW\n## Gotchas\nX\n");
+              "## Why these flags\nW\n## Gotchas\n- X\n");
     model->reply = "garbage\n";
     capture_into_log("./deploy.sh --prod", "s1");
     capture_into_log("tar -cf a.tar a", "s1");
@@ -614,7 +614,7 @@ static void test_session_end_project(void)
     buf_printf(&project, "%s/app", home);
     model = session_config(home, "---\nid: tar/create-archive\ntools: [tar]\nscope: global\n"
                                  "signatures: [\"tar::-c,-f\"]\n---\n## Goal\nG\n## Commands\nC\n"
-                                 "## Why these flags\nW\n## Gotchas\nX\n");
+                                 "## Why these flags\nW\n## Gotchas\n- X\n");
     model->reply = "garbage\n";
     capture_into_log("tar -cf a.tar a", "s1");
     snprintf(path, sizeof path, "%s/session.log", home);

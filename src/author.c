@@ -16,9 +16,10 @@
 const char author_create_system[] =
     "You write entries for vade, a personal handbook of shell operations. An entry\n"
     "teaches an experienced developer to run one operation without help: what it\n"
-    "achieves, the command, what each meaningful flag buys, and what goes wrong.\n"
-    "Be brief and concrete. Never include secrets: write placeholders such as\n"
-    "<token>, <host> or <branch> for anything specific to one invocation.\n"
+    "achieves, the command, and what goes wrong. The reader knows what common flags\n"
+    "do, so explain a flag only when its effect would surprise them. Be brief and\n"
+    "concrete. Never include secrets: write placeholders such as <token>, <host> or\n"
+    "<branch> for anything specific to one invocation.\n"
     "\n"
     "Reply with the entry alone, in exactly this format:\n"
     "\n"
@@ -34,10 +35,11 @@ const char author_create_system[] =
     "<the command line, generalized with placeholders>\n"
     "\n"
     "## Why these flags\n"
-    "<a short paragraph for each flag that carries meaning; if none does, say so>\n"
+    "<a sentence or two for each flag whose effect would surprise someone who knows\n"
+    "the tool; if none would, write None.>\n"
     "\n"
     "## Gotchas\n"
-    "<one to three things that go wrong, and how to recover>\n"
+    "- <one to three bullets, each something that goes wrong and how to recover>\n"
     "\n"
     "The slug is two to four lowercase words joined by hyphens. It names the\n"
     "operation, not its flags: git/merge-branch, not git/merge-no-ff.\n"
@@ -496,7 +498,8 @@ static void commands_code(const char *section, struct buf *out)
 /*
  * A whole draft as one variation, so a fold loses none of it: titled by the
  * first sentence of its goal, then its commands in a fence, the rest of its
- * goal, its reasons, its gotchas and its own variations.
+ * goal, its reasons, its gotchas and its own variations. A section that says
+ * only None is left out.
  */
 static void draft_variation(const struct entry *e, struct buf *out)
 {
@@ -519,7 +522,7 @@ static void draft_variation(const struct entry *e, struct buf *out)
         buf_printf(out, "\n%s\n", rest);
     for (size_t k = 0; k < ARRAY_LEN(sections); k++) {
         char *text = entry_section(e->body, sections[k]);
-        if (text)
+        if (text && !entry_says_none(text))
             buf_printf(out, "\n%s\n", text);
         free(text);
     }

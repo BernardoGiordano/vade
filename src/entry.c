@@ -541,6 +541,89 @@ int entry_check(const struct entry *e, struct buf *err)
     return 0;
 }
 
+/* "- " or "* " opening a trimmed line. */
+static int is_item(const char *s, size_t n)
+{
+    return n > 2 && strchr("-*", s[0]) && s[1] == ' ';
+}
+
+int entry_says_none(const char *section)
+{
+    static const char *const words[] = {"none", "nothing", "n/a"};
+    const char *p = section;
+    struct line l;
+    int fence = 0;
+    while (next_line(&p, &l)) {
+        int code = fence;
+        fence ^= is_fence(&l);
+        const char *s = l.s;
+        size_t n = l.n;
+        trim(&s, &n);
+        if (n == 0 || is_fence(&l))
+            continue;
+        if (code)
+            return 0;
+        if (is_item(s, n)) {
+            s += 2;
+            n -= 2;
+            trim(&s, &n);
+        }
+        while (n && strchr(".!", s[n - 1]))
+            n--;
+        int none = 0;
+        for (size_t k = 0; k < ARRAY_LEN(words) && !none; k++)
+            none = name_is(s, n, words[k]);
+        if (!none)
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * Gotchas name at least one, each a list item, so a renderer never runs two
+ * together. An indented line or one right under an item continues it, and code
+ * fences may stand anywhere.
+ */
+static int check_gotchas(const char *body, struct buf *err)
+{
+    char *section = entry_section(body, "Gotchas");
+    const char *p = section;
+    struct line l;
+    int fence = 0, open = 0, items = 0, loose = 0, rc = 0;
+    while (next_line(&p, &l)) {
+        if (is_fence(&l)) {
+            fence = !fence;
+            open = 0;
+            continue;
+        }
+        const char *s = l.s;
+        size_t n = l.n;
+        int indented = n && isspace((unsigned char)s[0]);
+        trim(&s, &n);
+        if (fence)
+            continue;
+        if (n == 0) {
+            open = 0;
+            continue;
+        }
+        if (is_item(s, n))
+            items++;
+        else if (!open && !indented)
+            loose = 1;
+        open = 1;
+    }
+    if (entry_says_none(section)) {
+        buf_puts(err, "section '## Gotchas' names no gotcha; an entry that only explains its "
+                      "flags is not kept");
+        rc = -1;
+    } else if (loose || items == 0) {
+        buf_puts(err, "section '## Gotchas' is not a bullet list; start each gotcha with '- '");
+        rc = -1;
+    }
+    free(section);
+    return rc;
+}
+
 static int section_index(const char *name, size_t n)
 {
     for (size_t k = 0; k < ARRAY_LEN(required); k++)
@@ -591,7 +674,7 @@ int entry_check_body(const char *body, struct buf *err)
             return -1;
         }
     }
-    return 0;
+    return check_gotchas(body, err);
 }
 
 /* Editing ------------------------------------------------------------------ */
@@ -782,7 +865,7 @@ static void section_blocks(const char *section, struct strlist *out)
         size_t n = l.n;
         trim(&s, &n);
         int code = fence || is_fence(&l);
-        int item = n > 2 && strchr("-*", s[0]) && s[1] == ' ';
+        int item = is_item(s, n);
         fence ^= is_fence(&l);
         if ((code || n == 0 || item) && b.len) {
             strlist_push(out, b.ptr);
@@ -1131,6 +1214,11 @@ void entry_variations(const char *body, struct strlist *commands, struct strlist
         }
         at = PROSE;
         fence ^= delim;
+        if (!fence && !delim && is_item(s, n)) {
+            s += 2;
+            n -= 2;
+            trim(&s, &n);
+        }
         if (text.len)
             buf_putc(&text, ' ');
         buf_put(&text, s, n);

@@ -28,7 +28,7 @@ static const char drafted[] = "Here is the entry you asked for.\n"
                               "`--no-ff` keeps a merge commit.\n"
                               "\n"
                               "## Gotchas\n"
-                              "Use `git merge --abort` to back out.\n"
+                              "- Use `git merge --abort` to back out.\n"
                               "```\n";
 
 struct env {
@@ -124,7 +124,7 @@ static void test_create_and_enrich(void)
                     "`--no-ff` keeps a merge commit.\n"
                     "\n"
                     "## Gotchas\n"
-                    "Use `git merge --abort` to back out.\n");
+                    "- Use `git merge --abort` to back out.\n");
     free(text);
     CHECK_INT(e.kbs.global.n, 1);
 
@@ -271,7 +271,7 @@ static const char added[] = "---\n"
                             "## Goal\nDeploy.\n"
                             "## Commands\nmake deploy-staging TOKEN=hunter2hunter2hunter2hunter2\n"
                             "## Why these flags\nNone.\n"
-                            "## Gotchas\nVPN.\n";
+                            "## Gotchas\n- VPN.\n";
 
 static void test_add(void)
 {
@@ -309,7 +309,7 @@ static void test_add(void)
     test_file("kb/bad/broken.md", "no frontmatter\n");
     CHECK_INT(author_add(&e.a,
                          "---\nid: cargo/build\ntools: [cargo]\nsignatures: [cargo]\n---\n"
-                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n",
+                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\n- X\n",
                          &r, &err),
               0);
     CHECK_INT(r.skipped.n, 1);
@@ -336,7 +336,7 @@ static void test_add(void)
     chmod(hook.ptr, 0755);
     CHECK_INT(author_add(&e.a,
                          "---\nid: ninja/build\ntools: [ninja]\nsignatures: [ninja]\n---\n"
-                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n",
+                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\n- X\n",
                          &r, &err),
               0);
     CHECK_INT(r.committed, 0);
@@ -375,7 +375,7 @@ static const char edit_merge[] = "---\n"
                                  "## Goal\nBring main in.\n\n"
                                  "## Commands\ngit merge --no-ff main\n\n"
                                  "## Why these flags\n`--no-ff` keeps a merge commit.\n\n"
-                                 "## Gotchas\nConflicts.\n";
+                                 "## Gotchas\n- Conflicts.\n";
 
 /* before with one piece of it replaced. */
 static char *edited(const char *before, const char *from, const char *to)
@@ -394,7 +394,9 @@ static void test_edit(void)
     } refused[] = {
         {"id: git/merge-branch", "id: git/merge-two",
          "the id must stay git/merge-branch; an edit never renames an entry", 1},
-        {"## Gotchas\nConflicts.\n", "", "section '## Gotchas' is missing", 1},
+        {"## Gotchas\n- Conflicts.\n", "", "section '## Gotchas' is missing", 1},
+        {"- Conflicts.\n", "Conflicts.\nAbort.\n",
+         "section '## Gotchas' is not a bullet list; start each gotcha with '- '", 1},
         {NULL, "nope", "an entry starts with a --- line opening its frontmatter", 1},
         {"git:merge:--no-ff]", "git:rebase]",
          "signature 'git:rebase' already belongs to git/rebase-onto", 1},
@@ -411,7 +413,7 @@ static void test_edit(void)
     author_result_free(&r);
     CHECK_INT(author_add(&e.a,
                          "---\nid: git/rebase-onto\ntools: [git]\nsignatures: [git:rebase]\n---\n"
-                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\nX\n",
+                         "## Goal\nG\n## Commands\nC\n## Why these flags\nW\n## Gotchas\n- X\n",
                          &r, &err),
               0);
     author_result_free(&r);
@@ -474,7 +476,7 @@ static void test_edit(void)
     /* A signature the entry already lists stays, even one no command signs as. */
     static const char odd[] = "---\nid: make/deploy\ntools: [make]\nsignatures: [make:deploy]\n"
                               "---\n## Goal\nG\n## Commands\nmake deploy\n"
-                              "## Why these flags\nW\n## Gotchas\nX\n";
+                              "## Why these flags\nW\n## Gotchas\n- X\n";
     test_file("kb/make/deploy.md", odd);
     text = edited(odd, "X\n", "X, and Y.\n");
     CHECK_INT(author_edit(&e.a, &e.kbs.global, "make/deploy", odd, text, &r, &err), 0);
@@ -553,7 +555,7 @@ static void test_prompts(void)
 
 #define FOUR_SECTIONS(goal, command)                                                               \
     "## Goal\n" goal "\n## Commands\n" command "\n## Why these flags\nWhy " goal "\n"              \
-    "## Gotchas\nGotcha " goal "\n"
+    "## Gotchas\n- Gotcha " goal "\n"
 
 static const char tar_entry[] = "---\nid: tar/create-archive\ntools: [tar]\naliases: [make a tgz]\n"
                                 "signatures: [\"tar::-c,-f,-z\"]\n---\n" FOUR_SECTIONS(
@@ -589,7 +591,7 @@ static void test_intake_decisions(void)
          "signatures: [\"tar::-c,-f,-v,-z\"]\n---\n" FOUR_SECTIONS("Show files.", "tar -cvzf a b"),
          0, AUTHOR_ENRICHED, "tar/create-archive",
          "## Variations\n\n### Show files\n\n```\ntar -cvzf a b\n```\n\nWhy Show files.\n\n"
-         "Gotcha Show files.\n",
+         "- Gotcha Show files.\n",
          NULL},
         {"the rest of the goal follows the commands",
          "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
@@ -600,7 +602,12 @@ static void test_intake_decisions(void)
         {"a variation keeps the draft's reasons and gotchas",
          "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
          "signatures: [\"tar::-t\"]\n---\n" FOUR_SECTIONS("List.", "tar -t"),
-         0, AUTHOR_ENRICHED, "tar/create-archive", "Why List.\n\nGotcha List.", NULL},
+         0, AUTHOR_ENRICHED, "tar/create-archive", "Why List.\n\n- Gotcha List.", NULL},
+        {"a reason that says None stays out of the variation",
+         "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
+         "signatures: [\"tar::-t\"]\n---\n## Goal\nList.\n## Commands\ntar -t\n"
+         "## Why these flags\nNone.\n## Gotchas\n- Gotcha List.\n",
+         0, AUTHOR_ENRICHED, "tar/create-archive", "```\ntar -t\n```\n\n- Gotcha List.\n", NULL},
         {"naming an entry changes nothing when every signature is listed",
          "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
          "signatures: [\"tar::-c,-f,-z\"]\n---\n" FOUR_SECTIONS("Again.", "tar -czf a b"),
@@ -636,6 +643,16 @@ static void test_intake_decisions(void)
         {"no body needs well-formed signatures",
          "---\nid: tar/create-archive\nsignatures: [\"not a sig\"]\n---\n", -1, AUTHOR_KNOWN, NULL,
          NULL, "signature 'not a sig' is malformed"},
+        {"a draft that only explains its flags is declined",
+         "---\nid: jq/raw\ntools: [jq]\nsignatures: [jq::-r]\n---\n## Goal\nRaw.\n"
+         "## Commands\njq -r .a\n## Why these flags\n`-r` prints strings bare.\n"
+         "## Gotchas\nNone.\n",
+         -1, AUTHOR_KNOWN, NULL, NULL, "section '## Gotchas' names no gotcha"},
+        {"gotchas a renderer would run together are declined",
+         "---\nid: jq/raw\ntools: [jq]\nsignatures: [jq::-r]\n---\n## Goal\nRaw.\n"
+         "## Commands\njq -r .a\n## Why these flags\nNone.\n"
+         "## Gotchas\nA null prints bare.\nSo does false.\n",
+         -1, AUTHOR_KNOWN, NULL, NULL, "section '## Gotchas' is not a bullet list"},
         {"a title line before the first section is dropped",
          "---\nid: jq/titled\ntools: [jq]\nsignatures: [jq]\n---\n# Title\n"
          "" FOUR_SECTIONS("Titled.", "jq .a"),
@@ -703,7 +720,7 @@ static void test_intake_fold_details(void)
         "aliases: [verbose tgz, make a tgz]\n"
         "signatures: [\"tar::-v\", \"tar::-c,-f,-z\", \"gzip::-d\", \"strings::-a\"]\n---\n"
         "## Goal\nShow.\n## Commands\n```sh\ncd <dir>\ntar -v \\\n  -f x\ngzip -d x\n```\n"
-        "## Why these flags\nWhy Show.\n## Gotchas\nGotcha Show.\n"
+        "## Why these flags\nWhy Show.\n## Gotchas\n- Gotcha Show.\n"
         "## Variations\n### tar -vv\nMore.\n";
     CHECK_INT(author_add(&e.a, extends, &r, &err), 0);
     CHECK_INT(r.outcome, AUTHOR_ENRICHED);
@@ -714,7 +731,7 @@ static void test_intake_fold_details(void)
     CHECK(strstr(text, "aliases: [make a tgz]\n") != NULL);
     CHECK(strstr(text, "signatures: [\"tar::-c,-f,-z\", tar::-v, gzip::-d]\n") != NULL);
     CHECK(strstr(text, "### Show\n\n```\ncd <dir>\ntar -v \\\n  -f x\ngzip -d x\n```\n\n"
-                       "Why Show.\n\nGotcha Show.\n\n### tar -vv\nMore.\n") != NULL);
+                       "Why Show.\n\n- Gotcha Show.\n\n### tar -vv\nMore.\n") != NULL);
 
     /* What reads the entry finds the variation's commands under its title. */
     struct entry stored;

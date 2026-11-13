@@ -152,7 +152,7 @@ git switch <feature> && git merge --no-ff main
 `--no-ff` forces a merge commit.
 
 ## Gotchas
-`git merge --abort` returns you to the pre-merge state.
+- `git merge --abort` returns you to the pre-merge state.
 ENTRY
 expect_has "$("$VADE" git merge --no-ff topic)" '- `--no-ff` forces a merge commit.' \
     "lookup by command says what its flags do"
@@ -195,7 +195,7 @@ git rebase -i --autosquash <base>
 `--autosquash` moves fixup! commits next to their targets.
 
 ## Gotchas
-`git rebase --abort` restores the branch.
+- `git rebase --abort` restores the branch.
 ENTRY
 printf 'model = "exec:cat > %s/prompt; cat %s/reply"\n' "$VADE_HOME" "$VADE_HOME" \
     > "$VADE_HOME/config.toml"
@@ -228,7 +228,7 @@ cal -y
 `-y` prints twelve months.
 
 ## Gotchas
-The output is wide.
+- The output is wide.
 ENTRY
 cat > "$VADE_HOME/draft-reply" <<'ENTRY'
 ---
@@ -245,7 +245,7 @@ date -u
 `-u` selects UTC.
 
 ## Gotchas
-None.
+- `date` without `-u` prints local time.
 ENTRY
 cat > "$VADE_HOME/drafter" <<SCRIPT
 #!/bin/sh
@@ -298,7 +298,7 @@ gh pr merge --auto
 `--auto` waits for checks.
 
 ## Gotchas
-None.
+- A stale branch waits in the queue.
 ENTRY
 expect_has "$(cd "$VADE_HOME/app/src" && "$VADE" git merge x)" "merge queue" \
     "project entry shadows global"
@@ -369,7 +369,7 @@ make -j4 test
 `-j4` runs four jobs at once.
 
 ## Gotchas
-Output from the jobs interleaves.
+- Output from the jobs interleaves.
 ENTRY
 SCRIPT
 chmod +x "$VADE_HOME/claude"
@@ -389,7 +389,7 @@ rsync -a --delete <src>/ <dst>/
 `--delete` removes files the source no longer has.
 
 ## Gotchas
-Without the trailing slash, rsync copies the directory into the target.
+- Without the trailing slash, rsync copies the directory into the target.
 ENTRY
 printf 'model = "exec:cat > /dev/null; cat %s/reply"\nclaude = "%s/claude"\n' \
     "$VADE_HOME" "$VADE_HOME" > "$VADE_HOME/config.toml"
@@ -679,7 +679,7 @@ tar -xzf <archive>
 `-xzf` extracts, gunzips and names the file. The order of the letters matters for `-f`.
 
 ## Gotchas
-Without `-C` it unpacks into the current directory.
+- Without `-C` it unpacks into the current directory.
 ENTRY
 now=$(date +%s)
 printf '{"command": "tar -xzf a.tgz", "agent": "claude-code", "exit_code": 0, "timestamp": %s}' \
@@ -771,7 +771,7 @@ find . -type f -size +100M
 `-size` compares against a threshold.
 
 ## Gotchas
-Sizes round up to the unit.
+- Sizes round up to the unit.
 ENTRY
 "$VADE" add >/dev/null <<'ENTRY'
 ---
@@ -791,7 +791,7 @@ find . -type d -empty -delete
 `-delete` implies `-depth`.
 
 ## Gotchas
-Run it without `-delete` first.
+- Run it without `-delete` first.
 ENTRY
 commits=$(git -C "$VADE_HOME/kb" rev-list --count HEAD)
 expect_eq "$("$VADE" find empty directories 2>&1 >/dev/null)" "" \
