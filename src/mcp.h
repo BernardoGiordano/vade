@@ -7,13 +7,17 @@
 #include <stdio.h>
 
 /*
- * vade mcp: a read-only Model Context Protocol server on stdio. Each input
- * line is one JSON-RPC message; each reply is one output line. It speaks the
- * stateless 2026-07-28 revision, where every request names its version in
- * _meta, and the earlier revisions that open with initialize.
+ * vade mcp: a Model Context Protocol server on stdio, read-only toward every
+ * knowledge base. Each input line is one JSON-RPC message; each reply is one
+ * output line. It speaks the stateless 2026-07-28 revision, where every
+ * request names its version in _meta, and the earlier revisions that open
+ * with initialize.
  *
  *   vade_lookup(query)  the entry for a command, signature, id or phrase
  *   vade_list(tool)     the entries that involve a tool, or all of them
+ *
+ * A vade_lookup that renders an entry's card marks it opened in log.db, the
+ * disposable state the CLI's own reads already write to.
  */
 
 #define MCP_MAX_MESSAGE (1u << 20)

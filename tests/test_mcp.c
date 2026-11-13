@@ -1,6 +1,8 @@
 #include "test.h"
 
+#include "capture.h"
 #include "kb.h"
+#include "logdb.h"
 #include "mcp.h"
 
 #include <stdlib.h>
@@ -294,6 +296,40 @@ static void test_tools(void)
     test_home_end();
 }
 
+/*
+ * A lookup that renders a card marks that entry opened in log.db, the way the
+ * CLI's own reads do. Several matches and an id it cannot read mark nothing.
+ */
+static void test_marks_opened(void)
+{
+    struct mcp m;
+    struct buf err = BUF_INIT, reply = BUF_INIT;
+    test_home_begin();
+    mkdir("kb", 0755);
+    test_file("kb/git/merge-branch.md", merge_entry);
+    test_file("kb/git/rebase-autosquash.md", rebase_entry);
+    test_file("kb/index.tsv", index_tsv);
+    CHECK_INT(mcp_open(&m, NULL, &err), 0);
+
+    mcp_handle(&m, LOOKUP("git merge --no-ff topic"), &reply);
+    mcp_handle(&m, LOOKUP("git"), &reply);       /* several matches */
+    mcp_handle(&m, LOOKUP("git/ghost"), &reply); /* its file is gone */
+    mcp_close(&m);
+
+    sqlite3 *db = NULL;
+    long long ts = 0;
+    CHECK_INT(capture_open(&db, &err), 0);
+    CHECK_INT(logdb_open_last(db, "git/merge-branch", &ts, &err), 0);
+    CHECK(ts > 0);
+    CHECK_INT(logdb_open_last(db, "git/rebase-autosquash", &ts, &err), 1);
+    CHECK_INT(logdb_open_last(db, "git/ghost", &ts, &err), 1);
+    sqlite3_close(db);
+
+    buf_free(&err);
+    buf_free(&reply);
+    test_home_end();
+}
+
 static void test_serve(void)
 {
     struct mcp m;
@@ -347,5 +383,6 @@ void suite_mcp(void)
 {
     RUN(test_protocol);
     RUN(test_tools);
+    RUN(test_marks_opened);
     RUN(test_serve);
 }

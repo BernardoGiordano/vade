@@ -1529,6 +1529,7 @@ static void test_doctor(void)
     test_file("claude/settings.json",
               "{\"hooks\": {\"PostToolUse\": [{\"hooks\": [{\"type\": "
               "\"command\", \"command\": \"/bin/sh hook claude-code\"}]}]}}");
+    test_file("claude/.claude.json", "{\"mcpServers\": {\"vade\": {\"command\": \"vade\"}}}");
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
     r = CLI(NULL, "doctor");
     CHECK_INT(r.rc, 0);

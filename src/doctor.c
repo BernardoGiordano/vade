@@ -385,6 +385,30 @@ static enum doctor_presence presence(sqlite3 *db, const struct doctor_env *env,
     return p;
 }
 
+/* Whether a hooked harness also reads the knowledge base over MCP. */
+static void check_mcp(struct report *r, sqlite3 *db, const struct harness *h)
+{
+    if (!h->binary || h->skill_file || !h->mcp_file)
+        return;
+    struct buf e = BUF_INIT;
+    enum install_mcp_status status;
+    if (install_mcp_status(db, h, &status, &e) != 0)
+        say(r, DOCTOR_WARN, "mcp",
+            "%s, so vade doctor cannot tell whether %s has registered "
+            "vade's MCP server",
+            e.ptr, h->label);
+    else if (status == INSTALL_MCP_REGISTERED)
+        say(r, DOCTOR_OK, "mcp", "vade's MCP server is registered with %s", h->label);
+    else {
+        say(r, DOCTOR_FAIL, "mcp",
+            "vade's MCP server is not registered with %s, so %s never "
+            "reads the knowledge base",
+            h->label, h->label);
+        more(r, "run 'vade setup %s' to register it", h->name);
+    }
+    buf_free(&e);
+}
+
 static void check_settings(struct report *r, const struct doctor_env *env)
 {
     sqlite3 *db = json_db();
@@ -399,6 +423,8 @@ static void check_settings(struct report *r, const struct doctor_env *env)
             continue;
         found = 1;
         harness_lines(r, db, env, h, captures_elsewhere(db, env, h) ? DOCTOR_WARN : DOCTOR_FAIL);
+        if (presence(db, env, h) == DOCTOR_HOOKED)
+            check_mcp(r, db, h);
     }
     if (!found)
         nothing_captures(r);

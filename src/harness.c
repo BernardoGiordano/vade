@@ -44,6 +44,11 @@ static const struct harness harnesses[] = {
         .install = HARNESS_MERGE_JSON,
         .binary = "claude",
         .mcp_scope = "user",
+
+        /* .claude.json sits beside .claude itself, never inside it. */
+        .mcp_file = ".claude.json",
+        .mcp_home = "",
+        .mcp_json_path = "$.mcpServers.vade",
     },
     {
         .name = "codex",
@@ -78,6 +83,9 @@ static const struct harness harnesses[] = {
 
         .install = HARNESS_MERGE_JSON,
         .binary = "codex",
+
+        /* codex mcp add writes a [mcp_servers.<name>] table into this same file. */
+        .mcp_file = "config.toml",
     },
     {
         .name = "pi",
@@ -152,6 +160,8 @@ static const struct harness harnesses[] = {
         .plugin = install_opencode_plugin,
         .binary = "opencode",
         .mcp_replaces = 1,
+        .mcp_file = "opencode.json",
+        .mcp_json_path = "$.mcp.vade",
     },
 };
 
@@ -168,7 +178,7 @@ const struct harness *harness_named(const char *name)
     return NULL;
 }
 
-int harness_home(const struct harness *h, struct buf *out)
+static int resolve_home(const struct harness *h, const char *suffix, struct buf *out)
 {
     const char *dir = getenv(h->home_env), *home = getenv("HOME");
     const char *xdg = h->xdg_name ? getenv("XDG_CONFIG_HOME") : NULL;
@@ -176,11 +186,23 @@ int harness_home(const struct harness *h, struct buf *out)
         buf_puts(out, dir);
     else if (xdg && *xdg)
         buf_printf(out, "%s/%s", xdg, h->xdg_name);
+    else if (home && *home && *suffix)
+        buf_printf(out, "%s/%s", home, suffix);
     else if (home && *home)
-        buf_printf(out, "%s/%s", home, h->home);
+        buf_puts(out, home);
     else
         return -1;
     return 0;
+}
+
+int harness_home(const struct harness *h, struct buf *out)
+{
+    return resolve_home(h, h->home, out);
+}
+
+int harness_mcp_home(const struct harness *h, struct buf *out)
+{
+    return resolve_home(h, h->mcp_home ? h->mcp_home : h->home, out);
 }
 
 void harness_action_free(struct harness_action *a)

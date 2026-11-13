@@ -1,8 +1,10 @@
 #include "mcp.h"
 
+#include "capture.h"
 #include "card.h"
 #include "cli.h"
 #include "kb.h"
+#include "logdb.h"
 #include "lookup.h"
 
 #include <stdlib.h>
@@ -203,8 +205,9 @@ void mcp_close(struct mcp *m)
 
 /* Tools -------------------------------------------------------------------- */
 
+/* Renders id's card, and, once it does, adds id to opened for record_opened. */
 static void append_card(const struct kb *kb, const char *id, enum card_kind kind, const char *fine,
-                        struct buf *text)
+                        struct buf *text, struct strlist *opened)
 {
     struct entry e;
     struct buf err = BUF_INIT;
@@ -213,6 +216,7 @@ static void append_card(const struct kb *kb, const char *id, enum card_kind kind
     if (kb_read_entry(kb, id, &e, &err) == 0) {
         card_render(&e, kind, fine, text);
         entry_free(&e);
+        strlist_add(opened, id);
     } else {
         buf_printf(text, "%s: cannot read %s\n", id, err.ptr);
     }
@@ -237,8 +241,9 @@ static int open_kbs(const struct mcp *m, struct kbset *kbs, struct buf *text)
     return rc;
 }
 
-/* Returns whether the text reports an error. */
-static int tool_lookup(const struct mcp *m, const char *query, int full, struct buf *text)
+/* Returns whether the text reports an error. Adds every id its text renders to opened. */
+static int tool_lookup(const struct mcp *m, const char *query, int full, struct buf *text,
+                       struct strlist *opened)
 {
     struct kbset kbs;
     if (open_kbs(m, &kbs, text) != 0)
@@ -259,7 +264,7 @@ static int tool_lookup(const struct mcp *m, const char *query, int full, struct 
     } else {
         for (size_t k = 0; k < l.n; k++)
             append_card(l.v[k].item.kb, l.v[k].item.e->id, full ? CARD_FULL : CARD_QUERY,
-                        l.v[k].fine, text);
+                        l.v[k].fine, text, opened);
     }
     lookup_free(&l);
     view_free(&v);
@@ -343,15 +348,15 @@ static int arg_bool(struct mcp *m, const char *args, const char *path)
     return rc;
 }
 
-/* Run a tool. Returns -1 when name is no tool of ours. */
+/* Run a tool. Returns -1 when name is no tool of ours. Adds any id it reads to opened. */
 static int call_tool(struct mcp *m, const char *name, const char *args, struct buf *text,
-                     int *is_error)
+                     int *is_error, struct strlist *opened)
 {
     char *s = NULL;
     if (strcmp(name, "vade_lookup") == 0) {
         int rc = arg_string(m, args, "$.query", &s), full = arg_bool(m, args, "$.full");
         if (rc == 1 && s[strspn(s, " \t\r\n")] != '\0' && full >= 0) {
-            *is_error = tool_lookup(m, s, full, text);
+            *is_error = tool_lookup(m, s, full, text, opened);
         } else {
             buf_puts(text, "vade_lookup needs query, a non-empty string, and takes full, a "
                            "boolean.");
@@ -392,6 +397,25 @@ static int supported(const char *v)
     return 0;
 }
 
+/*
+ * Mark every id in opened as read, the way the CLI marks what it printed for
+ * vade quiz. Reading still works if this cannot; the error only gets logged.
+ */
+static void record_opened(const struct strlist *opened)
+{
+    if (!opened->n)
+        return;
+    struct buf e = BUF_INIT;
+    sqlite3 *db = NULL;
+    int rc = capture_open(&db, &e);
+    for (size_t k = 0; rc == 0 && k < opened->n; k++)
+        rc = logdb_open_mark(db, opened->v[k], now_ms(), &e);
+    if (rc != 0)
+        log_error("vade", buf_str(&e));
+    sqlite3_close(db);
+    buf_free(&e);
+}
+
 static void tools_call(struct mcp *m, sqlite3_stmt *st, const char *id, int modern,
                        struct buf *reply)
 {
@@ -406,9 +430,10 @@ static void tools_call(struct mcp *m, sqlite3_stmt *st, const char *id, int mode
     }
     const char *name = col(st, M_NAME);
     struct buf text = BUF_INIT, result = BUF_INIT, msg = BUF_INIT;
+    struct strlist opened = STRLIST_INIT;
     int is_error = 0;
-    if (call_tool(m, name, is(args_type, "object") ? col(st, M_ARGS) : "{}", &text, &is_error) !=
-        0) {
+    if (call_tool(m, name, is(args_type, "object") ? col(st, M_ARGS) : "{}", &text, &is_error,
+                  &opened) != 0) {
         buf_printf(&msg, "Unknown tool: %s", name);
         reply_error(m, id, INVALID_PARAMS, msg.ptr, NULL, reply);
     } else {
@@ -422,7 +447,9 @@ static void tools_call(struct mcp *m, sqlite3_stmt *st, const char *id, int mode
             buf_puts(&result, buf_str(&plain));
         buf_free(&plain);
         reply_result(m, id, result.ptr, reply);
+        record_opened(&opened);
     }
+    strlist_free(&opened);
     buf_free(&text);
     buf_free(&result);
     buf_free(&msg);

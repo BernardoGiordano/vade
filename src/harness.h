@@ -90,11 +90,15 @@ struct harness {
     const char *plugin; /* HARNESS_OWN_FILE: the text of that file */
 
     /* It reads through a skill when skill_file is set, and over MCP otherwise. */
-    const char *binary;     /* the program vade runs, and the config.toml key that replaces it */
-    const char *mcp_scope;  /* the scope it registers at; NULL for its default */
-    int mcp_replaces;       /* its mcp add replaces a server, and it has no mcp remove */
-    const char *skill_file; /* the file in its home that holds the skill */
-    const char *skill;      /* the text of that file */
+    const char *binary;        /* the program vade runs, and the config.toml key that replaces it */
+    const char *mcp_scope;     /* the scope it registers at; NULL for its default */
+    int mcp_replaces;          /* its mcp add replaces a server, and it has no mcp remove */
+    const char *mcp_file;      /* the file under its mcp home that lists its registered servers */
+    const char *mcp_home;      /* NULL to use its usual home otherwise; "" for $HOME itself */
+    const char *mcp_json_path; /* its JSON path to vade's entry; NULL for a TOML
+                                   "[mcp_servers.vade]" table instead */
+    const char *skill_file;    /* the file in its home that holds the skill */
+    const char *skill;         /* the text of that file */
 };
 
 /* The kth row of the table, or NULL past the last. */
@@ -105,6 +109,10 @@ const struct harness *harness_named(const char *name);
 
 /* The directory that holds h's files. Returns -1 when neither its variable nor HOME is set. */
 int harness_home(const struct harness *h, struct buf *out);
+
+/* The directory that holds h's mcp_file: harness_home, unless mcp_home overrides its suffix
+ * under $HOME when h's variable is unset. Returns -1 when neither that nor HOME is set. */
+int harness_mcp_home(const struct harness *h, struct buf *out);
 
 /* Whether h's recipe holds to every promise, so vade may run it when a session ends. */
 int harness_resumes(const struct harness *h);

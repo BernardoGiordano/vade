@@ -119,6 +119,17 @@ int install_write(const struct install_plan *plan, struct term *out, struct term
 /* Set up the harness's read path: run its MCP commands, or write its skill. */
 int install_register(const struct install_plan *plan, struct term *out, struct term *err);
 
+enum install_mcp_status { INSTALL_MCP_REGISTERED, INSTALL_MCP_MISSING };
+
+/*
+ * Whether vade's MCP server is already registered with h, read from h's own
+ * mcp_file under harness_mcp_home. db only provides SQLite's JSON functions.
+ * Returns -1 with err set when that file cannot be read, or cannot be parsed
+ * as the JSON or TOML it is expected to hold.
+ */
+int install_mcp_status(sqlite3 *db, const struct harness *h, enum install_mcp_status *status,
+                       struct buf *err);
+
 /* How to set h up by hand, for the vade at path vade. */
 int install_steps(const struct harness *h, const char *vade, struct buf *out, struct buf *err);
 

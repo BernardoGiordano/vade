@@ -595,6 +595,85 @@ static void test_plan_open(void)
     test_home_end();
 }
 
+/* install_mcp_status reads each row's own file: JSON for Claude Code and
+ * OpenCode, at the path each really keeps it, and a TOML table for Codex. */
+static void test_mcp_status(void)
+{
+    static const struct {
+        const char *name;
+        const char *rel;  /* the file, relative to the fixture home */
+        const char *none; /* its text with no vade server */
+        const char *has;  /* its text with one */
+        const char *bad;  /* text that cannot be parsed */
+    } cases[] = {
+        {"claude-code", "cc/.claude.json", "{\"mcpServers\": {\"other\": {\"command\": \"x\"}}}",
+         "{\"mcpServers\": {\"vade\": {\"command\": \"vade\", \"args\": [\"mcp\"]}}}", "{not json"},
+        {"opencode", "oc/opencode.json", "{\"mcp\": {\"other\": {\"type\": \"remote\"}}}",
+         "{\"mcp\": {\"vade\": {\"type\": \"local\"}}}", "{not json"},
+        {"codex", "cx/config.toml", "[mcp_servers.other]\ncommand = \"x\"\n",
+         "[mcp_servers.other]\ncommand = \"x\"\n[mcp_servers.vade]\ncommand = \"vade\"\n",
+         NULL}, /* Codex's table check reads any text, never failing to parse */
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        const char *home = test_home_begin();
+        sqlite3 *db = memdb();
+        struct buf err = BUF_INIT, dir = BUF_INIT;
+        enum install_mcp_status status;
+        const struct harness *h = harness_named(cases[k].name);
+        buf_printf(&dir, "%s/%.*s", home, (int)(strrchr(cases[k].rel, '/') - cases[k].rel),
+                   cases[k].rel);
+        setenv(h->home_env, dir.ptr, 1);
+
+        CHECK_INT(install_mcp_status(db, h, &status, &err), 0);
+        CHECK_INT(status, INSTALL_MCP_MISSING);
+
+        test_file(cases[k].rel, cases[k].none);
+        CHECK_INT(install_mcp_status(db, h, &status, &err), 0);
+        CHECK_INT(status, INSTALL_MCP_MISSING);
+
+        test_file(cases[k].rel, cases[k].has);
+        CHECK_INT(install_mcp_status(db, h, &status, &err), 0);
+        CHECK_INT(status, INSTALL_MCP_REGISTERED);
+
+        if (cases[k].bad) {
+            test_file(cases[k].rel, cases[k].bad);
+            CHECK_INT(install_mcp_status(db, h, &status, &err), -1);
+            CHECK(strstr(err.ptr, "is not valid JSON") != NULL);
+        }
+
+        unsetenv(h->home_env);
+        sqlite3_close(db);
+        buf_free(&dir);
+        buf_free(&err);
+        test_home_end();
+    }
+}
+
+/* Claude Code's .claude.json sits beside its .claude home, not inside it, unless
+ * CLAUDE_CONFIG_DIR says otherwise. */
+static void test_mcp_status_claude_home(void)
+{
+    const char *home = test_home_begin();
+    char *saved_home = xstrdup(getenv("HOME"));
+    setenv("HOME", home, 1);
+    sqlite3 *db = memdb();
+    struct buf err = BUF_INIT;
+    enum install_mcp_status status;
+    const struct harness *claude = harness_named("claude-code");
+
+    unsetenv("CLAUDE_CONFIG_DIR");
+    test_file(".claude/settings.json", "{}");
+    test_file(".claude.json", "{\"mcpServers\": {\"vade\": {\"command\": \"vade\"}}}");
+    CHECK_INT(install_mcp_status(db, claude, &status, &err), 0);
+    CHECK_INT(status, INSTALL_MCP_REGISTERED);
+
+    setenv("HOME", saved_home, 1);
+    free(saved_home);
+    sqlite3_close(db);
+    buf_free(&err);
+    test_home_end();
+}
+
 void suite_install(void)
 {
     RUN(test_shell_init);
@@ -604,4 +683,6 @@ void suite_install(void)
     RUN(test_read_shapes);
     RUN(test_own_file);
     RUN(test_plan_open);
+    RUN(test_mcp_status);
+    RUN(test_mcp_status_claude_home);
 }

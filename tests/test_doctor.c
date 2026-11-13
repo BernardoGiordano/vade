@@ -78,6 +78,26 @@ static void settings(const struct fixture *f, const char *rel, const char *text)
     buf_free(&b);
 }
 
+/* Registers vade's MCP server in dir's own file, as 'vade setup' would. dir is
+ * relative to the current CLAUDE_CONFIG_DIR, CODEX_HOME or OPENCODE_CONFIG_DIR
+ * (or XDG_CONFIG_HOME's opencode), not always "claude", "codex" or "opencode". */
+static void mcp_registered(const char *dir, const char *name)
+{
+    struct buf rel = BUF_INIT;
+    if (strcmp(name, "claude-code") == 0) {
+        buf_printf(&rel, "%s/.claude.json", dir);
+        test_file(rel.ptr, "{\"mcpServers\": {\"vade\": {\"command\": \"vade\", \"args\": "
+                           "[\"mcp\"]}}}");
+    } else if (strcmp(name, "codex") == 0) {
+        buf_printf(&rel, "%s/config.toml", dir);
+        test_file(rel.ptr, "[mcp_servers.vade]\ncommand = \"vade\"\n");
+    } else if (strcmp(name, "opencode") == 0) {
+        buf_printf(&rel, "%s/opencode.json", dir);
+        test_file(rel.ptr, "{\"mcp\": {\"vade\": {\"type\": \"local\"}}}");
+    }
+    buf_free(&rel);
+}
+
 /* One hook group of a settings file. matcher is JSON text, or NULL for none. */
 struct hookspec {
     const char *event;
@@ -215,6 +235,7 @@ static void test_settings(void)
         enum doctor_level lv;
         fixture_begin(&f);
         healthy();
+        mcp_registered("claude", "claude-code");
         if (cases[k].raw)
             buf_puts(&text, cases[k].raw);
         else
@@ -242,6 +263,7 @@ static void test_settings_files(void)
     /* Project settings count, and a local file in the project can break them. */
     fixture_begin(&f);
     healthy();
+    mcp_registered("claude", "claude-code");
     all_three(&f, ".claude/settings.json", VADE_HOOK);
     out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_OK);
@@ -258,6 +280,7 @@ static void test_settings_files(void)
     fixture_begin(&f);
     healthy();
     snprintf(f.claude, sizeof f.claude, "%s/.claude", f.home);
+    mcp_registered(".claude", "claude-code");
     all_three(&f, ".claude/settings.json", VADE_HOOK);
     out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_OK);
@@ -309,6 +332,7 @@ static void test_settings_from_setup(void)
     struct buf json = BUF_INIT, err = BUF_INIT, cut = BUF_INIT;
     fixture_begin(&f);
     healthy();
+    mcp_registered("claude", "claude-code");
     CHECK_INT(install_hooks_json(harness_named("claude-code"), f.vade, &json, &err), 0);
     test_file("claude/settings.json", json.ptr);
     char *out = run(&f, &lv);
@@ -342,6 +366,7 @@ static void test_captures(void)
     int stored = 0;
     fixture_begin(&f);
     all_three(&f, "claude/settings.json", VADE_HOOK);
+    mcp_registered("claude", "claude-code");
     test_file("kb/index.tsv", KB_INDEX_HEADER "\n");
 
     char *out = run(&f, &lv);
@@ -391,6 +416,7 @@ static void test_wrap_captured_nothing(void)
     int stored = 0;
     fixture_begin(&f);
     all_three(&f, "claude/settings.json", VADE_HOOK);
+    mcp_registered("claude", "claude-code");
     healthy();
 
     CHECK_INT(capture_open(&db, &e), 0);
@@ -511,6 +537,7 @@ static void test_session(void)
         healthy();
         unlink("authoring.log");
         all_three(&f, "claude/settings.json", VADE_HOOK);
+        mcp_registered("claude", "claude-code");
         if (cases[k].log)
             test_file("authoring.log", cases[k].log);
         char *out = run(&f, &lv);
@@ -532,6 +559,7 @@ static void test_session(void)
     fixture_begin(&f);
     healthy();
     all_three(&f, "claude/settings.json", VADE_HOOK);
+    mcp_registered("claude", "claude-code");
     for (int k = 0; k < 3000; k++)
         buf_printf(&log, "== 2025-11-01 00:00:00 session old%d\nadded      a/b  /p\n", k);
     buf_puts(&log, "== 2025-11-06 10:00:00 session last\nadded      a/b  /p\n");
@@ -559,6 +587,7 @@ static void test_errors(void)
     fixture_begin(&f);
     healthy();
     all_three(&f, "claude/settings.json", VADE_HOOK);
+    mcp_registered("claude", "claude-code");
 
     char *out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_OK);
@@ -671,6 +700,7 @@ static void harness_file(const struct fixture *f, const char *dir, const char *f
     if (text) {
         buf_printf(&rel, "%s/%s", dir, *text ? file : ".keep");
         settings(f, rel.ptr, text);
+        mcp_registered(dir, strcmp(dir, "claude") == 0 ? "claude-code" : dir);
     }
     buf_free(&rel);
 }
@@ -851,6 +881,7 @@ static void test_codex_trust(void)
         healthy_but_log();
         test_file("config.toml", "model = \"exec:/bin/cat\"\n");
         settings(&f, "codex/hooks.json", CODEX_HOOKS);
+        mcp_registered("codex", "codex");
         struct timeval when[2] = {{changed, 0}, {changed, 0}};
         CHECK_INT(utimes("codex/hooks.json", when), 0);
         if (cases[k].agent)
@@ -875,6 +906,7 @@ static void test_codex_trust(void)
     healthy_but_log();
     test_file("config.toml", "model = \"exec:/bin/cat\"\n");
     settings(&f, "codex/hooks.json", CODEX_HOOKS);
+    mcp_registered("codex", "codex");
     struct timeval when[2] = {{changed, 0}, {changed, 0}};
     CHECK_INT(utimes("codex/hooks.json", when), 0);
     capture_as("codex", ((long long)changed + 60) * 1000);
@@ -1086,6 +1118,7 @@ static void test_opencode_home(void)
     sqlite3_close(db);
     test_file("xdg/opencode/plugins/vade.ts", plan.text);
     test_file("config.toml", "model = \"exec:/bin/cat\"\n");
+    mcp_registered("xdg/opencode", "opencode");
     CHECK_INT(doctor_harness(&env, opencode), DOCTOR_HOOKED);
     out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_OK);

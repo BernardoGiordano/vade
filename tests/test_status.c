@@ -55,6 +55,7 @@ static void sound_chain(const struct fixture *f)
     CHECK_INT(install_hooks_json(harness_named("claude-code"), f->vade, &json, &err), 0);
     sqlite3_close(db);
     test_file("claude/settings.json", json.ptr);
+    test_file("claude/.claude.json", "{\"mcpServers\": {\"vade\": {\"command\": \"vade\"}}}");
     test_file("authoring.log",
               "== 2025-11-06 13:00:00 session s1\n"
               "nothing to write: the session ran nothing new that needs an entry\n");

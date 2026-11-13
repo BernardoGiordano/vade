@@ -629,6 +629,7 @@ cat >"$HAR/.codex/hooks.json" <<JSON
   "SessionEnd": [{"hooks": [{"type": "command", "command": "$VADE hook codex"}]}]
 }}
 JSON
+printf '[mcp_servers.vade]\ncommand = "vade"\n' >"$HAR/.codex/config.toml"
 out=$(in_har "$VADE" doctor)
 expect_has "$out" "runs this vade on PostToolUse, SessionEnd" "doctor reads the Codex hooks"
 expect_has "$out" "warn  settings  Codex skips new or changed hooks" "doctor warns about trust"

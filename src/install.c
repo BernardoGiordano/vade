@@ -1156,6 +1156,71 @@ int install_register(const struct install_plan *plan, struct term *out, struct t
                       out, err);
 }
 
+/* Checking registration ------------------------------------------------------ */
+
+/* Whether text, read from a TOML file, has a "[mcp_servers.vade]" table header. */
+static int toml_has_vade_table(const char *text)
+{
+    static const char want[] = "[mcp_servers.vade]";
+    for (const char *p = text; *p;) {
+        size_t n = strcspn(p, "\n");
+        size_t s = strspn(p, " \t"), e = n;
+        while (e > s && (p[e - 1] == ' ' || p[e - 1] == '\t' || p[e - 1] == '\r'))
+            e--;
+        if (e - s == strlen(want) && strncmp(p + s, want, e - s) == 0)
+            return 1;
+        p += n + (p[n] == '\n');
+    }
+    return 0;
+}
+
+int install_mcp_status(sqlite3 *db, const struct harness *h, enum install_mcp_status *status,
+                       struct buf *err)
+{
+    struct buf home = BUF_INIT, path = BUF_INIT, text = BUF_INIT;
+    sqlite3_stmt *st = NULL;
+    int rc = -1;
+    if (harness_mcp_home(h, &home) != 0) {
+        buf_printf(err, "neither %s nor HOME is set, so %s's %s cannot be found", h->home_env,
+                   h->label, h->mcp_file);
+        goto done;
+    }
+    buf_printf(&path, "%s/%s", home.ptr, h->mcp_file);
+    if (read_file(path.ptr, FILE_MAX, &text) != 0) {
+        if (errno != ENOENT) {
+            buf_printf(err, "%s: %s", path.ptr, strerror(errno));
+            goto done;
+        }
+        *status = INSTALL_MCP_MISSING;
+        rc = 0;
+        goto done;
+    }
+    if (!h->mcp_json_path) {
+        *status = toml_has_vade_table(text.ptr) ? INSTALL_MCP_REGISTERED : INSTALL_MCP_MISSING;
+        rc = 0;
+        goto done;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT json_type(?1, ?2) WHERE json_valid(?1)", -1, &st, NULL) !=
+        SQLITE_OK) {
+        buf_puts(err, "cannot open SQLite to read JSON");
+        goto done;
+    }
+    sqlite3_bind_text(st, 1, text.ptr, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, h->mcp_json_path, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        buf_printf(err, "%s is not valid JSON", path.ptr);
+        goto done;
+    }
+    *status = sqlite3_column_text(st, 0) ? INSTALL_MCP_REGISTERED : INSTALL_MCP_MISSING;
+    rc = 0;
+done:
+    sqlite3_finalize(st);
+    buf_free(&home);
+    buf_free(&path);
+    buf_free(&text);
+    return rc;
+}
+
 /* Printing the steps --------------------------------------------------------- */
 
 static void steps_explain(const struct harness *h, struct buf *out)
