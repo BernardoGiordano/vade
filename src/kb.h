@@ -10,11 +10,14 @@
  *
  *   id <TAB> tools <TAB> aliases <TAB> signatures
  *
- * with list items joined by '|'. The global base lives in $VADE_HOME/kb; a
- * project may hold its own in .vade/kb, whose entries shadow global ones
- * with the same id. Until a repository gets one with `vade init --project`,
- * its project facts land on a shelf under $VADE_HOME/shelf, keyed by the
- * repository's remote or its path: see kb_find_shelf.
+ * with list items joined by '|'. The global base lives where config.toml's kb
+ * says, $VADE_HOME/kb by default; a project may hold its own in .vade/kb, whose
+ * entries shadow global ones with the same id. Until a repository gets one with
+ * `vade init --project`, its project facts land on a shelf under
+ * $VADE_HOME/shelf, keyed by the repository's remote or its path: see
+ * kb_find_shelf.
+ *
+ * Where a base sits decides whether vade commits it: see kb_commit.
  */
 
 #define KB_INDEX_HEADER "id\ttools\taliases\tsignatures"
@@ -27,17 +30,19 @@ struct kb {
     char *root;
     char *scope; /* "global", or the project name */
     int project;
+    int shelf;          /* a project's base kept under $VADE_HOME until it gets its own */
     struct entry *ents; /* frontmatter fields only */
     size_t n;
     size_t cap;
 };
 
-/* $VADE_HOME/kb. */
+/* Where config.toml's kb puts the global base, or $VADE_HOME/kb. A broken config.toml is an
+   error. */
 int kb_global_root(struct buf *root, struct buf *err);
 
 /*
  * The nearest .vade/kb at or above dir that is not a global base, this vade's
- * or the default one in $HOME/.vade. Returns 1 when found.
+ * or the default one in $HOME/.vade, or inside one. Returns 1 when found.
  */
 int kb_find_project(const char *dir, struct buf *root, struct buf *name);
 
@@ -45,8 +50,8 @@ int kb_find_project(const char *dir, struct buf *root, struct buf *name);
  * dir's shelf: $VADE_HOME/shelf/<key>/kb, where key comes from dir's git remote, or its
  * repository's path when it has none. root and name are set as kb_find_project's are. The
  * directory appears with the first entry written there, and kb_load reads a missing one as
- * empty. Returns 1 when dir is inside a git work tree other than the global base's, 0 when
- * it is not, -1 on an error (root and name are untouched).
+ * empty. Returns 1 when dir is inside a git work tree and outside the global base, 0 when it
+ * is not, -1 on an error (root and name are untouched).
  */
 int kb_find_shelf(const char *dir, struct buf *root, struct buf *name, struct buf *err);
 
@@ -81,8 +86,22 @@ int kb_read_entry(const struct kb *kb, const char *id, struct entry *e, struct b
 int kb_write_entry(const struct kb *kb, const struct entry *e, struct buf *err);
 void kb_entry_path(const struct kb *kb, const char *id, struct buf *path);
 
-/* Commit paths, relative to root, when root is inside a git work tree. Outside one, return 0
-   with *committed 0. A git that cannot run is an error, never taken for no repository. */
+enum kb_repo {
+    KB_REPO_NONE,  /* no git work tree holds root */
+    KB_REPO_OWN,   /* root is the top of its own repository */
+    KB_REPO_OUTER, /* root sits inside a larger repository, such as a notes vault */
+};
+
+/* Which repository holds root, an existing directory. top, when not NULL, receives an outer
+   repository's top. A git that cannot run is an error, never taken for no repository. */
+int kb_repo(const char *root, enum kb_repo *where, struct buf *top, struct buf *err);
+
+/*
+ * Commit paths, relative to root, when vade commits kb: a global base that is
+ * its own repository, or a project base inside its project's. A shelf, and a
+ * global base inside a larger repository or none, is written and indexed but
+ * never committed, so this returns 0 with *committed 0.
+ */
 int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const char *msg,
               int *committed, struct buf *err);
 

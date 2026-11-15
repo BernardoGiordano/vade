@@ -51,6 +51,7 @@ static void test_values(void)
     CHECK_INT(c.review, 0);
     CHECK_INT(c.project_review, 1);
     CHECK(c.digest_file == NULL);
+    CHECK(c.kb == NULL);
     CHECK_INT(c.digest_shell, 0);
     CHECK_INT(config_parse("model = 'openai:llama3.2'\nmodel_url = \"http://localhost:1/v1\"\n"
                            "model_key_env = \"K\"\ncurl = \"/opt/curl\"\nmodel_max_tokens = 100\n"
@@ -64,9 +65,10 @@ static void test_values(void)
                            "model_key_env = \"K\"\ncurl = \"/opt/curl\"\nmodel_max_tokens = 100\n"
                            "model_timeout = 9\nreview = true\nproject_review = false\n"
                            "claude = \"/opt/claude\"\npi = \"/opt/pi\"\nresume = false\n"
-                           "digest_file = \"~/d.md\"\ndigest_shell = true\n",
+                           "digest_file = \"~/d.md\"\ndigest_shell = true\nkb = \"~/Notes/vade\"\n",
                            &c, &err),
               0);
+    CHECK_STR(c.kb, "~/Notes/vade");
     CHECK_STR(config_binary(&c, "claude"), "/opt/claude");
     CHECK_STR(config_binary(&c, "pi"), "/opt/pi");
     CHECK_STR(config_binary(&c, "codex"), "codex");
@@ -163,9 +165,62 @@ static void test_load(void)
     buf_free(&err);
 }
 
+static void test_path(void)
+{
+    static const struct {
+        const char *value;
+        const char *want; /* after the home directory; NULL for an error */
+        const char *error;
+    } cases[] = {
+        {"~/Notes/vade", "/Notes/vade", NULL},
+        {"~/Notes/vade/", "/Notes/vade", NULL},
+        {"~/", "", NULL},
+        {"relative/kb", NULL, "kb must be an absolute path: relative/kb"},
+        {"~user/kb", NULL, "kb must be an absolute path: ~user/kb"},
+        {"", NULL, "kb must be an absolute path: "},
+    };
+    const char *home = test_home_begin();
+    char *saved = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    setenv("HOME", home, 1);
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf out = BUF_INIT, err = BUF_INIT, want = BUF_INIT;
+        int rc = config_path("kb", cases[k].value, &out, &err);
+        if (cases[k].want) {
+            buf_printf(&want, "%s%s", home, cases[k].want);
+            CHECK_INT(rc, 0);
+            CHECK_STR(buf_str(&out), want.ptr);
+        } else {
+            CHECK_INT(rc, -1);
+            CHECK_STR(buf_str(&err), cases[k].error);
+        }
+        buf_free(&out);
+        buf_free(&err);
+        buf_free(&want);
+    }
+
+    /* An absolute path stands as written, but for trailing slashes, and / stays itself. */
+    struct buf out = BUF_INIT, err = BUF_INIT;
+    CHECK_INT(config_path("kb", "/srv/kb//", &out, &err), 0);
+    CHECK_STR(out.ptr, "/srv/kb");
+    buf_reset(&out);
+    CHECK_INT(config_path("kb", "/", &out, &err), 0);
+    CHECK_STR(out.ptr, "/");
+
+    unsetenv("HOME");
+    CHECK_INT(config_path("digest_file", "~/d.md", &out, &err), -1);
+    CHECK_STR(err.ptr, "digest_file starts with ~/, and HOME is not set");
+    if (saved)
+        setenv("HOME", saved, 1);
+    free(saved);
+    buf_free(&out);
+    buf_free(&err);
+    test_home_end();
+}
+
 void suite_config(void)
 {
     RUN(test_parse);
     RUN(test_values);
     RUN(test_load);
+    RUN(test_path);
 }

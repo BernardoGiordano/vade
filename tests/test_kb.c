@@ -2,6 +2,7 @@
 
 #include "kb.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -594,6 +595,127 @@ static void test_newest(void)
     test_home_end();
 }
 
+/* Where the global base lives, which repository holds a base, and what vade commits there. */
+static void test_placement(void)
+{
+    const char *home = test_home_begin();
+    struct buf root = BUF_INIT, vault = BUF_INIT, err = BUF_INIT, top = BUF_INIT, warn = BUF_INIT;
+    char real[PATH_MAX];
+    enum kb_repo where;
+    int committed;
+
+    /* By default the global base is $VADE_HOME/kb; config.toml's kb moves it. */
+    CHECK_INT(kb_global_root(&root, &err), 0);
+    buf_printf(&vault, "%s/kb", home);
+    CHECK_STR(root.ptr, vault.ptr);
+    char *saved = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    setenv("HOME", home, 1);
+    test_file("config.toml", "kb = \"~/vault/vade/\"\n");
+    buf_reset(&root);
+    buf_reset(&vault);
+    CHECK_INT(kb_global_root(&root, &err), 0);
+    buf_printf(&vault, "%s/vault", home);
+    CHECK(strncmp(root.ptr, vault.ptr, vault.len) == 0 &&
+          strcmp(root.ptr + vault.len, "/vade") == 0);
+
+    /* A config.toml that does not say where the base is leaves it unknown. */
+    struct buf bad = BUF_INIT;
+    test_file("config.toml", "kb = \"vault/vade\"\n");
+    CHECK_INT(kb_global_root(&bad, &err), -1);
+    CHECK_STR(err.ptr, "kb must be an absolute path: vault/vade");
+    test_file("config.toml", "kb = 1\n");
+    buf_reset(&err);
+    CHECK_INT(kb_global_root(&bad, &err), -1);
+    CHECK(strstr(err.ptr, "kb must be a string") != NULL);
+    buf_free(&bad);
+    test_file("config.toml", "kb = \"~/vault/vade\"\n");
+
+    /* A base outside git, then inside a vault's repository, which is no base's own. */
+    test_file("vault/vade/git/merge-branch.md", merge);
+    test_file("vault/notes/today.md", "# Today\n");
+    struct kb kb;
+    memset(&kb, 0, sizeof kb);
+    kb.root = xstrdup(root.ptr);
+    kb.scope = xstrdup("global");
+    buf_reset(&err);
+    CHECK_INT(kb_repo(kb.root, &where, &top, &err), 0);
+    CHECK_INT(where, KB_REPO_NONE);
+    CHECK_INT(kb_git_init(vault.ptr, &err), 0);
+    CHECK_INT(kb_repo(kb.root, &where, &top, &err), 0);
+    CHECK_INT(where, KB_REPO_OUTER);
+    CHECK(realpath(vault.ptr, real) != NULL);
+    CHECK_STR(top.ptr, real);
+    CHECK_INT(kb_repo(vault.ptr, &where, NULL, &err), 0);
+    CHECK_INT(where, KB_REPO_OWN);
+
+    /* vade writes and indexes the global base there, and commits nothing to the vault. */
+    const char *paths[] = {"git/merge-branch.md", "index.tsv"};
+    static const char *const commits[] = {"rev-list", "--all", "--count", NULL};
+    struct buf out = BUF_INIT;
+    int status;
+    CHECK_INT(kb_reindex(&kb, &warn, &err), 0);
+    committed = 1;
+    CHECK_INT(kb_commit(&kb, paths, 2, "vade: add git/merge-branch", &committed, &err), 0);
+    CHECK_INT(committed, 0);
+    CHECK_INT(kb_git_run(vault.ptr, commits, 0, &out, &status, &err), 0);
+    CHECK_STR(out.ptr, "0\n");
+
+    /* Inside the base there is no project. Elsewhere in the vault there is, on a shelf that
+       stays one when it reloads. */
+    struct buf dir = BUF_INIT, shelf = BUF_INIT, name = BUF_INIT;
+    buf_printf(&dir, "%s/git", root.ptr);
+    CHECK_INT(kb_find_shelf(dir.ptr, &shelf, &name, &err), 0);
+    buf_reset(&dir);
+    buf_printf(&dir, "%s/notes", vault.ptr);
+    CHECK_INT(kb_find_shelf(dir.ptr, &shelf, &name, &err), 1);
+    CHECK_STR(name.ptr, "vault");
+    struct kbset s;
+    CHECK_INT(kbset_open(&s, dir.ptr, &err), 0);
+    CHECK(s.has_global && s.has_project);
+    CHECK_INT(s.project.shelf, 1);
+    CHECK_INT(s.global.shelf, 0);
+    CHECK_INT(kb_reload(&s.project, &err), 0);
+    CHECK_INT(s.project.shelf, 1);
+    kbset_free(&s);
+
+    /* A project base belongs to the repository that holds it, so vade commits it there. */
+    struct kb project;
+    memset(&project, 0, sizeof project);
+    test_file("vault/.vade/kb/git/merge-branch.md", merge);
+    buf_reset(&dir);
+    buf_printf(&dir, "%s/.vade/kb", vault.ptr);
+    project.root = xstrdup(dir.ptr);
+    project.scope = xstrdup("vault");
+    project.project = 1;
+    CHECK_INT(kb_reindex(&project, &warn, &err), 0);
+    CHECK_INT(kb_commit(&project, paths, 2, "vade: add git/merge-branch", &committed, &err), 0);
+    CHECK_INT(committed, 1);
+
+    /* A shelf never is, though a dotfiles repository may hold $VADE_HOME. */
+    test_file("vault/.vade/kb/git/merge-branch.md",
+              "---\nid: git/merge-branch\ntools: [git]\n---\n## Goal\nG.\n");
+    project.shelf = 1;
+    committed = 1;
+    CHECK_INT(kb_commit(&project, paths, 2, "vade: edit git/merge-branch", &committed, &err), 0);
+    CHECK_INT(committed, 0);
+
+    if (saved)
+        setenv("HOME", saved, 1);
+    free(saved);
+    kb_free(&kb);
+    kb_free(&project);
+    buf_free(&root);
+    buf_free(&vault);
+    buf_free(&err);
+    buf_free(&top);
+    buf_free(&warn);
+    buf_free(&out);
+    buf_free(&dir);
+    buf_free(&shelf);
+    buf_free(&name);
+    test_home_end();
+}
+
 static void test_reload(void)
 {
     const char *home = test_home_begin();
@@ -632,5 +754,6 @@ void suite_kb(void)
     RUN(test_kbset);
     RUN(test_git);
     RUN(test_newest);
+    RUN(test_placement);
     RUN(test_reload);
 }

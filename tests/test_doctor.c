@@ -477,8 +477,34 @@ static void test_base_config(void)
     out = run_env(&env, &lv);
     CHECK(strstr(out, "ok    base      app: 0 entries in ") != NULL);
     CHECK(strstr(out, "ok    base      global: 0 entries in ") != NULL);
+    CHECK(strstr(out, "/kb, outside git, so vade commits none of it\n") != NULL);
     CHECK(strstr(out, "ok    config    model exec:/bin/cat drafts entries\n") != NULL);
     free(out);
+
+    /* Where the global base sits says whether vade commits it: not in a larger repository, such
+       as a vault's, and only in one of its own. */
+    struct buf kb = BUF_INIT, e = BUF_INIT;
+    buf_printf(&kb, "%s/kb", f.home);
+    CHECK_INT(kb_git_init(f.home, &e), 0);
+    out = run_env(&env, &lv);
+    CHECK(strstr(out, "/kb, inside the repository at ") != NULL);
+    CHECK(strstr(out, ", so vade commits none of it\n") != NULL);
+    free(out);
+    CHECK_INT(kb_git_init(kb.ptr, &e), 0);
+    out = run_env(&env, &lv);
+    CHECK(strstr(out, "/kb\n") != NULL);
+    CHECK(strstr(out, "commits none of it") == NULL);
+    free(out);
+    char *path = xstrdup(getenv("PATH"));
+    setenv("PATH", "/dev/null", 1);
+    out = run_env(&env, &lv);
+    CHECK(strstr(out, "warn  base      global: 0 entries in ") != NULL);
+    CHECK(strstr(out, "/kb; git is not installed, so vade cannot commit it\n") != NULL);
+    free(out);
+    setenv("PATH", path, 1);
+    free(path);
+    buf_free(&kb);
+    buf_free(&e);
 
     test_file("app/.vade/kb/index.tsv", KB_INDEX_HEADER "\nonly one column\n");
     test_file("config.toml", "modle = 1\n");

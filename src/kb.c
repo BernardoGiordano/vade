@@ -1,5 +1,6 @@
 #include "kb.h"
 
+#include "config.h"
 #include "proc.h"
 
 #include <ctype.h>
@@ -19,12 +20,20 @@
 
 int kb_global_root(struct buf *root, struct buf *err)
 {
-    if (vade_home(root) != 0) {
-        buf_puts(err, "neither VADE_HOME nor HOME is set");
+    struct config cfg;
+    if (config_load(&cfg, err) != 0)
         return -1;
+    int rc = 0;
+    if (cfg.kb) {
+        rc = config_path("kb", cfg.kb, root, err);
+    } else if (vade_home(root) == 0) {
+        buf_puts(root, "/kb");
+    } else {
+        buf_puts(err, "neither VADE_HOME nor HOME is set");
+        rc = -1;
     }
-    buf_puts(root, "/kb");
-    return 0;
+    config_free(&cfg);
+    return rc;
 }
 
 static int is_dir(const char *path)
@@ -33,22 +42,31 @@ static int is_dir(const char *path)
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-/* Whether path is this vade's global base, or the default one in $HOME/.vade. */
-static int is_global(const char *path)
+/* Whether the resolved path is dir, resolved too, or lies inside it. */
+static int at_or_under(const char *path, const char *dir)
+{
+    char dpath[PATH_MAX];
+    if (!realpath(dir, dpath))
+        return 0;
+    size_t n = strlen(dpath);
+    return strncmp(path, dpath, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
+/* Whether the resolved path is a global base, this vade's or the default one in $HOME/.vade,
+   or lies inside one. */
+static int in_global(const char *path)
 {
     struct buf global = BUF_INIT, gerr = BUF_INIT;
-    char gpath[PATH_MAX];
     const char *home = getenv("HOME");
-    int is = kb_global_root(&global, &gerr) == 0 && realpath(global.ptr, gpath) &&
-             strcmp(path, gpath) == 0;
+    int in = kb_global_root(&global, &gerr) == 0 && at_or_under(path, global.ptr);
     buf_reset(&global);
-    if (!is && home && *home) {
+    if (!in && home && *home) {
         buf_printf(&global, "%s/.vade/kb", home);
-        is = realpath(global.ptr, gpath) && strcmp(path, gpath) == 0;
+        in = at_or_under(path, global.ptr);
     }
     buf_free(&global);
     buf_free(&gerr);
-    return is;
+    return in;
 }
 
 int kb_find_project(const char *dir, struct buf *root, struct buf *name)
@@ -60,7 +78,7 @@ int kb_find_project(const char *dir, struct buf *root, struct buf *name)
     for (;;) {
         buf_reset(&cand);
         buf_printf(&cand, "%s/.vade/kb", strcmp(cur, "/") == 0 ? "" : cur);
-        if (is_dir(cand.ptr) && realpath(cand.ptr, cpath) && !is_global(cpath)) {
+        if (is_dir(cand.ptr) && realpath(cand.ptr, cpath) && !in_global(cpath)) {
             const char *base = strrchr(cur, '/');
             buf_puts(root, cand.ptr);
             buf_puts(name, base && base[1] ? base + 1 : "root");
@@ -142,11 +160,11 @@ int kb_find_shelf(const char *dir, struct buf *root, struct buf *name, struct bu
 {
     static const char *const toplevel[] = {"rev-parse", "--show-toplevel", NULL};
     static const char *const remote_url[] = {"remote", "get-url", "origin", NULL};
-    char tpath[PATH_MAX];
+    char dpath[PATH_MAX];
     char *top = git_line(dir, toplevel);
 
-    /* The global base is a repository of its own, and no project. */
-    if (!top || (realpath(top, tpath) && is_global(tpath))) {
+    /* The global base is no project, whether it is its own repository or sits in a vault's. */
+    if (!top || (realpath(dir, dpath) && in_global(dpath))) {
         free(top);
         return 0;
     }
@@ -409,6 +427,7 @@ int kb_reload(struct kb *kb, struct buf *err)
     struct kb fresh;
     if (kb_load(&fresh, kb->root, kb->scope, kb->project, err) != 0)
         return -1;
+    fresh.shelf = kb->shelf;
     kb_free(kb);
     *kb = fresh;
     return 0;
@@ -523,28 +542,51 @@ static int git_paths(const char *root, const char *const *args, size_t nargs,
     return rc;
 }
 
+int kb_repo(const char *root, enum kb_repo *where, struct buf *top, struct buf *err)
+{
+    static const char *const toplevel[] = {"rev-parse", "--show-toplevel", NULL};
+    struct buf out = BUF_INIT, ignored = BUF_INIT;
+    char real[PATH_MAX];
+    int status;
+    *where = KB_REPO_NONE;
+
+    /* A git that did not run says nothing about the tree, so only its own answer means no repo. */
+    int rc = kb_git_run(root, toplevel, 0, &out, &status, &ignored);
+    if (rc != 0)
+        buf_puts(err, buf_str(&ignored));
+    while (out.len && out.ptr[out.len - 1] == '\n')
+        out.ptr[--out.len] = '\0';
+    if (rc == 0 && status == 0 && realpath(root, real) && strcmp(buf_str(&out), real) == 0) {
+        *where = KB_REPO_OWN;
+    } else if (rc == 0 && status == 0) {
+        *where = KB_REPO_OUTER;
+        if (top)
+            buf_puts(top, buf_str(&out));
+    }
+    buf_free(&out);
+    buf_free(&ignored);
+    return rc;
+}
+
 int kb_commit(const struct kb *kb, const char *const *paths, size_t n, const char *msg,
               int *committed, struct buf *err)
 {
-    static const char *const in_tree[] = {"rev-parse", "--is-inside-work-tree"};
     static const char *const add[] = {"add", "--"};
     static const char *const staged[] = {"diff", "--cached", "--quiet", "--"};
     const char *const commit[] = {"commit", "-q", "-m", msg, "--"};
     struct buf ignored = BUF_INIT;
+    enum kb_repo where;
     int status;
     *committed = 0;
 
-    /* A git that did not run says nothing about the tree, so only its own answer means no repo. */
-    if (git_paths(kb->root, in_tree, 2, NULL, 0, &status, &ignored) != 0) {
-        buf_puts(err, buf_str(&ignored));
-        buf_free(&ignored);
-        return -1;
-    }
-    if (status != 0) {
-        buf_free(&ignored);
+    if (kb->shelf)
         return 0;
-    }
-    buf_reset(&ignored);
+    if (kb_repo(kb->root, &where, NULL, err) != 0)
+        return -1;
+
+    /* A project base belongs to the repository that holds it; the global base only to its own. */
+    if (where == KB_REPO_NONE || (!kb->project && where != KB_REPO_OWN))
+        return 0;
     if (git_paths(kb->root, add, 2, paths, n, &status, err) != 0 || status != 0)
         return -1;
     if (git_paths(kb->root, staged, 4, paths, n, &status, &ignored) != 0) {
@@ -649,16 +691,17 @@ int kbset_open(struct kbset *s, const char *cwd, struct buf *err)
         s->has_global = rc == 0;
     }
     buf_reset(&root);
-    int found = rc == 0 && cwd ? kb_find_project(cwd, &root, &name) : 0;
+    int found = rc == 0 && cwd ? kb_find_project(cwd, &root, &name) : 0, shelf = 0;
 
     /* Once vade has a global base, a repository with no base of its own has a shelf. */
     if (rc == 0 && cwd && !found && s->has_global) {
-        found = kb_find_shelf(cwd, &root, &name, err);
+        found = shelf = kb_find_shelf(cwd, &root, &name, err);
         rc = found >= 0 ? 0 : -1;
     }
     if (rc == 0 && found > 0) {
         rc = kb_load(&s->project, root.ptr, name.ptr, 1, err);
         s->has_project = rc == 0;
+        s->project.shelf = s->has_project && shelf > 0;
     }
     buf_free(&root);
     buf_free(&name);

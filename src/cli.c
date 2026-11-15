@@ -29,6 +29,7 @@
 #include "worth.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -64,6 +65,15 @@ static const char kb_readme[] =
     "\n"
     "Entries live in `<tool>/<slug>.md`. `index.tsv` is generated: run `vade index`\n"
     "after editing entries by hand.\n";
+
+/* What a Markdown viewer or an editor leaves in a base, which is no entry. */
+static const char kb_gitignore[] = ".obsidian/\n"
+                                   ".trash/\n"
+                                   ".vscode/\n"
+                                   ".idea/\n"
+                                   ".DS_Store\n"
+                                   "*.swp\n"
+                                   "*~\n";
 
 /* A count such as -n takes: a decimal number from 1 up, in range. Returns -1 for anything else. */
 static int parse_count(const char *s, size_t *out)
@@ -491,18 +501,46 @@ done:
     return rc;
 }
 
+/* Whether path is missing, or a directory with nothing in it, such as a folder a notes app
+   just made. */
+static int vacant(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return errno == ENOENT;
+    DIR *d = S_ISDIR(st.st_mode) ? opendir(path) : NULL;
+    if (!d)
+        return 0;
+    const struct dirent *de;
+    int empty = 1;
+    while (empty && (de = readdir(d)) != NULL)
+        empty = strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0;
+    closedir(d);
+    return empty;
+}
+
+/* A file a fresh base starts with, in root. */
+static int init_file(const char *root, const char *name, const char *text, struct term *err)
+{
+    struct buf path = BUF_INIT;
+    buf_printf(&path, "%s/%s", root, name);
+    int rc = write_new(path.ptr, text, err);
+    buf_free(&path);
+    return rc;
+}
+
 static int init_global(const char *url, struct term *out, struct term *err)
 {
-    struct buf home = BUF_INIT, root = BUF_INIT, path = BUF_INIT, e = BUF_INIT;
+    struct buf home = BUF_INIT, root = BUF_INIT, path = BUF_INIT, top = BUF_INIT, e = BUF_INIT;
     struct kb kb;
-    struct stat st;
+    enum kb_repo where = KB_REPO_OWN;
     int rc = 1, committed = 0;
     memset(&kb, 0, sizeof kb);
-    if (vade_home(&home) != 0 || kb_global_root(&root, &e) != 0) {
-        term_say(err, "neither VADE_HOME nor HOME is set");
+    if (kb_global_root(&root, &e) != 0 || vade_home(&home) != 0) {
+        term_say(err, "%s", buf_str(&e));
         goto done;
     }
-    if (stat(root.ptr, &st) == 0) {
+    if (!vacant(root.ptr)) {
         term_say(err, "%s already exists", root.ptr);
         goto done;
     }
@@ -515,17 +553,18 @@ static int init_global(const char *url, struct term *out, struct term *err)
             term_say(err, "%s", e.ptr);
             goto done;
         }
-    } else if (mkdir_p(root.ptr, 0755) != 0 || kb_git_init(root.ptr, &e) != 0) {
+    } else if (mkdir_p(root.ptr, 0755) != 0 || kb_repo(root.ptr, &where, &top, &e) != 0 ||
+               (where == KB_REPO_NONE && kb_git_init(root.ptr, &e) != 0)) {
         term_say(err, "%s", e.len ? e.ptr : strerror(errno));
         goto done;
-    } else {
-        buf_printf(&path, "%s/README.md", root.ptr);
-        if (write_new(path.ptr, kb_readme, err) != 0)
-            goto done;
+    } else if (init_file(root.ptr, "README.md", kb_readme, err) != 0 ||
+               (where != KB_REPO_OUTER &&
+                init_file(root.ptr, ".gitignore", kb_gitignore, err) != 0)) {
+        goto done;
     }
 
-    /* A fresh base gets its first commit; a clone only when it had no index yet. */
-    buf_reset(&path);
+    /* A fresh base gets its first commit; a clone only when it had no index yet. Inside a
+       larger repository, kb_commit leaves it to that repository's owner. */
     buf_printf(&path, "%s/index.tsv", root.ptr);
     if (!url || access(path.ptr, F_OK) != 0) {
         kb.root = xstrdup(root.ptr);
@@ -537,8 +576,8 @@ static int init_global(const char *url, struct term *out, struct term *err)
             goto done;
         }
         buf_free(&warn);
-        const char *paths[] = {"index.tsv", "README.md"};
-        if (kb_commit(&kb, paths, url ? 1 : 2, "vade: start a knowledge base", &committed, &e) != 0)
+        const char *paths[] = {"index.tsv", "README.md", ".gitignore"};
+        if (kb_commit(&kb, paths, url ? 1 : 3, "vade: start a knowledge base", &committed, &e) != 0)
             term_say(err, "the knowledge base is ready but not committed: %s", e.ptr);
     }
 
@@ -546,14 +585,22 @@ static int init_global(const char *url, struct term *out, struct term *err)
     buf_printf(&path, "%s/config.toml", home.ptr);
     if (access(path.ptr, F_OK) != 0 && write_new(path.ptr, config_template, err) != 0)
         goto done;
-    term_line(out, "Knowledge base ready in %s.\nChoose a model in %s to draft entries.", root.ptr,
-              path.ptr);
+    if (where == KB_REPO_OUTER)
+        term_line(out,
+                  "Knowledge base ready in %s, inside the repository at %s. vade writes entries "
+                  "there and leaves committing them to you.\nChoose a model in %s to draft "
+                  "entries.",
+                  root.ptr, top.ptr, path.ptr);
+    else
+        term_line(out, "Knowledge base ready in %s.\nChoose a model in %s to draft entries.",
+                  root.ptr, path.ptr);
     rc = 0;
 done:
     kb_free(&kb);
     buf_free(&home);
     buf_free(&root);
     buf_free(&path);
+    buf_free(&top);
     buf_free(&e);
     return rc;
 }
@@ -1324,21 +1371,23 @@ static int disabled(void)
     return off && *off && strcmp(off, "0") != 0;
 }
 
-/* Write the digest to digest_file, whose ~/ means the home directory. */
-static int digest_deliver(const char *file, const char *text, struct term *err)
+/* Write the digest to digest_file, whose strftime patterns take the time now, so %G-W%V names
+   one file a week. */
+static int digest_deliver(const char *file, const char *text, long long now, struct term *err)
 {
-    struct buf path = BUF_INIT;
-    const char *home = getenv("HOME");
-    if (strncmp(file, "~/", 2) == 0 && home)
-        buf_printf(&path, "%s/%s", home, file + 2);
-    else
-        buf_puts(&path, file);
+    struct buf path = BUF_INIT, e = BUF_INIT;
+    char named[PATH_MAX] = "";
+    time_t t = (time_t)(now / 1000);
+    struct tm tm;
     int rc = -1;
-    if (path.ptr[0] != '/')
-        term_say(err, "digest_file must be an absolute path: %s", file);
+    if (*file && (!localtime_r(&t, &tm) || strftime(named, sizeof named, file, &tm) == 0))
+        term_say(err, "digest_file is longer than a path can be: %s", file);
+    else if (config_path("digest_file", named, &path, &e) != 0)
+        term_say(err, "%s", e.ptr);
     else if ((rc = write_file(path.ptr, text, strlen(text))) != 0)
         term_say(err, "write %s: %s", path.ptr, strerror(errno));
     buf_free(&path);
+    buf_free(&e);
     return rc;
 }
 
@@ -1355,6 +1404,7 @@ static int cmd_digest(const struct cli_args *args, FILE *in, struct term *out, s
     struct buf e = BUF_INIT, text = BUF_INIT;
     sqlite3 *db = NULL;
     char week[DIGEST_WEEK_SIZE];
+    long long now = now_ms();
     int claimed = 0;
     int rc = ctx_open(&c, err);
     memset(&v, 0, sizeof v);
@@ -1365,7 +1415,6 @@ static int cmd_digest(const struct cli_args *args, FILE *in, struct term *out, s
     if (rc == 0 && !ctx_has_kb(&c, err))
         rc = 1;
     if (rc == 0) {
-        long long now = now_ms();
         digest_week(now, week, sizeof week);
         kbset_view(&c.kbs, &v);
         rc = capture_open(&db, &e);
@@ -1384,7 +1433,7 @@ static int cmd_digest(const struct cli_args *args, FILE *in, struct term *out, s
                  "in a digest.");
     if (rc == 0 && text.len && (claimed || !once)) {
         term_markdown(out, text.ptr);
-        if (c.cfg.digest_file && digest_deliver(c.cfg.digest_file, text.ptr, err) != 0)
+        if (c.cfg.digest_file && digest_deliver(c.cfg.digest_file, text.ptr, now, err) != 0)
             rc = 1;
         for (size_t k = 0; k < picks.n; k++)
             strlist_add(&c.opened, picks.v[k].id);
@@ -2438,7 +2487,7 @@ static const struct cli_command commands[] = {
         .name = "init",
         .group = CLI_BUILD,
         .usage = "init [<git-url>]\ninit --project",
-        .summary = "start $VADE_HOME/kb, or clone yours",
+        .summary = "start the global knowledge base, or clone yours",
         .flags = {{"--project", NULL, "start one in .vade/kb for the current project"}},
         .most = 1,
         .fits = word_url,

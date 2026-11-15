@@ -3,6 +3,7 @@
 #include "capture.h"
 #include "cli.h"
 #include "config.h"
+#include "digest.h"
 #include "entry.h"
 #include "harness.h"
 #include "hook.h"
@@ -311,6 +312,21 @@ static void test_init_and_index(void)
     CHECK_STR(cfg, config_template);
     free(cfg);
 
+    /* A fresh repository ignores what a Markdown viewer or an editor leaves in it. */
+    struct buf files = BUF_INIT, gerr = BUF_INIT;
+    static const char *const ls_files[] = {"ls-files", NULL};
+    int status;
+    buf_reset(&p);
+    buf_printf(&p, "%s/kb", home);
+    CHECK_INT(kb_git_run(p.ptr, ls_files, 0, &files, &status, &gerr), 0);
+    CHECK_STR(files.ptr, ".gitignore\nREADME.md\nindex.tsv\n");
+    buf_puts(&p, "/.gitignore");
+    char *ignore = test_slurp(p.ptr);
+    CHECK(ignore && strstr(ignore, ".obsidian/\n") != NULL);
+    free(ignore);
+    buf_free(&files);
+    buf_free(&gerr);
+
     r = CLI(NULL, "init");
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.err, "already exists") != NULL);
@@ -377,6 +393,81 @@ static void test_init_and_index(void)
 
     buf_free(&src);
     buf_free(&p);
+    test_home_end();
+}
+
+/* config.toml's kb puts the global base in a notes vault, which vade writes and never commits. */
+static void test_init_in_vault(void)
+{
+    const char *home = test_home_begin();
+    char *saved = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    struct buf vault = BUF_INIT, p = BUF_INIT, e = BUF_INIT, out = BUF_INIT;
+    static const char *const commits[] = {"rev-list", "--all", "--count", NULL};
+    int status;
+    setenv("HOME", home, 1);
+    buf_printf(&vault, "%s/Notes", home);
+    buf_printf(&p, "%s/vade", vault.ptr);
+    CHECK_INT(mkdir_p(p.ptr, 0755), 0);
+    CHECK_INT(kb_git_init(vault.ptr, &e), 0);
+    test_file("config.toml", "kb = \"~/Notes/vade\"\n");
+
+    /* The folder may exist already, empty, as a notes app makes it. */
+    struct result r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "inside the repository at ") != NULL);
+    CHECK(strstr(r.out, "leaves committing them to you") != NULL);
+    result_free(&r);
+    buf_puts(&p, "/index.tsv");
+    CHECK(access(p.ptr, F_OK) == 0);
+    buf_reset(&p);
+    buf_printf(&p, "%s/vade/.git", vault.ptr);
+    CHECK(access(p.ptr, F_OK) != 0);
+    buf_reset(&p);
+    buf_printf(&p, "%s/vade/.gitignore", vault.ptr);
+    CHECK(access(p.ptr, F_OK) != 0);
+    CHECK_INT(kb_git_run(vault.ptr, commits, 0, &out, &status, &e), 0);
+    CHECK_STR(out.ptr, "0\n");
+
+    /* Entries land there and are looked up from anywhere, and the vault's history stays its
+       owner's. */
+    test_file("Notes/vade/git/merge-branch.md", merge_entry);
+    r = CLI(NULL, "index");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    r = CLI(NULL, "merge", "two", "branches");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "git/merge-branch") != NULL);
+    result_free(&r);
+    buf_reset(&out);
+    CHECK_INT(kb_git_run(vault.ptr, commits, 0, &out, &status, &e), 0);
+    CHECK_STR(out.ptr, "0\n");
+
+    /* A folder with something in it is not taken over. */
+    r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "/Notes/vade already exists") != NULL);
+    result_free(&r);
+
+    /* Nor is one that is not a folder, or one config.toml cannot name. */
+    test_file("config.toml", "kb = \"~/Notes/today.md\"\n");
+    test_file("Notes/today.md", "# Today\n");
+    r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "already exists") != NULL);
+    result_free(&r);
+    test_file("config.toml", "kb = \"Notes/vade\"\n");
+    r = CLI(NULL, "init");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "kb must be an absolute path: Notes/vade") != NULL);
+    result_free(&r);
+
+    if (saved)
+        setenv("HOME", saved, 1);
+    free(saved);
+    buf_free(&vault);
+    buf_free(&p);
+    buf_free(&e);
+    buf_free(&out);
     test_home_end();
 }
 
@@ -1965,6 +2056,31 @@ static void test_digest_command(void)
     written = test_slurp(want.ptr);
     CHECK(written && strstr(written, "## git/merge-branch"));
     free(written);
+
+    /* strftime patterns name one file a week, such as a note in a vault. */
+    char week[DIGEST_WEEK_SIZE];
+    digest_week(now_ms(), week, sizeof week);
+    test_file("config.toml", "digest_file = \"~/%G-W%V.md\"\n");
+    r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 0);
+    result_free(&r);
+    buf_reset(&want);
+    buf_printf(&want, "%s/%s.md", home, week);
+    written = test_slurp(want.ptr);
+    CHECK(written && strstr(written, "## git/merge-branch"));
+    free(written);
+    struct buf longer = BUF_INIT;
+    buf_puts(&longer, "digest_file = \"/");
+    for (int k = 0; k < 5000; k++)
+        buf_putc(&longer, 'x');
+    buf_puts(&longer, "\"\n");
+    test_file("config.toml", longer.ptr);
+    r = CLI(NULL, "digest");
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "digest_file is longer than a path can be: /xxx") != NULL);
+    result_free(&r);
+    buf_free(&longer);
+
     test_file("config.toml", "digest_file = \"~/missing/dir/x.md\"\n");
     r = CLI(NULL, "digest");
     CHECK_INT(r.rc, 1);
@@ -2970,6 +3086,7 @@ void suite_cli(void)
 {
     RUN(test_redact_command);
     RUN(test_init_and_index);
+    RUN(test_init_in_vault);
     RUN(test_query);
     RUN(test_words_that_name_commands);
     RUN(test_write_and_why);

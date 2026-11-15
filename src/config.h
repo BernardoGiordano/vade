@@ -13,6 +13,7 @@ struct config {
     char *model_url;     /* endpoint override, as for a local OpenAI-compatible server */
     char *model_key_env; /* environment variable holding the API key */
     char *curl;          /* curl binary used for API calls */
+    char *kb;            /* where the global base lives; NULL means $VADE_HOME/kb */
     char *digest_file;   /* where vade digest also writes its text; NULL if unset */
     struct strlist binaries; /* in pairs: a harness row's binary, then what replaces it */
     long long model_max_tokens;
@@ -41,5 +42,11 @@ int config_load(struct config *c, struct buf *err);
 
 /* What config.toml's key named binary holds, or binary itself. */
 const char *config_binary(const struct config *c, const char *binary);
+
+/*
+ * value, a path from config.toml, as an absolute path with no trailing slash. A leading ~/ is
+ * the home directory. Anything else that does not start with / is an error that names key.
+ */
+int config_path(const char *key, const char *value, struct buf *out, struct buf *err);
 
 #endif

@@ -37,12 +37,17 @@ const char config_template[] =
     "# or MCP, and without saving a session. Otherwise only the model above drafts.\n"
     "# resume = true\n"
     "\n"
+    "# Where the global knowledge base lives, such as a folder of its own in a notes vault.\n"
+    "# Inside a larger git repository, vade writes entries there and you commit them.\n"
+    "# kb = \"~/Notes/vade\"\n"
+    "\n"
     "# Write entries without committing them, so you can review the diff first.\n"
     "# review = false\n"
     "# project_review = true\n"
     "\n"
-    "# Where the weekly digest reaches you, besides `vade digest` itself.\n"
-    "# digest_file = \"~/vade-digest.md\"\n"
+    "# Where the weekly digest reaches you, besides `vade digest` itself. strftime\n"
+    "# patterns name the file, so %G-W%V keeps one a week.\n"
+    "# digest_file = \"~/Notes/digests/%G-W%V.md\"\n"
     "# digest_shell = false   # print it in the first interactive shell of the week\n";
 
 void config_defaults(struct config *c)
@@ -61,6 +66,7 @@ void config_free(struct config *c)
     free(c->model_url);
     free(c->model_key_env);
     free(c->curl);
+    free(c->kb);
     free(c->digest_file);
     strlist_free(&c->binaries);
     memset(c, 0, sizeof *c);
@@ -79,6 +85,7 @@ static const struct key keys[] = {
     KEY("model_url", TOML_STRING, model_url),
     KEY("model_key_env", TOML_STRING, model_key_env),
     KEY("curl", TOML_STRING, curl),
+    KEY("kb", TOML_STRING, kb),
     KEY("digest_file", TOML_STRING, digest_file),
     KEY("model_max_tokens", TOML_INT, model_max_tokens),
     KEY("model_timeout", TOML_INT, model_timeout),
@@ -198,4 +205,25 @@ const char *config_binary(const struct config *c, const char *binary)
         if (strcmp(c->binaries.v[k], binary) == 0)
             return c->binaries.v[k + 1];
     return binary;
+}
+
+int config_path(const char *key, const char *value, struct buf *out, struct buf *err)
+{
+    const char *home = getenv("HOME");
+    size_t start = out->len;
+    if (strncmp(value, "~/", 2) == 0) {
+        if (!home || !*home) {
+            buf_printf(err, "%s starts with ~/, and HOME is not set", key);
+            return -1;
+        }
+        buf_printf(out, "%s/%s", home, value + 2);
+    } else if (value[0] == '/') {
+        buf_puts(out, value);
+    } else {
+        buf_printf(err, "%s must be an absolute path: %s", key, value);
+        return -1;
+    }
+    while (out->len > start + 1 && out->ptr[out->len - 1] == '/')
+        out->ptr[--out->len] = '\0';
+    return 0;
 }

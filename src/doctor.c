@@ -493,10 +493,25 @@ static void check_captures(struct report *r, const char *home, int disabled, lon
 
 /* Knowledge base and config ------------------------------------------------ */
 
+/* A base's entries and, for the global base, whether vade commits it where it sits. */
 static void base_line(struct report *r, const struct kb *kb)
 {
-    say(r, DOCTOR_OK, "base", "%s: %zu entr%s in %s", kb->scope, kb->n, kb->n == 1 ? "y" : "ies",
-        kb->root);
+    struct buf where = BUF_INIT, top = BUF_INIT, e = BUF_INIT;
+    enum kb_repo repo = KB_REPO_OWN;
+    enum doctor_level lv = DOCTOR_OK;
+    if (!kb->project && kb_repo(kb->root, &repo, &top, &e) != 0) {
+        lv = DOCTOR_WARN;
+        buf_printf(&where, "; %s, so vade cannot commit it", e.ptr);
+    } else if (repo == KB_REPO_OUTER) {
+        buf_printf(&where, ", inside the repository at %s, so vade commits none of it", top.ptr);
+    } else if (repo == KB_REPO_NONE) {
+        buf_puts(&where, ", outside git, so vade commits none of it");
+    }
+    say(r, lv, "base", "%s: %zu entr%s in %s%s", kb->scope, kb->n, kb->n == 1 ? "y" : "ies",
+        kb->root, buf_str(&where));
+    buf_free(&where);
+    buf_free(&top);
+    buf_free(&e);
 }
 
 static void check_base(struct report *r, const char *cwd)

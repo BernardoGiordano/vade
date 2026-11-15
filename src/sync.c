@@ -1,7 +1,6 @@
 #include "sync.h"
 
 #include <errno.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,20 +36,18 @@ static char *ask(const char *root, const char *const *args)
 /* The base must be a repository of its own, or a push would carry someone's whole home. */
 static int check_repository(const char *root, struct buf *err)
 {
-    char real[PATH_MAX];
-    char *top = ASK(root, "rev-parse", "--show-toplevel");
-    int rc = -1;
-    if (!top) {
+    struct buf top = BUF_INIT;
+    enum kb_repo where;
+    int rc = kb_repo(root, &where, &top, err);
+    if (rc == 0 && where == KB_REPO_NONE)
         buf_printf(err, "%s is not a git repository; run git init there, or vade init <url>", root);
-    } else if (!realpath(root, real)) {
-        buf_printf(err, "%s: %s", root, strerror(errno));
-    } else if (strcmp(top, real) != 0) {
-        buf_printf(err, "%s is inside the repository at %s, so vade will not push it", root, top);
-    } else {
-        rc = 0;
-    }
-    free(top);
-    return rc;
+    else if (rc == 0 && where == KB_REPO_OUTER)
+        buf_printf(err,
+                   "%s is inside the repository at %s, so vade will not push it; commit and push "
+                   "that repository yourself",
+                   root, top.ptr);
+    buf_free(&top);
+    return rc == 0 && where == KB_REPO_OWN ? 0 : -1;
 }
 
 /* The paths with unresolved conflicts, joined by commas, or NULL when there are none. */
