@@ -491,8 +491,8 @@ static void test_query(void)
         const char *out; /* substring of stdout */
     } cases[] = {
         {(const char *const[]){"vade", "git", "merge", "--no-ff", "x", NULL}, 0,
-         "\n\n## Gotchas\n\n- Conflicts.\n\n## Commands\n\nBring main into a feature branch.\n\n"
-         "```\ngit merge --no-ff main\n```\n\n- `--no-ff` keeps a merge commit.\n"},
+         "\n\nBring main into a feature branch.\n\n```\ngit merge --no-ff main\n```\n\n"
+         "- `--no-ff` keeps a merge commit.\n\n## Gotchas\n\n- Conflicts.\n"},
         {(const char *const[]){"vade", "git merge x && git rebase y", NULL}, 0,
          "\n\n# git/rebase-onto\n"},
         {(const char *const[]){"vade", "merge two branches", NULL}, 0,
