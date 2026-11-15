@@ -60,36 +60,36 @@ static void test_views(void)
         /* An id or a phrase: the goal, the commands and their flags' notes, then the gotchas. */
         {tar_entry, CARD_QUERY, NULL,
          TAR_HEAD TAR_GOAL
-         "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_GOTCHAS TAR_FOOT},
+         "\n```sh\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_GOTCHAS TAR_FOOT},
         /* A command that fits Commands. */
         {tar_entry, CARD_QUERY, "tar::-c,-f,-z",
          TAR_HEAD TAR_GOAL
-         "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_GOTCHAS TAR_FOOT},
+         "\n```sh\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_GOTCHAS TAR_FOOT},
         /* A command that fits a variation better: it stands in for the goal and the commands. */
         {tar_entry, CARD_QUERY, "tar::-f,-x,-z",
          TAR_HEAD
-         "\nVariation: Extracts instead.\n\n```\ntar -xzf <archive>.tgz\n```\n\n"
+         "\nVariation: Extracts instead.\n\n```sh\ntar -xzf <archive>.tgz\n```\n\n"
          "- `-z` gzips.\n- `-f` names the archive.\n- `-x` extracts.\n" TAR_GOTCHAS TAR_FOOT},
         /* One with no text keeps the goal. */
         {tar_entry, CARD_QUERY, "tar::-f,-t,-z",
-         TAR_HEAD TAR_GOAL "\n```\ntar -tzf <archive>.tgz\n```\n\n"
+         TAR_HEAD TAR_GOAL "\n```sh\ntar -tzf <archive>.tgz\n```\n\n"
                            "- `-z` gzips.\n- `-f` names the archive.\n" TAR_GOTCHAS TAR_FOOT},
         /* Gotchas that say None are left out. */
         {titled_entry, CARD_QUERY, "tar::-f,-t,-z",
-         TAR_HEAD "\nVariation: List an archive. Nothing unpacks.\n\n```\ncd <dir>\ntar -tzf a\n"
+         TAR_HEAD "\nVariation: List an archive. Nothing unpacks.\n\n```sh\ncd <dir>\ntar -tzf a\n"
                   "```\n\n- `-t` lists.\n\n> global\n"},
         /* Old prose gotchas still show, and a folded variation's bullets join its text. */
         {folded_entry, CARD_QUERY, "jq::-r",
          "# jq/pick\n\nVariation: Print strings bare. A null prints bare too. So does `false`.\n\n"
-         "```\njq -r .a\n```\n\n## Gotchas\n\nA missing key prints null.\n\n> global\n"},
+         "```sh\njq -r .a\n```\n\n## Gotchas\n\nA missing key prints null.\n\n> global\n"},
         {"---\nid: a/b\ntools: [a]\n---\n## Goal\nG.\n", CARD_QUERY, "a::-x",
          "# a/b\n\nG.\n\n> global\n"},
         /* vade why: an extra flag still fits Commands better than a variation missing one. */
         {tar_entry, CARD_FLAGS, "tar::-c,-f,-v,-z",
-         TAR_HEAD "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
+         TAR_HEAD "\n```sh\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
         /* A signature of another tool fits nothing, so the notes are the commands' own. */
         {tar_entry, CARD_FLAGS, "git:merge",
-         TAR_HEAD "\n```\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
+         TAR_HEAD "\n```sh\ntar -czf <archive>.tgz <dir>\n```\n" TAR_NOTES_CZF TAR_FOOT},
         /* Without a note to give, why gives the goal; fenced commands keep their fence. */
         {make_entry, CARD_FLAGS, "make::-j",
          "# make/build\n\n```sh\nmake -j8\n```\n\nBuild it.\n\n> project app\n"},

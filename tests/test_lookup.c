@@ -46,7 +46,7 @@ static const char merge[] = "---\n"
                             "signatures: [git:merge, git:merge:--no-ff]\n"
                             "---\n"
                             "## Goal\nBring main into a feature branch without losing its shape.\n"
-                            "## Commands\ngit merge --no-ff main\n";
+                            "## Commands\n```sh\ngit merge --no-ff main\n```\n";
 static const char rebase[] = "---\n"
                              "id: git/rebase-onto\n"
                              "tools: [git]\n"
@@ -145,6 +145,9 @@ static void test_tiers(void)
         {"feature branch", TIER_TEXT, "git/merge-branch git/rebase-onto", 1, 0, ""},
         {"replaying commits", TIER_TEXT, "git/rebase-onto", 0, 0, ""},
         {"frobnicate widgets", TIER_NONE, "", 0, 0, ""},
+
+        /* A fence's language is no word of the entry. */
+        {"widgets sh", TIER_NONE, "", 0, 0, ""},
         {"the", TIER_NONE, "", 0, 0, ""},
     };
     struct fixture f;

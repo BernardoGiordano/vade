@@ -120,11 +120,11 @@ static void pick_free(struct pick *p)
     free(p->fine);
 }
 
-/* Commands in a code fence, unless they bring their own. */
+/* Commands in an sh fence, unless they bring their own. */
 static void put_commands(const char *commands, struct buf *out)
 {
     int fenced = strncmp(commands, "```", 3) == 0 || strstr(commands, "\n```") != NULL;
-    buf_printf(out, fenced ? "\n%s\n" : "\n```\n%s\n```\n", commands);
+    buf_printf(out, fenced ? "\n%s\n" : "\n```sh\n%s\n```\n", commands);
 }
 
 /* Where the entry belongs and when it was last verified, as a closing note. */
@@ -194,7 +194,7 @@ void card_render(const struct entry *e, enum card_kind kind, const char *fine, s
     buf_printf(out, "# %s\n", e->id);
     if (kind == CARD_FULL) {
         struct buf body = BUF_INIT;
-        entry_body_fenced(e->body, &body);
+        entry_body_stored(e->body, &body);
         buf_printf(out, "\n%s", buf_str(&body));
         buf_free(&body);
     } else {

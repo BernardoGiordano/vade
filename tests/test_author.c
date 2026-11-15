@@ -113,12 +113,15 @@ static void test_create_and_enrich(void)
                     "signatures: [git:merge, git:merge:--no-ff]\n"
                     "verified: 2026-11-06\n"
                     "scope: global\n"
+                    "tags: [git, ssh]\n"
                     "---\n"
                     "## Goal\n"
                     "Bring main into a feature branch.\n"
                     "\n"
                     "## Commands\n"
+                    "```sh\n"
                     "git merge --no-ff main\n"
+                    "```\n"
                     "\n"
                     "## Why these flags\n"
                     "`--no-ff` keeps a merge commit.\n"
@@ -143,7 +146,8 @@ static void test_create_and_enrich(void)
 
     /* A meaningful variation is appended, with secrets scrubbed. */
     CHECK_INT(sig_run(&e, "git:merge:--squash", "git:merge", "git",
-                      "```\n### git merge --squash <branch>\nOne commit; export "
+                      "```\n### Squash into one commit\n\n```sh\ngit merge --squash <branch>\n"
+                      "```\n\nOne commit; export "
                       "GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first.\n```\n",
                       &r, &err),
               0);
@@ -153,7 +157,8 @@ static void test_create_and_enrich(void)
     text = entry_file(&e, "git/merge-branch");
     CHECK(strstr(text, "signatures: [git:merge, git:merge:--no-ff, git:merge:-q, "
                        "git:merge:--squash]\n") != NULL);
-    CHECK(strstr(text, "## Variations\n\n### git merge --squash <branch>\nOne commit; export "
+    CHECK(strstr(text, "## Variations\n\n### Squash into one commit\n\n```sh\n"
+                       "git merge --squash <branch>\n```\n\nOne commit; export "
                        "GITHUB_TOKEN=<redacted> first.\n") != NULL);
     free(text);
 
@@ -403,6 +408,8 @@ static void test_edit(void)
         {"[merge two branches]", "[a|b]", "alias 'a|b' may not contain '|', tabs or newlines", 1},
         {"git:merge:--no-ff]", "git:merge:--no-ff, git:merge:-ff]",
          "signature 'git:merge:-ff' matches no command; git merge -ff signs as git:merge:-f", 1},
+        {"- Conflicts.\n", "- Conflicts.\n\n## See also\n- git/missing\n",
+         "See also links to git/missing, which is not an entry in the global base", 1},
     };
     struct env e;
     struct author_result r;
@@ -590,7 +597,7 @@ static void test_intake_decisions(void)
          "---\nid: tar/create-gzip-verbose\ntools: [tar]\nextends: tar/create-archive\n"
          "signatures: [\"tar::-c,-f,-v,-z\"]\n---\n" FOUR_SECTIONS("Show files.", "tar -cvzf a b"),
          0, AUTHOR_ENRICHED, "tar/create-archive",
-         "## Variations\n\n### Show files\n\n```\ntar -cvzf a b\n```\n\nWhy Show files.\n\n"
+         "## Variations\n\n### Show files\n\n```sh\ntar -cvzf a b\n```\n\nWhy Show files.\n\n"
          "- Gotcha Show files.\n",
          NULL},
         {"the rest of the goal follows the commands",
@@ -598,7 +605,7 @@ static void test_intake_decisions(void)
          "signatures: [\"tar::-f,-t\"]\n---\n" FOUR_SECTIONS("List it. Nothing is unpacked.",
                                                              "```sh\n# read only\ntar -tf a\n```"),
          0, AUTHOR_ENRICHED, "tar/create-archive",
-         "### List it\n\n```\n# read only\ntar -tf a\n```\n\nNothing is unpacked.\n\nWhy ", NULL},
+         "### List it\n\n```sh\n# read only\ntar -tf a\n```\n\nNothing is unpacked.\n\nWhy ", NULL},
         {"a variation keeps the draft's reasons and gotchas",
          "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
          "signatures: [\"tar::-t\"]\n---\n" FOUR_SECTIONS("List.", "tar -t"),
@@ -607,7 +614,7 @@ static void test_intake_decisions(void)
          "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
          "signatures: [\"tar::-t\"]\n---\n## Goal\nList.\n## Commands\ntar -t\n"
          "## Why these flags\nNone.\n## Gotchas\n- Gotcha List.\n",
-         0, AUTHOR_ENRICHED, "tar/create-archive", "```\ntar -t\n```\n\n- Gotcha List.\n", NULL},
+         0, AUTHOR_ENRICHED, "tar/create-archive", "```sh\ntar -t\n```\n\n- Gotcha List.\n", NULL},
         {"naming an entry changes nothing when every signature is listed",
          "---\nid: tar/other\ntools: [tar]\nextends: tar/create-archive\n"
          "signatures: [\"tar::-c,-f,-z\"]\n---\n" FOUR_SECTIONS("Again.", "tar -czf a b"),
@@ -627,6 +634,16 @@ static void test_intake_decisions(void)
          "---\nid: tar/create-archive\ntools: [tar]\nsignatures: [gzip]\n---\n"
          "" FOUR_SECTIONS("Sub.", "tar other"),
          0, AUTHOR_ADDED, "tar/create-archive-2", "Sub.", NULL},
+        {"See also links each entry it names",
+         "---\nid: jq/pick\ntools: [jq]\nsignatures: [jq]\n---\n" FOUR_SECTIONS(
+             "Pick.", "jq .a") "## See also\n- [[tar/create-archive]]\n",
+         0, AUTHOR_ADDED, "jq/pick",
+         "## See also\n- [tar/create-archive](../tar/create-archive.md)\n", NULL},
+        {"a See also link must lead to an entry in its base",
+         "---\nid: jq/pick\ntools: [jq]\nsignatures: [jq]\n---\n" FOUR_SECTIONS(
+             "Pick.", "jq .a") "## See also\n- tar/missing\n",
+         -1, AUTHOR_KNOWN, NULL, NULL,
+         "See also links to tar/missing, which is not an entry in the global base"},
         {"nothing shared makes a new entry",
          "---\nid: jq/pick\ntools: [jq]\nsignatures: [jq]\n---\n" FOUR_SECTIONS("Pick.", "jq .a"),
          0, AUTHOR_ADDED, "jq/pick", "scope: global", NULL},
@@ -730,8 +747,8 @@ static void test_intake_fold_details(void)
     CHECK(strstr(text, "tools: [tar, gzip]\n") != NULL);
     CHECK(strstr(text, "aliases: [make a tgz]\n") != NULL);
     CHECK(strstr(text, "signatures: [\"tar::-c,-f,-z\", tar::-v, gzip::-d]\n") != NULL);
-    CHECK(strstr(text, "### Show\n\n```\ncd <dir>\ntar -v \\\n  -f x\ngzip -d x\n```\n\n"
-                       "Why Show.\n\n- Gotcha Show.\n\n### tar -vv\nMore.\n") != NULL);
+    CHECK(strstr(text, "### Show\n\n```sh\ncd <dir>\ntar -v \\\n  -f x\ngzip -d x\n```\n\n"
+                       "Why Show.\n\n- Gotcha Show.\n\n### More\n\n```sh\ntar -vv\n```\n") != NULL);
 
     /* What reads the entry finds the variation's commands under its title. */
     struct entry stored;

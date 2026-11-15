@@ -20,7 +20,8 @@ enum {
     KEY_SIGS = 8,
     KEY_VERIFIED = 16,
     KEY_SCOPE = 32,
-    KEY_EXTENDS = 64
+    KEY_EXTENDS = 64,
+    KEY_TAGS = 128
 };
 
 struct line {
@@ -88,6 +89,17 @@ static int heading(const struct line *l, const char **name, size_t *n)
 static int name_is(const char *name, size_t n, const char *want)
 {
     return strlen(want) == n && strncasecmp(name, want, n) == 0;
+}
+
+/* s trimmed, and without a backtick span that wraps all of it: "`git log`" is "git log". */
+static void unquote(const char **s, size_t *n)
+{
+    trim(s, n);
+    if (*n > 2 && (*s)[0] == '`' && (*s)[*n - 1] == '`' && !memchr(*s + 1, '`', *n - 2)) {
+        (*s)++;
+        *n -= 2;
+        trim(s, n);
+    }
 }
 
 /* Streams of entries --------------------------------------------------------- */
@@ -270,7 +282,7 @@ static int front_value(struct entry *e, const char *key, size_t klen, const char
         unsigned bit;
     } known[] = {{"id", KEY_ID},           {"tools", KEY_TOOLS},       {"aliases", KEY_ALIASES},
                  {"signatures", KEY_SIGS}, {"verified", KEY_VERIFIED}, {"scope", KEY_SCOPE},
-                 {"extends", KEY_EXTENDS}};
+                 {"extends", KEY_EXTENDS}, {"tags", KEY_TAGS}};
     unsigned bit = 0;
     for (size_t k = 0; k < ARRAY_LEN(known); k++)
         if (strlen(known[k].name) == klen && memcmp(known[k].name, key, klen) == 0)
@@ -284,6 +296,7 @@ static int front_value(struct entry *e, const char *key, size_t klen, const char
     struct strlist *list = bit == KEY_TOOLS     ? &e->tools
                            : bit == KEY_ALIASES ? &e->aliases
                            : bit == KEY_SIGS    ? &e->signatures
+                           : bit == KEY_TAGS    ? &e->tags
                                                 : NULL;
     if (!list)
         return set_scalar(bit == KEY_ID         ? &e->id
@@ -379,6 +392,7 @@ void entry_free(struct entry *e)
     strlist_free(&e->tools);
     strlist_free(&e->aliases);
     strlist_free(&e->signatures);
+    strlist_free(&e->tags);
     free(e->verified);
     free(e->scope);
     free(e->extends);
@@ -624,6 +638,141 @@ static int check_gotchas(const char *body, struct buf *err)
     return rc;
 }
 
+/*
+ * The entry a See also item names at the start of s: a relative link, a
+ * [[wikilink]] or a bare id. Sets id, the text to link and how much of s the
+ * reference spans. Returns 0 when s names no entry.
+ */
+static int see_also_ref(const char *s, size_t n, char **id, char **text, size_t *used)
+{
+    const char *target = s, *label = NULL, *close = NULL, *end = s + n;
+    size_t tn, ln = 0;
+    if (n > 4 && strncmp(s, "[[", 2) == 0) {
+        for (const char *c = s + 2; c + 1 < end && !close; c++)
+            if (c[0] == ']' && c[1] == ']')
+                close = c;
+        if (!close)
+            return 0;
+        target = s + 2;
+        tn = (size_t)(close - target);
+        const char *bar = memchr(target, '|', tn);
+        if (bar) {
+            label = bar + 1;
+            ln = (size_t)(close - label);
+            tn = (size_t)(bar - target);
+        }
+        *used = (size_t)(close + 2 - s);
+    } else if (n > 1 && s[0] == '[') {
+        const char *paren;
+        close = memchr(s, ']', n);
+        if (!close || close + 1 >= end || close[1] != '(' ||
+            !(paren = memchr(close, ')', (size_t)(end - close))))
+            return 0;
+        label = s + 1;
+        ln = (size_t)(close - label);
+        target = close + 2;
+        tn = (size_t)(paren - target);
+        *used = (size_t)(paren + 1 - s);
+    } else {
+        tn = 0;
+        while (tn < n && !isspace((unsigned char)s[tn]))
+            tn++;
+        while (tn && strchr(",;:.", s[tn - 1]))
+            tn--;
+        *used = tn;
+        if (tn > 2 && s[0] == '`' && s[tn - 1] == '`') {
+            target++;
+            tn -= 2;
+        }
+    }
+    for (;;) {
+        if (tn > 3 && strncmp(target, "../", 3) == 0) {
+            target += 3;
+            tn -= 3;
+        } else if (tn > 2 && strncmp(target, "./", 2) == 0) {
+            target += 2;
+            tn -= 2;
+        } else if (tn > 1 && target[0] == '/') {
+            target++;
+            tn--;
+        } else {
+            break;
+        }
+    }
+    if (tn > 3 && strncmp(target + tn - 3, ".md", 3) == 0)
+        tn -= 3;
+    char *t = xstrndup(target, tn);
+    if (!entry_valid_id(t)) {
+        free(t);
+        return 0;
+    }
+    trim(&label, &ln);
+    *id = t;
+    *text = ln ? xstrndup(label, ln) : xstrdup(t);
+    return 1;
+}
+
+/* The reference opening a See also line, or 0 when the line is not an item that names an entry. */
+static int see_also_item(const struct line *l, char **id, char **text, const char **rest,
+                         size_t *rn)
+{
+    const char *s = l->s;
+    size_t n = l->n, used;
+    trim(&s, &n);
+    if (!is_item(s, n))
+        return 0;
+    s += 2;
+    n -= 2;
+    trim(&s, &n);
+    if (!see_also_ref(s, n, id, text, &used))
+        return 0;
+    *rest = s + used;
+    *rn = n - used;
+    return 1;
+}
+
+void entry_see_also(const char *body, struct strlist *ids)
+{
+    char *section = entry_section(body, "See also");
+    const char *p = section ? section : "", *rest;
+    struct line l;
+    char *id, *text;
+    size_t rn;
+    while (next_line(&p, &l)) {
+        if (see_also_item(&l, &id, &text, &rest, &rn)) {
+            strlist_add(ids, id);
+            free(id);
+            free(text);
+        }
+    }
+    free(section);
+}
+
+/* See also lists entries, one item each. */
+static int check_see_also(const char *body, struct buf *err)
+{
+    char *section = entry_section(body, "See also");
+    const char *p = section ? section : "", *rest;
+    struct line l;
+    char *id, *text;
+    size_t rn;
+    int rc = 0;
+    while (rc == 0 && next_line(&p, &l)) {
+        if (see_also_item(&l, &id, &text, &rest, &rn)) {
+            free(id);
+            free(text);
+        } else if (l.n) {
+            buf_printf(err,
+                       "section '## See also' lists entries, one '- ' item each, as in '- "
+                       "git/merge-branch'; '%.*s' names none",
+                       (int)l.n, l.s);
+            rc = -1;
+        }
+    }
+    free(section);
+    return rc;
+}
+
 static int section_index(const char *name, size_t n)
 {
     for (size_t k = 0; k < ARRAY_LEN(required); k++)
@@ -674,7 +823,7 @@ int entry_check_body(const char *body, struct buf *err)
             return -1;
         }
     }
-    return check_gotchas(body, err);
+    return check_gotchas(body, err) != 0 ? -1 : check_see_also(body, err);
 }
 
 /* Editing ------------------------------------------------------------------ */
@@ -765,6 +914,7 @@ void entry_set_list(struct entry *e, const char *key, const struct strlist *item
     struct strlist *list = strcmp(key, "tools") == 0        ? &e->tools
                            : strcmp(key, "aliases") == 0    ? &e->aliases
                            : strcmp(key, "signatures") == 0 ? &e->signatures
+                           : strcmp(key, "tags") == 0       ? &e->tags
                                                             : NULL;
     if (list && list != items) {
         strlist_free(list);
@@ -1123,26 +1273,245 @@ static int has_fence(const char *s, const char *end)
     return found;
 }
 
-void entry_body_fenced(const char *body, struct buf *out)
+/* The stored form ------------------------------------------------------------ */
+
+/*
+ * Copy the lines of [s, e) to out, giving sh to a fence that opens with no
+ * language, or only to the first fence when first is set.
+ */
+static void copy_sh(const char *s, const char *e, int first, struct buf *out)
 {
-    const char *start, *end;
-    if (!find_section(body, "Commands", &start, &end) || has_fence(start, end)) {
-        buf_puts(out, body);
+    const char *p = s;
+    struct line l;
+    int fence = 0, given = 0;
+    while (p < e && next_line(&p, &l)) {
+        const char *t = l.s;
+        size_t n = l.n;
+        trim(&t, &n);
+        int delim = is_fence(&l), opens = delim && !fence;
+        if (opens && n == 3 && !(first && given)) {
+            buf_put(out, l.s, (size_t)(t + 3 - l.s));
+            buf_puts(out, "sh");
+            buf_put(out, t + 3, (size_t)(p - (t + 3)));
+        } else {
+            buf_put(out, l.s, (size_t)(p - l.s));
+        }
+        given |= opens;
+        fence ^= delim;
+    }
+}
+
+static void store_commands(const char *s, const char *e, struct buf *out)
+{
+    const char *t = s;
+    size_t n = (size_t)(e - s);
+    trim(&t, &n);
+    if (n == 0 || has_fence(s, e)) {
+        copy_sh(s, e, 0, out);
         return;
     }
-    const char *s = start;
-    size_t n = (size_t)(end - start);
-    trim(&s, &n);
-    buf_put(out, body, (size_t)(start - body));
-    if (n) {
-        buf_puts(out, "```\n");
-        buf_put(out, s, n);
-        buf_puts(out, "\n```\n");
-    }
-    if (*end) {
+    buf_puts(out, "```sh\n");
+    buf_put(out, t, n);
+    buf_puts(out, "\n```\n");
+    if (*e)
         buf_putc(out, '\n');
-        buf_puts(out, end);
+}
+
+/*
+ * Split prose into the first sentence of its opening paragraph, without a
+ * closing period, and the rest, trimmed. Prose that opens with a list item, a
+ * fence or a heading has no such sentence.
+ */
+static void lead_sentence(const char *s, const char *e, struct buf *title, struct buf *rest)
+{
+    struct buf para = BUF_INIT, tail = BUF_INIT;
+    const char *p = s, *after = s;
+    struct line l;
+    while (p < e && next_line(&p, &l)) {
+        const char *t = l.s;
+        size_t n = l.n;
+        trim(&t, &n);
+        if (n == 0 && !para.len) {
+            after = p;
+            continue;
+        }
+        if (n == 0 || is_item(t, n) || is_fence(&l) || strchr("#>", t[0]))
+            break;
+        if (para.len)
+            buf_putc(&para, ' ');
+        buf_put(&para, t, n);
+        after = p;
     }
+    const char *text = buf_str(&para), *end = sentence_end(text), *t = text;
+    size_t n = (size_t)(end - text);
+    trim(&t, &n);
+    while (n && t[n - 1] == '.')
+        n--;
+    buf_put(title, t, n);
+    buf_puts(&tail, end);
+    if (*end)
+        buf_putc(&tail, '\n');
+    buf_put(&tail, after, (size_t)(e - after));
+    t = buf_str(&tail);
+    n = tail.len;
+    trim(&t, &n);
+    buf_put(rest, t, n);
+    buf_free(&para);
+    buf_free(&tail);
+}
+
+/* One variation, from its ### line to e. One headed by its command gets a title and a fence. */
+static void store_variation(const char *s, const char *e, struct buf *out)
+{
+    const char *p = s, *q;
+    struct line h, l;
+    next_line(&p, &h);
+    int titled = 0;
+    for (q = p; !titled && q < e && next_line(&q, &l);) {
+        const char *t = l.s;
+        size_t n = l.n;
+        trim(&t, &n);
+        if (n == 0)
+            continue;
+        titled = is_fence(&l) ? 1 : -1;
+    }
+    const char *c = h.s + 4;
+    size_t cn = h.n - 4;
+    unquote(&c, &cn);
+    if (titled == 1 || cn == 0) {
+        copy_sh(s, e, 1, out);
+        return;
+    }
+    struct buf title = BUF_INIT, rest = BUF_INIT;
+    lead_sentence(p, e, &title, &rest);
+    if (title.len)
+        buf_printf(out, "### %s\n", title.ptr);
+    else
+        buf_printf(out, "### `%.*s`\n", (int)cn, c);
+    buf_printf(out, "\n```sh\n%.*s\n```\n", (int)cn, c);
+    if (rest.len)
+        buf_printf(out, "\n%s\n", rest.ptr);
+    if (*e)
+        buf_putc(out, '\n');
+    buf_free(&title);
+    buf_free(&rest);
+}
+
+/* Text before the first ### line stays as it is. */
+static void store_variations(const char *s, const char *e, struct buf *out)
+{
+    const char *p = s, *start = s;
+    struct line l;
+    int fence = 0, open = 0;
+    while (p < e) {
+        const char *at = p;
+        next_line(&p, &l);
+        if (!fence && starts(&l, "### ")) {
+            if (open)
+                store_variation(start, at, out);
+            else
+                buf_put(out, s, (size_t)(at - s));
+            start = at;
+            open = 1;
+        }
+        fence ^= is_fence(&l);
+    }
+    if (open)
+        store_variation(start, e, out);
+    else
+        buf_put(out, s, (size_t)(e - s));
+}
+
+/* Each item that names an entry, as a link relative to the entry's own directory. */
+static void store_links(const char *s, const char *e, struct buf *out)
+{
+    const char *p = s, *rest;
+    struct line l;
+    char *id, *text;
+    size_t rn;
+    while (p < e && next_line(&p, &l)) {
+        if (see_also_item(&l, &id, &text, &rest, &rn)) {
+            buf_printf(out, "- [%s](../%s.md)%.*s", text, id, (int)rn, rest);
+            buf_put(out, l.s + l.n, (size_t)(p - (l.s + l.n)));
+            free(id);
+            free(text);
+        } else {
+            buf_put(out, l.s, (size_t)(p - l.s));
+        }
+    }
+}
+
+void entry_body_stored(const char *body, struct buf *out)
+{
+    enum { OTHER, COMMANDS, VARIATIONS, LINKS } kind = OTHER;
+    const char *p = body, *start = body, *name;
+    size_t n;
+    struct line l;
+    int fence = 0;
+    for (;;) {
+        const char *at = p;
+        int more = next_line(&p, &l);
+        if (more && (fence || !heading(&l, &name, &n))) {
+            fence ^= is_fence(&l);
+            continue;
+        }
+        if (kind == COMMANDS)
+            store_commands(start, at, out);
+        else if (kind == VARIATIONS)
+            store_variations(start, at, out);
+        else if (kind == LINKS)
+            store_links(start, at, out);
+        else
+            buf_put(out, start, (size_t)(at - start));
+        if (!more)
+            break;
+        buf_put(out, at, (size_t)(p - at));
+        kind = name_is(name, n, "Commands")     ? COMMANDS
+               : name_is(name, n, "Variations") ? VARIATIONS
+               : name_is(name, n, "See also")   ? LINKS
+                                                : OTHER;
+        start = p;
+    }
+}
+
+/* A tool as a tag Obsidian reads: letters, digits, _ and -, and not only digits. */
+static char *tool_tag(const char *tool)
+{
+    char *tag = xstrdup(tool);
+    int digits = 1;
+    for (char *c = tag; *c; c++) {
+        if (!isalnum((unsigned char)*c) && *c != '_')
+            *c = '-';
+        digits = digits && isdigit((unsigned char)*c);
+    }
+    if (digits) {
+        free(tag);
+        return NULL;
+    }
+    return tag;
+}
+
+int entry_normalize(struct entry *e)
+{
+    struct buf body = BUF_INIT, clean = BUF_INIT;
+    struct strlist tags = STRLIST_INIT;
+    entry_body_stored(e->body, &body);
+    int scrubbed = entry_scrub(body.ptr, &clean);
+    free(e->body);
+    e->body = buf_detach(&clean);
+    for (size_t k = 0; k < e->tools.n; k++) {
+        char *tag = tool_tag(e->tools.v[k]);
+        if (tag)
+            strlist_add(&tags, tag);
+        free(tag);
+    }
+    for (size_t k = 0; k < e->tags.n; k++)
+        strlist_add(&tags, e->tags.v[k]);
+    if (tags.n)
+        entry_set_list(e, "tags", &tags);
+    strlist_free(&tags);
+    buf_free(&body);
+    return scrubbed;
 }
 
 /* A titled variation's text opens with its title, as a sentence. */
@@ -1150,13 +1519,20 @@ static void push_variation(const struct buf *head, const struct buf *code, const
                            int titled, struct strlist *commands, struct strlist *texts)
 {
     struct buf lead = BUF_INIT;
+    const char *h = buf_str(head);
+    size_t hn = head->len;
     if (titled) {
-        buf_puts(&lead, buf_str(head));
-        if (head->len && text->len)
-            buf_puts(&lead, strchr(".!?:", head->ptr[head->len - 1]) ? " " : ". ");
+        buf_puts(&lead, h);
+        if (hn && text->len)
+            buf_puts(&lead, strchr(".!?:", h[hn - 1]) ? " " : ". ");
+        strlist_push(commands, buf_str(code));
+    } else {
+        unquote(&h, &hn);
+        char *command = xstrndup(h, hn);
+        strlist_push(commands, command);
+        free(command);
     }
     buf_puts(&lead, buf_str(text));
-    strlist_push(commands, buf_str(titled ? code : head));
     strlist_push(texts, buf_str(&lead));
     buf_free(&lead);
 }
@@ -1175,12 +1551,7 @@ void entry_variations(const char *body, struct strlist *commands, struct strlist
                 push_variation(&head, &code, &text, titled, commands, texts);
             const char *s = l.s + 4;
             size_t n = l.n - 4;
-            while (n && strchr(" \t`", s[n - 1]))
-                n--;
-            while (n && strchr(" \t`", *s)) {
-                s++;
-                n--;
-            }
+            trim(&s, &n);
             buf_reset(&head);
             buf_put(&head, s, n);
             buf_reset(&code);

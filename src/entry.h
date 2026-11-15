@@ -14,11 +14,19 @@
  *   signatures: [git:merge, git:merge:--no-ff]
  *   verified: 2026-11-06
  *   scope: global
+ *   tags: [git]
  *   ---
  *   ## Goal / ## Commands / ## Why these flags / ## Gotchas
  *
  * See also and Variations are optional extra sections. Frontmatter lines
  * vade does not know are kept as they are.
+ *
+ * vade stores an entry as plain Markdown, so any Markdown tool reads it as
+ * vade does. Commands sit in an sh fence. Each variation has a ### title
+ * with its commands in an sh fence right under it. See also lists entries as
+ * relative links, and tags holds every tool. Reads also accept bare command
+ * lines, a variation headed by its command, and See also items that name an
+ * entry by bare id or [[wikilink]].
  */
 
 #define ENTRY_MAX_SIZE (1u << 18)
@@ -28,10 +36,11 @@ struct entry {
     struct strlist tools; /* the first is primary and names the directory */
     struct strlist aliases;
     struct strlist signatures;
-    char *verified; /* YYYY-MM-DD */
-    char *scope;    /* "global" or a project name */
-    char *extends;  /* in a draft, the id of the entry it varies */
-    char *front;    /* frontmatter lines between the --- delimiters */
+    struct strlist tags; /* the tools as tags, then any a person added */
+    char *verified;      /* YYYY-MM-DD */
+    char *scope;         /* "global" or a project name */
+    char *extends;       /* in a draft, the id of the entry it varies */
+    char *front;         /* frontmatter lines between the --- delimiters */
     char *body;
 };
 
@@ -44,9 +53,13 @@ int entry_check(const struct entry *e, struct buf *err);
 
 /*
  * The body rules for entries vade writes or accepts: the four sections, each
- * non-empty, and Gotchas a bullet list that names at least one gotcha.
+ * non-empty, Gotchas a bullet list that names at least one gotcha, and See
+ * also a list of entries.
  */
 int entry_check_body(const char *body, struct buf *err);
+
+/* The ids See also links to, in order. */
+void entry_see_also(const char *body, struct strlist *ids);
 
 /* Whether a section says no more than None, Nothing or N/A, as a list item or not. */
 int entry_says_none(const char *section);
@@ -110,14 +123,24 @@ int entry_flag_note(const char *body, const char *fine, struct flag_note *note);
  */
 void entry_flag_notes(const char *body, const char *fine, struct strlist *out);
 
-/* The body as a reader sees it: the Commands section in a code fence when it has none. */
-void entry_body_fenced(const char *body, struct buf *out);
+/*
+ * The body in the stored form. A variation headed by its command takes the
+ * first sentence of its text as its title, so a card reads it as before.
+ */
+void entry_body_stored(const char *body, struct buf *out);
+
+/*
+ * Bring e to the stored form, with tags mirroring tools. The body is scrubbed
+ * again, since a command moved out of a heading is judged as code. Returns how
+ * many words that replaced.
+ */
+int entry_normalize(struct entry *e);
 
 /*
  * Each variation's commands and the text under it, on one line without list
- * markers. A ### heading names the command, without backticks, unless a code
- * fence right under it holds the commands. Then the heading is a title, and it
- * opens the text as a sentence.
+ * markers. A ### heading names the command, without a backtick span that wraps
+ * it, unless a code fence right under it holds the commands. Then the heading
+ * is a title, and it opens the text as a sentence.
  */
 void entry_variations(const char *body, struct strlist *commands, struct strlist *texts);
 

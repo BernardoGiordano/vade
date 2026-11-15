@@ -491,7 +491,7 @@ static void test_query(void)
         const char *out; /* substring of stdout */
     } cases[] = {
         {(const char *const[]){"vade", "git", "merge", "--no-ff", "x", NULL}, 0,
-         "\n\nBring main into a feature branch.\n\n```\ngit merge --no-ff main\n```\n\n"
+         "\n\nBring main into a feature branch.\n\n```sh\ngit merge --no-ff main\n```\n\n"
          "- `--no-ff` keeps a merge commit.\n\n## Gotchas\n\n- Conflicts.\n"},
         {(const char *const[]){"vade", "git merge x && git rebase y", NULL}, 0,
          "\n\n# git/rebase-onto\n"},
@@ -501,7 +501,7 @@ static void test_query(void)
          "Several entries match 'feature branch':\n  1  git/merge-branch  merge two branches\n"
          "  2  git/rebase-onto   move a branch\n"},
         {(const char *const[]){"vade", "--full", "git/merge-branch", NULL}, 0,
-         "\n\n## Goal\nBring main into a feature branch.\n\n## Commands\n```\n"
+         "\n\n## Goal\nBring main into a feature branch.\n\n## Commands\n```sh\n"
          "git merge --no-ff main\n```\n\n## Why these flags\n"},
         {(const char *const[]){"vade", "--raw", "--", "git/merge-branch", NULL}, 0,
          "---\nid: git/merge-branch\ntools: [git]\n"},
@@ -608,7 +608,7 @@ static void test_write_and_why(void)
     CHECK_INT(r.rc, 1);
     CHECK(strstr(r.out, "# git/merge-branch\n\n") != NULL);
     CHECK(strstr(r.out, "\n> global, verified ") != NULL);
-    CHECK(strstr(r.out, "\n\n```\ngit merge --no-ff main\n```\n\n- `--no-ff` keeps a merge "
+    CHECK(strstr(r.out, "\n\n```sh\ngit merge --no-ff main\n```\n\n- `--no-ff` keeps a merge "
                         "commit.\n") != NULL);
     CHECK(strstr(r.out, "## Gotchas") == NULL);
     CHECK(strstr(r.err, "git:merge:--squash has no entry (git/merge-branch covers its other "

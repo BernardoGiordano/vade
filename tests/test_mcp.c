@@ -218,7 +218,8 @@ static void test_tools(void)
     };
     static const struct exchange cases[] = {
         {LOOKUP("git merge --no-ff topic"), NULL,
-         "\"text\":\"# git/merge-branch\\n\\nKeep the branch's shape.\\n\\n```\\ngit merge --no-ff "
+         "\"text\":\"# git/merge-branch\\n\\nKeep the branch's shape.\\n\\n```sh\\ngit merge "
+         "--no-ff "
          "main\\n```\\n\\n- `--no-ff` forces a merge commit.\\n\\n## Gotchas\\n\\n- `git merge "
          "--abort` backs out.\\n\\n> global\\n\""},
         {LOOKUP_FULL("git merge --no-ff topic", "true"), NULL,

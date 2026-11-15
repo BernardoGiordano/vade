@@ -166,7 +166,7 @@ static void test_check_body(void)
     } cases[] = {
         {FOUR("- X\n"), NULL},
         {"\n## goal\nG\n## COMMANDS\n```\n## not a heading\n```\n## Why these flags\nW\n"
-         "## Gotchas\n- X\n## See also\ngit/x\n## Variations\n### v\nt\n",
+         "## Gotchas\n- X\n## See also\n- git/x\n\n## Variations\n### v\nt\n",
          NULL},
         /* An item goes on under it, indented or not, and a fence may stand anywhere. */
         {FOUR("* X\nand more.\n\n- Y\n\n  Still Y.\n\n```\nfix\n```\n- Z\n"), NULL},
@@ -181,6 +181,14 @@ static void test_check_body(void)
         {FOUR("None.\n"), names_none},
         {FOUR("- n/a\n- Nothing!\n"), names_none},
         {FOUR("- Nothing prints for a missing key.\n"), NULL},
+        /* See also names entries, one item each. */
+        {FOUR("- X\n## See also\n- [[git/x]]\n- [y](../git/y.md)\n"), NULL},
+        {FOUR("- X\n## See also\ngit/x\n"),
+         "section '## See also' lists entries, one '- ' item each, as in '- git/merge-branch'; "
+         "'git/x' names none"},
+        {FOUR("- X\n## See also\n- the manual\n"),
+         "section '## See also' lists entries, one '- ' item each, as in '- git/merge-branch'; "
+         "'- the manual' names none"},
         {"Intro\n## Goal\nG\n", "text before the first section; the body starts with ## Goal"},
         {"## Goal\nG\n## Notes\nN\n", "unknown section '## Notes'"},
         {"## Goal\nG\n## Goal\nG\n", "section '## Goal' appears twice"},
@@ -484,25 +492,158 @@ static void test_flag_notes(void)
     CHECK_INT(none.n, 0);
 }
 
-static void test_body_fenced(void)
+/* Each variation's commands and text, as a card reads them. */
+static void read_variations(const char *body, struct buf *out)
+{
+    struct strlist commands = STRLIST_INIT, texts = STRLIST_INIT;
+    entry_variations(body, &commands, &texts);
+    join(&commands, out);
+    buf_putc(out, ';');
+    join(&texts, out);
+    strlist_free(&commands);
+    strlist_free(&texts);
+}
+
+/* Every accepted form maps to the stored one, which maps to itself. */
+static void test_body_stored(void)
 {
     static const struct {
         const char *body;
         const char *want;
+        int same; /* a card reads the variations as before */
     } cases[] = {
+        {"", "", 1},
+        {"## Goal\nG\n", "## Goal\nG\n", 1},
         {"## Goal\nG\n\n## Commands\ngit x\ngit y\n\n## Gotchas\nZ\n",
-         "## Goal\nG\n\n## Commands\n```\ngit x\ngit y\n```\n\n## Gotchas\nZ\n"},
-        {"## Commands\ngit x\n", "## Commands\n```\ngit x\n```\n"},
-        {"## Commands\n```sh\ngit x\n```\n", "## Commands\n```sh\ngit x\n```\n"},
-        {"## Commands\n\n## Gotchas\nZ\n", "## Commands\n\n## Gotchas\nZ\n"},
-        {"## Goal\nG\n", "## Goal\nG\n"},
+         "## Goal\nG\n\n## Commands\n```sh\ngit x\ngit y\n```\n\n## Gotchas\nZ\n", 1},
+        {"## Commands\ngit x\n", "## Commands\n```sh\ngit x\n```\n", 1},
+        {"## Commands\n```\ngit x\n```\n\n  ```bash\ngit y\n```\n",
+         "## Commands\n```sh\ngit x\n```\n\n  ```bash\ngit y\n```\n", 1},
+        {"## Commands\n\n## Gotchas\nZ\n", "## Commands\n\n## Gotchas\nZ\n", 1},
+
+        /* A variation headed by its command takes its first sentence as a title. */
+        {"## Variations\n\n### git fetch\nMerge it back. Then push.\n\n`-m` sets it.\n\n"
+         "- Fails when stale.\n",
+         "## Variations\n\n### Merge it back\n\n```sh\ngit fetch\n```\n\nThen push.\n\n"
+         "`-m` sets it.\n\n- Fails when stale.\n",
+         1},
+        {"## Variations\n### tar -x\nWhy unpack?\n### Peek\n```\ntar -t\n```\nLists.\n"
+         "```\nnot the command\n```\n## Gotchas\n- Z\n",
+         "## Variations\n### Why unpack?\n\n```sh\ntar -x\n```\n\n### Peek\n```sh\ntar -t\n```\n"
+         "Lists.\n```\nnot the command\n```\n## Gotchas\n- Z\n",
+         1},
+        {"## Variations\n### x\nOne\ntwo. Three\nfour.\n",
+         "## Variations\n### One two\n\n```sh\nx\n```\n\nThree four.\n", 1},
+
+        /* A title that is all the text drops its period, and with no sentence the command is the
+           title. */
+        {"## Variations\nBefore.\n```\n### fenced\n```\n### a\nA.\n",
+         "## Variations\nBefore.\n```\n### fenced\n```\n### A\n\n```sh\na\n```\n", 0},
+        {"## Variations\n### `git log -<n>`\n",
+         "## Variations\n### `git log -<n>`\n\n```sh\ngit log -<n>\n```\n", 0},
+        {"## Variations\n### a -b\n\n- Watch out.\n",
+         "## Variations\n### `a -b`\n\n```sh\na -b\n```\n\n- Watch out.\n", 0},
+        {"## Variations\n### \nText.\n", "## Variations\n### \nText.\n", 1},
+        {"## Variations\nProse alone.\n", "## Variations\nProse alone.\n", 1},
+
+        /* See also links each entry it names, relative to the entry's directory. */
+        {"## See also\n- git/x\n* [[git/y]]\n- [[git/z|Zed]], for z\n- [Merge](../git/merge.md) "
+         "too\n- `git/w`.\n- [[git/v]\n- [V](git/v)\n- [V] git/v\n\nNot an item.\n- https://x\n",
+         "## See also\n- [git/x](../git/x.md)\n- [git/y](../git/y.md)\n- [Zed](../git/z.md), for "
+         "z\n- [Merge](../git/merge.md) too\n- [git/w](../git/w.md).\n- [[git/v]\n"
+         "- [V](../git/v.md)\n- [V] git/v\n\nNot an item.\n- https://x\n",
+         1},
+        {"## See also\r\n- ./git/x.md\r\n- [x](/git/y.md)\r\n- [x](y)\r\n",
+         "## See also\r\n- [git/x](../git/x.md)\r\n- [x](../git/y.md)\r\n- [x](y)\r\n", 1},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
-        struct buf out = BUF_INIT;
-        entry_body_fenced(cases[k].body, &out);
+        struct buf out = BUF_INIT, again = BUF_INIT, before = BUF_INIT, after = BUF_INIT;
+        entry_body_stored(cases[k].body, &out);
         CHECK_STR(buf_str(&out), cases[k].want);
+        entry_body_stored(cases[k].want, &again);
+        CHECK_STR(buf_str(&again), cases[k].want);
+        read_variations(cases[k].body, &before);
+        read_variations(cases[k].want, &after);
+        if (cases[k].same)
+            CHECK_STR(buf_str(&after), buf_str(&before));
         buf_free(&out);
+        buf_free(&again);
+        buf_free(&before);
+        buf_free(&after);
     }
+}
+
+static void test_see_also(void)
+{
+    struct strlist ids = STRLIST_INIT;
+    struct buf got = BUF_INIT;
+    entry_see_also("## Goal\nG\n## See also\n- git/x\n- [[git/y]]\n- [Y](../git/y.md)\n- prose\n",
+                   &ids);
+    join(&ids, &got);
+    CHECK_STR(got.ptr, "git/x|git/y");
+    strlist_free(&ids);
+    entry_see_also("## Goal\nG\n", &ids);
+    CHECK_INT(ids.n, 0);
+    buf_free(&got);
+}
+
+/* tags holds each tool as a tag, then the tags a person added. */
+static void test_normalize(void)
+{
+    static const char text[] = "---\n"
+                               "id: python3/serve\n"
+                               "tools: [python3, http.server, 2]\n"
+                               "tags:\n"
+                               "  - web\n"
+                               "  - python3\n"
+                               "signatures: [python3]\n"
+                               "---\n"
+                               "## Commands\n"
+                               "python3 -m http.server\n"
+                               "\n"
+                               "## Variations\n"
+                               "### mysql --password hunter2 -h <host>\n"
+                               "Log in first.\n";
+    struct entry e;
+    struct buf err = BUF_INIT, got = BUF_INIT, first = BUF_INIT, second = BUF_INIT;
+    CHECK_INT(entry_parse(text, &e, &err), 0);
+
+    /* A command moved out of a heading is judged as code. */
+    CHECK_INT(entry_normalize(&e), 1);
+    join(&e.tags, &got);
+    CHECK_STR(got.ptr, "python3|http-server|web");
+    entry_text(&e, &first);
+    CHECK_STR(first.ptr, "---\n"
+                         "id: python3/serve\n"
+                         "tools: [python3, http.server, 2]\n"
+                         "tags: [python3, http-server, web]\n"
+                         "signatures: [python3]\n"
+                         "---\n"
+                         "## Commands\n"
+                         "```sh\n"
+                         "python3 -m http.server\n"
+                         "```\n"
+                         "\n"
+                         "## Variations\n"
+                         "### Log in first\n"
+                         "\n"
+                         "```sh\n"
+                         "mysql --password <redacted> -h <host>\n"
+                         "```\n");
+    CHECK_INT(entry_normalize(&e), 0);
+    entry_text(&e, &second);
+    CHECK_STR(second.ptr, first.ptr);
+    entry_free(&e);
+
+    /* No tools and no tags add no tags line. */
+    CHECK_INT(entry_parse("---\nid: x\n---\n## Goal\nG\n", &e, &err), 0);
+    CHECK_INT(entry_normalize(&e), 0);
+    CHECK(strstr(e.front, "tags") == NULL);
+    entry_free(&e);
+    buf_free(&err);
+    buf_free(&got);
+    buf_free(&first);
+    buf_free(&second);
 }
 
 static void test_split(void)
@@ -655,6 +796,8 @@ static void test_variations(void)
          "git merge --squash <b>\n  git commit", "Squash a branch. One."},
         {"### Why not?\n```\nx\n```\nBecause.\n", "x", "Why not? Because."},
         {"### Title alone\n```\nx\n```\n", "x", "Title alone"},
+        {"### Run a fake `claude`\n```\nx\n```\n", "x", "Run a fake `claude`"},
+        {"### `a` then `b`\nT.\n", "`a` then `b`", "T."},
         {"### tar -x\nUnpack:\n```\n### inside a fence\n```\n### tar -t\n", "tar -x|tar -t",
          "Unpack: ``` ### inside a fence ```|"},
         {"Before any.\n```\n### fenced\n```\n### a\nA.\n", "a", "A."},
@@ -702,7 +845,9 @@ void suite_entry(void)
     RUN(test_sentences);
     RUN(test_flag_note);
     RUN(test_flag_notes);
-    RUN(test_body_fenced);
+    RUN(test_body_stored);
+    RUN(test_see_also);
+    RUN(test_normalize);
     RUN(test_command);
     RUN(test_variations);
 }

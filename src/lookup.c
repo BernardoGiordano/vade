@@ -326,6 +326,21 @@ static void tier_alias(const struct view *v, const char *q, struct lookup *l)
     free(nq);
 }
 
+/* Append a section of body without its fence lines, since a fence's language is no word of it. */
+static void put_section(const char *body, const char *name, struct buf *out)
+{
+    char *section = entry_section(body, name);
+    for (const char *p = section ? section : ""; *p;) {
+        size_t n = strcspn(p, "\n");
+        if (strncmp(p + strspn(p, " \t"), "```", 3) != 0)
+            buf_put(out, p, n);
+        buf_putc(out, ' ');
+        p += n + (p[n] == '\n');
+    }
+    buf_putc(out, ' ');
+    free(section);
+}
+
 static void entry_words(const struct view_item *it, struct strlist *out)
 {
     struct buf text = BUF_INIT, err = BUF_INIT;
@@ -337,11 +352,8 @@ static void entry_words(const struct view_item *it, struct strlist *out)
         buf_printf(&text, "%s ", it->e->aliases.v[k]);
     if (kb_read_entry(it->kb, it->e->id, &full, &err) == 0) {
         static const char *const sections[] = {"Goal", "Commands", "Variations"};
-        for (size_t k = 0; k < ARRAY_LEN(sections); k++) {
-            char *section = entry_section(full.body, sections[k]);
-            buf_printf(&text, "%s ", section ? section : "");
-            free(section);
-        }
+        for (size_t k = 0; k < ARRAY_LEN(sections); k++)
+            put_section(full.body, sections[k], &text);
         entry_free(&full);
     }
     lookup_words(text.ptr, out);
@@ -560,11 +572,8 @@ static char *variation_fine(const struct view_item *it, const char *query)
     lookup_words(query, &words);
     if (kb_read_entry(it->kb, it->e->id, &full, &err) == 0) {
         static const char *const sections[] = {"Goal", "Commands"};
-        for (size_t k = 0; k < ARRAY_LEN(sections); k++) {
-            char *section = entry_section(full.body, sections[k]);
-            buf_printf(&base, "%s ", section ? section : "");
-            free(section);
-        }
+        for (size_t k = 0; k < ARRAY_LEN(sections); k++)
+            put_section(full.body, sections[k], &base);
         entry_variations(full.body, &commands, &texts);
         int best = words_held(&words, base.ptr);
         size_t at = commands.n;

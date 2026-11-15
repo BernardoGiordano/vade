@@ -32,7 +32,9 @@ const char author_create_system[] =
     "<one or two sentences on what the operation achieves>\n"
     "\n"
     "## Commands\n"
+    "```sh\n"
     "<the command line, generalized with placeholders>\n"
+    "```\n"
     "\n"
     "## Why these flags\n"
     "<a sentence or two for each flag whose effect would surprise someone who knows\n"
@@ -59,7 +61,12 @@ const char author_enrich_system[] =
     "\n"
     "If it does, reply with the variation alone, in exactly this format:\n"
     "\n"
-    "### <the command line, generalized with placeholders>\n"
+    "### <what these flags achieve, in a few words>\n"
+    "\n"
+    "```sh\n"
+    "<the command line, generalized with placeholders>\n"
+    "```\n"
+    "\n"
     "<two or three sentences: what these flags change and when to reach for them>\n"
     "\n"
     "Never include secrets: write placeholders such as <token> or <host>.\n";
@@ -322,10 +329,12 @@ static int write_begin(struct author *a, int *lock, struct buf *err)
     return 0;
 }
 
-static int store(struct author *a, struct kb *kb, const struct entry *e, const char *msg,
+/* Write e in the stored form, index it and commit, unless review holds its base. */
+static int store(struct author *a, struct kb *kb, struct entry *e, const char *msg,
                  struct author_result *r, struct buf *err)
 {
     struct buf warn = BUF_INIT, rel = BUF_INIT, path = BUF_INIT, cerr = BUF_INIT;
+    r->scrubbed += entry_normalize(e);
     int rc = kb_write_entry(kb, e, err);
     if (rc == 0)
         rc = kb_reindex(kb, &warn, err);
@@ -524,7 +533,7 @@ static void draft_variation(const struct entry *e, struct buf *out)
     while (n && first[n - 1] == '.')
         first[--n] = '\0';
     one_line(first, n, &title);
-    buf_printf(out, "### %s\n\n```\n", title.len ? title.ptr : e->id);
+    buf_printf(out, "### %s\n\n```sh\n", title.len ? title.ptr : e->id);
     commands_code(commands ? commands : "", out);
     buf_puts(out, "```\n");
     while (isspace((unsigned char)*rest))
@@ -599,6 +608,23 @@ static int sigs_reachable(const struct strlist *sigs, const struct strlist *kept
     return 0;
 }
 
+/* Refuse a See also link to an entry kb does not hold, since the link would lead nowhere. */
+static int links_resolve(const struct kb *kb, const struct entry *e, struct buf *err)
+{
+    struct strlist ids = STRLIST_INIT;
+    int rc = 0;
+    entry_see_also(e->body, &ids);
+    for (size_t k = 0; k < ids.n && rc == 0; k++) {
+        if (!kb_get(kb, ids.v[k])) {
+            buf_printf(err, "See also links to %s, which is not an entry in the %s base", ids.v[k],
+                       kb->project ? "project" : "global");
+            rc = -1;
+        }
+    }
+    strlist_free(&ids);
+    return rc;
+}
+
 /* Name the base e belongs in and check e against the rules for what gets stored. */
 static struct kb *intake_prepare(struct author *a, struct entry *e, struct buf *err)
 {
@@ -606,7 +632,10 @@ static struct kb *intake_prepare(struct author *a, struct entry *e, struct buf *
     if (!e->verified)
         entry_set(e, "verified", a->today);
     entry_set(e, "scope", kb->scope);
-    return entry_check(e, err) != 0 || entry_check_body(e->body, err) != 0 ? NULL : kb;
+    return entry_check(e, err) != 0 || entry_check_body(e->body, err) != 0 ||
+                   links_resolve(kb, e, err) != 0
+               ? NULL
+               : kb;
 }
 
 /* The programs the commands of e run, its variations' included. */
@@ -972,7 +1001,7 @@ int author_edit(struct author *a, const struct kb *kb, const char *id, const cha
     entry_set(&e, "verified", a->today);
     entry_set(&e, "scope", k->scope);
     if (entry_check(&e, &why) != 0 || entry_check_body(e.body, &why) != 0 ||
-        edit_reachable(before, &e, &why) != 0)
+        links_resolve(k, &e, &why) != 0 || edit_reachable(before, &e, &why) != 0)
         goto done;
     if (write_begin(a, &lock, &why) != 0) {
         r->bad_draft = 0;
@@ -1020,9 +1049,11 @@ static int is_entry_path(const char *rel)
            strcmp(rel + n - 3, ".md") == 0;
 }
 
+/* Bring a hand-edited file to the stored form, scrubbed, and say why when it cannot be. */
 static int sweep_entry(const struct kb *kb, const char *rel, int *scrubbed, struct buf *err)
 {
-    struct buf path = BUF_INIT, text = BUF_INIT, clean = BUF_INIT, why = BUF_INIT;
+    struct buf path = BUF_INIT, text = BUF_INIT, clean = BUF_INIT, why = BUF_INIT,
+               stored = BUF_INIT;
     struct entry e;
     char *want = xstrndup(rel, strlen(rel) - 3);
     int n = 0, rc = -1;
@@ -1040,9 +1071,14 @@ static int sweep_entry(const struct kb *kb, const char *rel, int *scrubbed, stru
                 else
                     rc = 0;
             }
+            if (rc == 0) {
+                n += entry_normalize(&e);
+                entry_text(&e, &stored);
+            }
             entry_free(&e);
         }
-        if (rc == 0 && n > 0 && write_file(path.ptr, clean.ptr, clean.len) != 0) {
+        if (rc == 0 && strcmp(stored.ptr, buf_str(&text)) != 0 &&
+            write_file(path.ptr, stored.ptr, stored.len) != 0) {
             buf_puts(&why, strerror(errno));
             rc = -1;
         }
@@ -1056,6 +1092,7 @@ static int sweep_entry(const struct kb *kb, const char *rel, int *scrubbed, stru
     buf_free(&text);
     buf_free(&clean);
     buf_free(&why);
+    buf_free(&stored);
     return rc;
 }
 

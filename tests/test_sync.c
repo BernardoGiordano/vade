@@ -299,6 +299,23 @@ static void test_sweep_rules(void)
     CHECK_STR(hits, "0\n");
     free(hits);
 
+    /* A hand edit is committed in the stored form. */
+    write_at(kb_of(&w.a), "git/old-form.md",
+             "---\nid: git/old-form\ntools: [git]\nsignatures: [git:z]\n---\n## Goal\nG\n\n"
+             "## Commands\ngit z\n\n## Variations\n### git z -q\nQuietly. Less noise.\n");
+    CHECK_INT(sync_at(&w.a, &r, &err), 0);
+    CHECK_INT(r.sweep.committed, 1);
+    sync_result_free(&r);
+    buf_reset(&path);
+    buf_printf(&path, "%s/git/old-form.md", kb_of(&w.a));
+    body = test_slurp(path.ptr);
+    CHECK_STR(body, "---\nid: git/old-form\ntools: [git]\nsignatures: [git:z]\ntags: [git]\n---\n"
+                    "## Goal\nG\n\n## Commands\n```sh\ngit z\n```\n\n## Variations\n"
+                    "### Quietly\n\n```sh\ngit z -q\n```\n\nLess noise.\n");
+    free(body);
+    buf_reset(&path);
+    buf_printf(&path, "%s/git/leaky.md", kb_of(&w.a));
+
     /* A broken entry stops everything, with its name in the error. */
     static const struct {
         const char *rel;
