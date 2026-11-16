@@ -9,6 +9,11 @@
  * end. vade hook, its worker, its usage, its completion, vade doctor and bare
  * vade all read the table, and src/install.c takes from it how to set a row up,
  * so a new harness is one row and any text it installs.
+ *
+ * A row with no hooks_file is a reader. It names only where the agent keeps its
+ * MCP servers, so vade setup can let it read the knowledge base. Its commands
+ * reach vade through vade wrap or vade hook contract until a real run shows its
+ * hook payloads and the row grows hooks.
  */
 
 /* How a row learns the exit code of a command it captures. */
@@ -77,10 +82,10 @@ struct harness {
     const char *resume[HARNESS_RESUME_WORDS]; /* the arguments that resume a session headless */
     unsigned promises;                        /* the harness_promise values they hold to */
 
-    const char *home_env;                             /* the variable that moves its home */
-    const char *home;                                 /* its home under $HOME otherwise */
-    const char *xdg_name;                             /* its home under a set $XDG_CONFIG_HOME */
-    const char *hooks_file;                           /* the file in its home that holds hooks */
+    const char *home_env;   /* the variable that moves its home; may be NULL */
+    const char *home;       /* its home under $HOME otherwise */
+    const char *xdg_name;   /* its home under a set $XDG_CONFIG_HOME */
+    const char *hooks_file; /* the file in its home that holds hooks */
     const char *project_files[HARNESS_PROJECT_FILES]; /* such files under a project */
     const char *disable_key; /* the setting in that file that turns every hook off */
 
@@ -89,7 +94,10 @@ struct harness {
     enum harness_install install;
     const char *plugin; /* HARNESS_OWN_FILE: the text of that file */
 
-    /* It reads through a skill when skill_file is set, and over MCP otherwise. */
+    /*
+     * It reads through a skill when skill_file is set, through its own mcp add when
+     * binary is set, and otherwise through vade's entry, which setup merges into mcp_file.
+     */
     const char *binary;        /* the program vade runs, and the config.toml key that replaces it */
     const char *mcp_scope;     /* the scope it registers at; NULL for its default */
     int mcp_replaces;          /* its mcp add replaces a server, and it has no mcp remove */
@@ -97,6 +105,8 @@ struct harness {
     const char *mcp_home;      /* NULL to use its usual home otherwise; "" for $HOME itself */
     const char *mcp_json_path; /* its JSON path to vade's entry; NULL for a TOML
                                    "[mcp_servers.vade]" table instead */
+    const char *mcp_type;      /* the "type" vade's merged entry names; NULL for none */
+    int mcp_restart;           /* it reads mcp_file only as it starts */
     const char *skill_file;    /* the file in its home that holds the skill */
     const char *skill;         /* the text of that file */
 };
@@ -107,8 +117,17 @@ const struct harness *harness_at(size_t k);
 /* The row called name, or NULL. */
 const struct harness *harness_named(const char *name);
 
+/* Whether h hooks the agent's commands, rather than only reading the knowledge base. */
+int harness_captures(const struct harness *h);
+
+/* The row called name that hooks its agent's commands, or NULL. */
+const struct harness *harness_hooked(const char *name);
+
 /* The directory that holds h's files. Returns -1 when neither its variable nor HOME is set. */
 int harness_home(const struct harness *h, struct buf *out);
+
+/* Say that h's home is unknown because neither its variable nor HOME is set. */
+void harness_home_unset(const struct harness *h, struct buf *out);
 
 /* The directory that holds h's mcp_file: harness_home, unless mcp_home overrides its suffix
  * under $HOME when h's variable is unset. Returns -1 when neither that nor HOME is set. */

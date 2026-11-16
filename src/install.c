@@ -267,9 +267,8 @@ static const char hooks_sql[] =
     " FROM json_each(?1, '$.hooks') AS e, json_each(?1, e.fullkey) AS g,"
     " json_each(?1, g.fullkey || '.hooks') AS h";
 
-/* The types of the settings and of their hooks. No row when the text is not JSON. */
-static const char shape_sql[] =
-    "SELECT json_type(?1), json_type(?1, '$.hooks') WHERE json_valid(?1)";
+/* The types of the settings and of the object at ?2. No row when the text is not JSON. */
+static const char shape_sql[] = "SELECT json_type(?1), json_type(?1, ?2) WHERE json_valid(?1)";
 
 static const char type_sql[] = "SELECT json_type(?1, ?2)";
 
@@ -402,15 +401,18 @@ static int json_error(sqlite3 *db, const char *text, long long *line, long long 
     return at == pos ? 0 : -1;
 }
 
-/* Text the harness cannot read: 1 when it is not JSON, and 2 when its shape is wrong. why says how.
+/*
+ * Text the harness cannot read: 1 when it is not JSON, and 2 when it is not an
+ * object or the key at path is there and not an object. why says how.
  */
-static int json_shape(sqlite3 *db, const char *text, struct buf *why)
+static int json_shape(sqlite3 *db, const char *text, const char *path, struct buf *why)
 {
     sqlite3_stmt *st = NULL;
     char *type = NULL, *hooks = NULL;
     int found = 0;
     if (sqlite3_prepare_v2(db, shape_sql, -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, text, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
         if (sqlite3_step(st) == SQLITE_ROW) {
             found = 1;
             type = xstrdup(col(st, 0));
@@ -428,7 +430,7 @@ static int json_shape(sqlite3 *db, const char *text, struct buf *why)
     else if (strcmp(type, "object") != 0)
         buf_puts(why, "holds JSON but not an object");
     else if (hooks && strcmp(hooks, "object") != 0)
-        buf_puts(why, "has a hooks key that is not an object");
+        buf_printf(why, "has a %s key that is not an object", path + strlen("$."));
     else
         rc = 0;
     free(type);
@@ -482,7 +484,7 @@ static int json_disabled(sqlite3 *db, const struct harness *h, const char *text)
 static int read_merged(sqlite3 *db, const struct harness *harness, const char *text,
                        const char *vade, struct install_hooks *hs, struct buf *why)
 {
-    int shape = json_shape(db, text, why);
+    int shape = json_shape(db, text, "$.hooks", why);
     if (shape == 0)
         shape = json_events(db, harness, text, why);
     if (shape != 0)
@@ -721,6 +723,10 @@ void install_plan_free(struct install_plan *plan)
     free(plan->remove);
     free(plan->add);
     free(plan->note);
+    install_server_free(&plan->server);
+    free(plan->mcp_path);
+    free(plan->mcp_old);
+    free(plan->mcp_text);
     memset(plan, 0, sizeof *plan);
 }
 
@@ -850,12 +856,13 @@ static void skill_text(const struct harness *h, const char *vade, struct buf *ou
     buf_free(&q);
 }
 
-static int plan_skill(const struct harness *h, const char *home, const char *vade,
-                      struct install_plan *plan, struct buf *err)
+static int plan_skill(const struct harness *h, const char *vade, struct install_plan *plan,
+                      struct buf *err)
 {
     struct buf path = BUF_INIT, have = BUF_INIT, want = BUF_INIT;
     int rc = 0;
-    buf_printf(&path, "%s/%s", home, h->skill_file);
+    harness_home(h, &path);
+    buf_printf(&path, "/%s", h->skill_file);
     skill_text(h, vade, &want);
     if (read_file(path.ptr, FILE_MAX, &have) != 0) {
         if (errno == ENOENT) {
@@ -915,49 +922,223 @@ static void plan_mcp(const struct harness *h, const char *vade, struct install_p
     buf_free(&note);
 }
 
-int install_plan_open(const struct harness *h, const char *vade, struct install_plan *plan,
-                      struct buf *err)
+/* Merging an MCP server ------------------------------------------------------ */
+
+/* ?1 with vade's entry at ?2 running this vade, ?4. ?3 is the entry's type, or NULL for none. */
+static const char server_set_sql[] =
+    "SELECT json_set(?1, ?2, CASE WHEN ?3 IS NULL"
+    " THEN json_object('command', ?4, 'args', json_array('mcp'))"
+    " ELSE json_object('type', ?3, 'command', ?4, 'args', json_array('mcp')) END)";
+
+/* vade's entry at ?2 in ?1: its type, its command's type and value, and its first argument. */
+static const char server_sql[] =
+    "SELECT json_type(?1, ?2), json_type(?1, ?2 || '.command'), json_extract(?1, ?2 || '.command'),"
+    " json_extract(?1, ?2 || '.args[0]')";
+
+#define SERVER_PATH "$.mcpServers.vade"
+
+int install_merges_mcp(const struct harness *h)
 {
-    struct buf home = BUF_INIT, path = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
-    sqlite3 *db = NULL;
+    return !h->skill_file && !h->binary && h->mcp_file && h->mcp_json_path;
+}
+
+int install_mcp_path(const struct harness *h, struct buf *out, struct buf *err)
+{
+    struct buf home = BUF_INIT;
+    int rc = harness_mcp_home(h, &home);
+    if (rc == 0) {
+        buf_printf(out, "%s/%s", home.ptr, h->mcp_file);
+    } else {
+        harness_home_unset(h, err);
+        buf_printf(err, ", so %s's %s cannot be found", h->label, h->mcp_file);
+    }
+    buf_free(&home);
+    return rc;
+}
+
+void install_server_free(struct install_server *s)
+{
+    free(s->program);
+    free(s->resolved);
+    memset(s, 0, sizeof *s);
+}
+
+int install_server_read(sqlite3 *db, const struct harness *h, const char *text, const char *vade,
+                        struct install_server *s, struct buf *why)
+{
+    const char *at = h->mcp_json_path;
+    struct buf servers = BUF_INIT;
+    sqlite3_stmt *st = NULL;
+    memset(s, 0, sizeof *s);
+    s->runs = INSTALL_RUNS_MISSING;
+    buf_put(&servers, at, (size_t)(strrchr(at, '.') - at));
+    int rc = json_shape(db, text, servers.ptr, why);
+    buf_free(&servers);
+    if (rc != 0)
+        return rc;
+    rc = -1;
+    if (sqlite3_prepare_v2(db, server_sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, text, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, at, -1, SQLITE_STATIC);
+        rc = sqlite3_step(st) == SQLITE_ROW ? 0 : -1;
+    }
+    if (rc != 0) {
+        buf_printf(why, "sqlite: %s", sqlite3_errmsg(db));
+    } else {
+        s->found = col(st, 0) != NULL;
+        s->serves = col(st, 3) && strcmp(col(st, 3), "mcp") == 0;
+        if (col(st, 1) && strcmp(col(st, 1), "text") == 0) {
+            struct buf path = BUF_INIT;
+            const char *cmd = col(st, 2);
+
+            /* An agent may expand a variable or ~ in the command, as a shell would. */
+            s->program = xstrdup(cmd);
+            s->runs = program_runs(cmd, strchr(cmd, '$') || cmd[0] == '~', vade, &path);
+            s->resolved = buf_detach(&path);
+        }
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+/* doc with vade's entry at path set to run this vade, laid out. type is its type, or NULL. */
+static int server_set(sqlite3 *db, const char *doc, const char *path, const char *type,
+                      const char *vade, struct buf *out, struct buf *err)
+{
+    sqlite3_stmt *st = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(db, server_set_sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, doc, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, type, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 4, vade, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW && col(st, 0)) {
+            json_layout(col(st, 0), out);
+            rc = 0;
+        }
+    }
+    if (rc != 0)
+        buf_printf(err, "sqlite: %s", sqlite3_errmsg(db));
+    sqlite3_finalize(st);
+    return rc;
+}
+
+/*
+ * Keep an entry that runs this vade's mcp, or one whose program only the agent
+ * can resolve. Any other entry called vade is replaced, and the rest of the file stays.
+ */
+static int plan_server(sqlite3 *db, const struct harness *h, const char *vade,
+                       struct install_plan *plan, struct buf *err)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT, why = BUF_INIT, doc = BUF_INIT;
+    const struct install_server *sv = &plan->server;
+    int rc = install_mcp_path(h, &path, err), have = 0;
+    if (rc == 0) {
+        have = read_file(path.ptr, FILE_MAX, &text) == 0;
+        if (!have && errno != ENOENT) {
+            buf_printf(err, "%s: %s", path.ptr, strerror(errno));
+            rc = -1;
+        } else if (install_server_read(db, h, have ? text.ptr : "{}", vade, &plan->server, &why) !=
+                   0) {
+            buf_printf(err, "%s %s, so setup leaves it alone", path.ptr, why.ptr);
+            rc = -1;
+        }
+    }
+    if (rc == 0) {
+        int keep =
+            (sv->runs == INSTALL_RUNS_THIS || sv->runs == INSTALL_RUNS_UNKNOWN) && sv->serves;
+        plan->mcp_step = !sv->found ? INSTALL_ADD : keep ? INSTALL_KEEP : INSTALL_UPDATE;
+        if (plan->mcp_step != INSTALL_KEEP)
+            rc = server_set(db, have ? text.ptr : "{}", h->mcp_json_path, h->mcp_type, vade, &doc,
+                            err);
+    }
+    if (rc == 0) {
+        plan->mcp_text = doc.len ? buf_detach(&doc) : NULL;
+        plan->mcp_old = have ? buf_detach(&text) : NULL;
+        plan->mcp_path = buf_detach(&path);
+    }
+    buf_free(&path);
+    buf_free(&text);
+    buf_free(&why);
+    buf_free(&doc);
+    return rc;
+}
+
+/* Plan the hooks file of h, and remember what it holds. */
+static int plan_hooks_file(sqlite3 *db, const struct harness *h, const char *vade,
+                           struct install_plan *plan, struct buf *err)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
     int rc = -1, have = 0;
-    memset(plan, 0, sizeof *plan);
-    if (harness_home(h, &home) != 0) {
-        buf_printf(err, "neither %s nor HOME is set, so %s's settings cannot be found", h->home_env,
-                   h->label);
+    if (harness_home(h, &path) != 0) {
+        harness_home_unset(h, err);
+        buf_printf(err, ", so %s's settings cannot be found", h->label);
         goto done;
     }
-    buf_printf(&path, "%s/%s", home.ptr, h->hooks_file);
+    buf_printf(&path, "/%s", h->hooks_file);
     have = read_file(path.ptr, FILE_MAX, &text) == 0;
     if (!have && errno != ENOENT) {
         buf_printf(err, "%s: %s", path.ptr, strerror(errno));
-        goto done;
-    }
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        buf_puts(err, "cannot open SQLite to read JSON");
         goto done;
     }
     if (install_plan_hooks(db, h, have ? buf_str(&text) : NULL, vade, plan, &e) != 0) {
         buf_printf(err, "%s %s, so setup leaves it alone", path.ptr, e.ptr);
         goto done;
     }
-    plan->vade = xstrdup(vade);
-    plan->path = xstrdup(path.ptr);
-    plan->old = have ? xstrdup(buf_str(&text)) : NULL;
+    plan->path = buf_detach(&path);
+    plan->old = have ? buf_detach(&text) : NULL;
     rc = 0;
-    if (h->skill_file)
-        rc = plan_skill(h, home.ptr, vade, plan, err);
-    else
-        plan_mcp(h, vade, plan);
-    if (rc != 0)
-        install_plan_free(plan);
 done:
-    sqlite3_close(db);
-    buf_free(&home);
     buf_free(&path);
     buf_free(&text);
     buf_free(&e);
     return rc;
+}
+
+int install_plan_open(const struct harness *h, const char *vade, struct install_plan *plan,
+                      struct buf *err)
+{
+    sqlite3 *db = NULL;
+    int rc = -1;
+    memset(plan, 0, sizeof *plan);
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK)
+        buf_puts(err, "cannot open SQLite to read JSON");
+    else
+        rc = harness_captures(h) ? plan_hooks_file(db, h, vade, plan, err) : 0;
+    if (rc == 0) {
+        plan->h = h;
+        plan->vade = xstrdup(vade);
+        if (h->skill_file)
+            rc = plan_skill(h, vade, plan, err);
+        else if (h->binary)
+            plan_mcp(h, vade, plan);
+        else
+            rc = plan_server(db, h, vade, plan, err);
+    }
+    if (rc != 0)
+        install_plan_free(plan);
+    sqlite3_close(db);
+    return rc;
+}
+
+static void show_server(const struct install_plan *plan, struct term *out)
+{
+    const struct install_server *sv = &plan->server;
+    const char *path = plan->mcp_path;
+    if (plan->mcp_step == INSTALL_ADD)
+        term_status(out, TONE_GOOD, STATUS_WORD, "add", "MCP server vade, in %s", path);
+    else if (plan->mcp_step == INSTALL_UPDATE && !sv->program)
+        term_status(out, TONE_GOOD, STATUS_WORD, "update",
+                    "MCP server vade in %s, which names no command", path);
+    else if (plan->mcp_step == INSTALL_UPDATE && sv->runs == INSTALL_RUNS_THIS)
+        term_status(out, TONE_GOOD, STATUS_WORD, "update",
+                    "MCP server vade in %s, whose arguments do not start with mcp", path);
+    else if (plan->mcp_step == INSTALL_UPDATE)
+        term_status(out, TONE_GOOD, STATUS_WORD, "update",
+                    "MCP server vade in %s, from %s to this vade", path, sv->resolved);
+    else if (plan->mcp_step == INSTALL_KEEP)
+        term_status(out, TONE_PLAIN, STATUS_WORD, "keep", "MCP server vade in %s, which runs %s",
+                    path, sv->program);
 }
 
 void install_plan_show(const struct install_plan *plan, struct term *out, struct term *err)
@@ -991,6 +1172,7 @@ void install_plan_show(const struct install_plan *plan, struct term *out, struct
         term_status(out, TONE_PLAIN, STATUS_WORD, "run", "%s", plan->remove);
     if (plan->binary)
         term_status(out, TONE_PLAIN, STATUS_WORD, "run", "%s", plan->add);
+    show_server(plan, out);
 }
 
 void install_plan_ask(const struct install_plan *plan, struct buf *out)
@@ -1001,6 +1183,8 @@ void install_plan_ask(const struct install_plan *plan, struct buf *out)
         buf_printf(out, "%s %s", out->len ? " and" : "Write", plan->skill_path);
     if (plan->binary)
         buf_printf(out, "%s %s", out->len ? " and run" : "Run", plan->h->binary);
+    if (plan->mcp_text)
+        buf_printf(out, "%s %s", out->len ? " and" : "Write", plan->mcp_path);
     if (out->len)
         buf_putc(out, '?');
 }
@@ -1055,27 +1239,35 @@ static int write_text(const char *path, int exists, const char *keep, const char
     return rc;
 }
 
-int install_write(const struct install_plan *plan, struct term *out, struct term *err)
+/*
+ * Write text to path, unless the file no longer holds old, the text setup read
+ * from it; the program may have written it while the user read the plan. A shared
+ * file keeps old beside it.
+ */
+static int write_planned(const struct install_plan *plan, const char *path, const char *old,
+                         const char *text, int shared, struct term *out, struct term *err)
 {
-    if (!plan->text)
-        return 0;
-
-    /* The program may have written the file while the user read the plan. */
     struct buf now = BUF_INIT;
-    int have = read_file(plan->path, FILE_MAX, &now) == 0;
+    int have = read_file(path, FILE_MAX, &now) == 0;
     int gone = !have && errno == ENOENT;
-    int same = plan->old ? have && strcmp(now.ptr, plan->old) == 0 : gone;
+    int same = old ? have && strcmp(now.ptr, old) == 0 : gone;
     buf_free(&now);
     if (!same) {
         term_say(
             err,
             "%s changed since setup read it, so setup leaves it alone; run 'vade setup %s' again",
-            plan->path, plan->h->name);
+            path, plan->h->name);
         return -1;
     }
-    return write_text(plan->path, plan->old != NULL,
-                      plan->h->install == HARNESS_MERGE_JSON ? plan->old : NULL, plan->text, out,
-                      err);
+    return write_text(path, old != NULL, shared ? old : NULL, text, out, err);
+}
+
+int install_write(const struct install_plan *plan, struct term *out, struct term *err)
+{
+    if (!plan->text)
+        return 0;
+    return write_planned(plan, plan->path, plan->old, plan->text,
+                         plan->h->install == HARNESS_MERGE_JSON, out, err);
 }
 
 /* The argv of a row's mcp command. */
@@ -1150,6 +1342,10 @@ int install_register(const struct install_plan *plan, struct term *out, struct t
 {
     if (plan->binary)
         return register_mcp(plan, out, err);
+    if (plan->mcp_path)
+        return plan->mcp_text
+                   ? write_planned(plan, plan->mcp_path, plan->mcp_old, plan->mcp_text, 1, out, err)
+                   : 0;
     if (!plan->skill_text)
         return 0;
     return write_text(plan->skill_path, plan->skill_step == INSTALL_UPDATE, NULL, plan->skill_text,
@@ -1181,8 +1377,8 @@ int install_mcp_status(sqlite3 *db, const struct harness *h, enum install_mcp_st
     sqlite3_stmt *st = NULL;
     int rc = -1;
     if (harness_mcp_home(h, &home) != 0) {
-        buf_printf(err, "neither %s nor HOME is set, so %s's %s cannot be found", h->home_env,
-                   h->label, h->mcp_file);
+        harness_home_unset(h, err);
+        buf_printf(err, ", so %s's %s cannot be found", h->label, h->mcp_file);
         goto done;
     }
     buf_printf(&path, "%s/%s", home.ptr, h->mcp_file);
@@ -1302,10 +1498,62 @@ static void steps_owned(const struct harness *h, const char *plugin, const char 
     steps_explain(h, out);
 }
 
+static void steps_reader(const struct harness *h, const char *server, const char *quoted,
+                         struct buf *out)
+{
+    buf_printf(out,
+               "vade setup %s adds this server itself. To add it by hand, put it next to\n"
+               "any servers already in ~/%s/%s:\n\n%s\n",
+               h->name, h->home, h->mcp_file, server);
+    buf_printf(out,
+               "A terminal can cut long lines as you copy them. To merge from a file instead:\n\n"
+               "  %s setup %s --json > vade-mcp.json\n\n",
+               quoted, h->name);
+    if (h->mcp_restart)
+        buf_printf(out, "%s reads its servers only as it starts, so quit and reopen it.\n",
+                   h->label);
+    buf_printf(out,
+               "Then check that %s runs this vade:\n\n"
+               "  %s doctor\n\n"
+               "This lets %s read the knowledge base. vade has no hooks for it yet,\n"
+               "so it captures none of the commands %s runs.\n",
+               h->label, quoted, h->label, h->label);
+}
+
+/* The steps for an MCP client with no row. */
+static void steps_any(const char *server, struct buf *out)
+{
+    buf_printf(out,
+               "To let an MCP client vade has no row for read the knowledge base, add this\n"
+               "server to its configuration, next to any servers already there:\n\n%s\n"
+               "Most clients keep their servers under mcpServers. Check the client's docs for\n"
+               "its file and key.\n\n"
+               "vade mcp serves the global base, and the project base of the directory the\n"
+               "client starts it in. For a client that starts servers elsewhere, name the\n"
+               "project:\n\n"
+               "  \"args\": [\"mcp\", \"--project\", \"/path/to/project\"]\n\n"
+               "vade setup <agent> sets these agents up itself:",
+               server);
+    for (size_t k = 0; harness_at(k); k++)
+        buf_printf(out, "%s %s", k ? "," : "", harness_at(k)->name);
+    buf_puts(out, ".\n");
+}
+
 int install_steps(const struct harness *h, const char *vade, struct buf *out, struct buf *err)
 {
     struct install_plan plan;
-    struct buf quoted = BUF_INIT;
+    struct buf quoted = BUF_INIT, json = BUF_INIT;
+    if (!h || !harness_captures(h)) {
+        int rc = install_json(h, vade, &json, err);
+        shell_quote(vade, &quoted);
+        if (rc == 0 && h)
+            steps_reader(h, json.ptr, quoted.ptr, out);
+        else if (rc == 0)
+            steps_any(json.ptr, out);
+        buf_free(&quoted);
+        buf_free(&json);
+        return rc;
+    }
     sqlite3 *db = NULL;
     if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
         buf_puts(err, "cannot open SQLite to read JSON");
@@ -1326,9 +1574,9 @@ int install_steps(const struct harness *h, const char *vade, struct buf *out, st
     return 0;
 }
 
-int install_hooks_json(const struct harness *h, const char *vade, struct buf *out, struct buf *err)
+int install_json(const struct harness *h, const char *vade, struct buf *out, struct buf *err)
 {
-    if (h->install != HARNESS_MERGE_JSON) {
+    if (h && harness_captures(h) && h->install != HARNESS_MERGE_JSON) {
         buf_printf(err,
                    "%s keeps vade's hooks in a file of their own, so there is no JSON to merge",
                    h->label);
@@ -1341,11 +1589,15 @@ int install_hooks_json(const struct harness *h, const char *vade, struct buf *ou
         sqlite3_close(db);
         return -1;
     }
-    int rc = install_plan_hooks(db, h, NULL, vade, &plan, err);
+    int rc;
+    if (!h)
+        rc = server_set(db, "{}", SERVER_PATH, NULL, vade, out, err);
+    else if (!harness_captures(h))
+        rc = server_set(db, "{}", h->mcp_json_path, h->mcp_type, vade, out, err);
+    else if ((rc = install_plan_hooks(db, h, NULL, vade, &plan, err)) == 0) {
+        buf_puts(out, plan.text);
+        install_plan_free(&plan);
+    }
     sqlite3_close(db);
-    if (rc != 0)
-        return rc;
-    buf_puts(out, plan.text);
-    install_plan_free(&plan);
-    return 0;
+    return rc;
 }

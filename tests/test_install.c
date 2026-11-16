@@ -51,7 +51,7 @@ static void test_steps(void)
     CHECK(strstr(out.ptr, "  '/opt/it'\\''s/vade' doctor\n") != NULL);
 
     /* --json prints the same block and nothing else. */
-    CHECK_INT(install_hooks_json(claude, "/opt/it's/vade", &json_only, &err), 0);
+    CHECK_INT(install_json(claude, "/opt/it's/vade", &json_only, &err), 0);
     CHECK(strncmp(json_only.ptr, "{\n  \"hooks\": {\n", 15) == 0);
     CHECK(strstr(out.ptr, json_only.ptr) != NULL);
     buf_free(&json_only);
@@ -223,7 +223,7 @@ static void test_merge(void)
     /* A file of its own holds exactly what --json prints. */
     struct install_plan plan;
     CHECK_INT(install_plan_hooks(db, claude, NULL, vade.ptr, &plan, &err), 0);
-    CHECK_INT(install_hooks_json(claude, vade.ptr, &json, &err), 0);
+    CHECK_INT(install_json(claude, vade.ptr, &json, &err), 0);
     CHECK_STR(plan.text, json.ptr);
     CHECK_STR(plan.runs[0], NULL);
     install_plan_free(&plan);
@@ -481,7 +481,7 @@ static void test_plan_open(void)
     CHECK(strstr(steps.ptr, "Set resume = false in config.toml to skip the pi run.") != NULL);
     buf_reset(&err);
     buf_reset(&steps);
-    CHECK_INT(install_hooks_json(harness_named("pi"), "/opt/my vade", &steps, &err), -1);
+    CHECK_INT(install_json(harness_named("pi"), "/opt/my vade", &steps, &err), -1);
     CHECK_STR(err.ptr,
               "pi keeps vade's hooks in a file of their own, so there is no JSON to merge");
     buf_reset(&err);
@@ -551,7 +551,7 @@ static void test_plan_open(void)
     CHECK(strstr(steps.ptr, "dispose hook drafts entries for what it left undocumented") != NULL);
     buf_reset(&err);
     buf_reset(&steps);
-    CHECK_INT(install_hooks_json(opencode, "/opt/my vade", &steps, &err), -1);
+    CHECK_INT(install_json(opencode, "/opt/my vade", &steps, &err), -1);
     CHECK_STR(err.ptr,
               "OpenCode keeps vade's hooks in a file of their own, so there is no JSON to merge");
 
@@ -674,6 +674,219 @@ static void test_mcp_status_claude_home(void)
     test_home_end();
 }
 
+/* What install_plan_show says of a plan. */
+static char *shown(const struct install_plan *plan)
+{
+    FILE *f = test_tmpfile();
+    struct term t;
+    struct buf b = BUF_INIT;
+    term_open(&t, f);
+    install_plan_show(plan, &t, &t);
+    rewind(f);
+    read_all(f, 1u << 16, &b);
+    fclose(f);
+    return buf_detach(&b);
+}
+
+#define SERVERS(entry) "{\"mcpServers\": {\"other\": {}, \"vade\": " entry "}, \"x\": 1}"
+
+/* vade's server in a reader's MCP file, and what setup plans for it. */
+static void test_server_plan(void)
+{
+    static const struct {
+        const char *text; /* the file, with @VADE@ for this vade; NULL for none */
+        enum install_step step;
+        const char *show; /* the plan, with @PATH@ for the file */
+        const char *err;  /* why setup refuses, after the file's path */
+    } cases[] = {
+        {NULL, INSTALL_ADD, "add     MCP server vade, in @PATH@\n", NULL},
+        {"{\"mcpServers\": {\"other\": {}}, \"x\": 1}", INSTALL_ADD,
+         "add     MCP server vade, in @PATH@\n", NULL},
+        {SERVERS("{\"command\": \"@VADE@\", \"args\": [\"mcp\", \"--project\", \"/p\"]}"),
+         INSTALL_KEEP, "keep    MCP server vade in @PATH@, which runs @VADE@\n", NULL},
+        {SERVERS("{\"command\": \"${userHome}/bin/vade\", \"args\": [\"mcp\"]}"), INSTALL_KEEP,
+         "keep    MCP server vade in @PATH@, which runs ${userHome}/bin/vade\n", NULL},
+        {SERVERS("{\"command\": \"/gone/vade\", \"args\": [\"mcp\"]}"), INSTALL_UPDATE,
+         "update  MCP server vade in @PATH@, from /gone/vade to this vade\n", NULL},
+        {SERVERS("{\"command\": \"@VADE@\", \"args\": [\"serve\"]}"), INSTALL_UPDATE,
+         "update  MCP server vade in @PATH@, whose arguments do not start with mcp\n", NULL},
+        {SERVERS("\"vade\""), INSTALL_UPDATE,
+         "update  MCP server vade in @PATH@, which names no command\n", NULL},
+        {"[]", INSTALL_NONE, NULL, " holds JSON but not an object, so setup leaves it alone"},
+        {"{\"mcpServers\": []}", INSTALL_NONE, NULL,
+         " has a mcpServers key that is not an object, so setup leaves it alone"},
+        {"{\"mcpServers\": {},}", INSTALL_NONE, NULL,
+         " is not valid JSON, which allows no comments or trailing commas, so setup leaves it"},
+        {"{\"mcpServers\": {}, \"x\" 1}", INSTALL_NONE, NULL,
+         " is not valid JSON at line 1, column 24, so setup leaves it alone"},
+    };
+    const char *home = test_home_begin();
+    const struct harness *cursor = harness_named("cursor");
+    struct buf vade = BUF_INIT, path = BUF_INIT;
+    const char *file = test_file("bin/vade", "#!/bin/sh\n");
+    chmod(file, 0755);
+    self_path(file, &vade);
+    buf_printf(&path, "%s/home/.cursor/mcp.json", home);
+
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct buf text = BUF_INIT, want = BUF_INIT, both = BUF_INIT, err = BUF_INIT,
+                   ask = BUF_INIT;
+        struct install_plan plan;
+        unlink(path.ptr);
+        if (cases[k].text) {
+            buf_replace(cases[k].text, "@VADE@", vade.ptr, &text);
+            test_file("home/.cursor/mcp.json", text.ptr);
+        }
+        int rc = install_plan_open(cursor, vade.ptr, &plan, &err);
+        if (cases[k].err) {
+            CHECK_INT(rc, -1);
+            buf_printf(&want, "%s%s", path.ptr, cases[k].err);
+            CHECK(strncmp(err.ptr, want.ptr, want.len) == 0);
+        } else {
+            CHECK_INT(rc, 0);
+            CHECK_INT(plan.mcp_step, cases[k].step);
+            CHECK(!plan.path && !plan.binary && !plan.skill_path);
+            CHECK_STR(plan.mcp_path, path.ptr);
+            buf_replace(cases[k].show, "@PATH@", path.ptr, &both);
+            buf_replace(both.ptr, "@VADE@", vade.ptr, &want);
+            char *got = shown(&plan);
+            CHECK_STR(got, want.ptr);
+            free(got);
+
+            /* A change keeps the rest of the file, and asks first; a kept server asks nothing. */
+            install_plan_ask(&plan, &ask);
+            if (cases[k].step == INSTALL_KEEP) {
+                CHECK(plan.mcp_text == NULL);
+                CHECK_STR(buf_str(&ask), "");
+            } else {
+                buf_reset(&want);
+                buf_printf(&want, "      \"type\": \"stdio\",\n      \"command\": \"%s\",\n",
+                           vade.ptr);
+                CHECK(plan.mcp_text && strstr(plan.mcp_text, want.ptr) != NULL);
+                CHECK(!cases[k].text || strstr(plan.mcp_text, "\"other\": {},\n") != NULL);
+                CHECK(!cases[k].text || strstr(plan.mcp_text, "\"x\": 1\n") != NULL);
+                CHECK(strstr(plan.mcp_text, "serve") == NULL);
+                buf_reset(&want);
+                buf_printf(&want, "Write %s?", path.ptr);
+                CHECK_STR(ask.ptr, want.ptr);
+            }
+            install_plan_free(&plan);
+        }
+        buf_free(&text);
+        buf_free(&want);
+        buf_free(&both);
+        buf_free(&err);
+        buf_free(&ask);
+    }
+
+    /* A file that cannot be read stays as it is. */
+    struct install_plan plan;
+    struct buf err = BUF_INIT;
+    unlink(path.ptr);
+    mkdir(path.ptr, 0700);
+    CHECK_INT(install_plan_open(cursor, vade.ptr, &plan, &err), -1);
+    CHECK(strncmp(err.ptr, path.ptr, path.len) == 0 && strstr(err.ptr, ": ") != NULL);
+    rmdir(path.ptr);
+    buf_reset(&err);
+
+    /* No HOME, no file to find. */
+    char *saved = xstrdup(getenv("HOME"));
+    unsetenv("HOME");
+    CHECK_INT(install_plan_open(cursor, vade.ptr, &plan, &err), -1);
+    CHECK_STR(err.ptr, "HOME is not set, so Cursor's mcp.json cannot be found");
+    buf_reset(&err);
+    CHECK_INT(install_plan_open(harness_named("codex"), vade.ptr, &plan, &err), 0);
+    install_plan_free(&plan);
+    unsetenv("CODEX_HOME");
+    CHECK_INT(install_plan_open(harness_named("codex"), vade.ptr, &plan, &err), -1);
+    CHECK_STR(err.ptr, "neither CODEX_HOME nor HOME is set, so Codex's settings cannot be found");
+    setenv("HOME", saved, 1);
+    free(saved);
+
+    buf_free(&vade);
+    buf_free(&path);
+    buf_free(&err);
+    test_home_end();
+}
+
+/* Setup writes a reader's file only as it read it, and keeps the old one beside it. */
+static void test_server_register(void)
+{
+    const char *home = test_home_begin();
+    const struct harness *cursor = harness_named("cursor");
+    struct buf path = BUF_INIT, err = BUF_INIT, said = BUF_INIT;
+    struct install_plan plan;
+    struct term t;
+    FILE *f = test_tmpfile();
+    term_open(&t, f);
+    buf_printf(&path, "%s/home/.cursor/mcp.json", home);
+
+    test_file("home/.cursor/mcp.json", "{}");
+    CHECK_INT(install_plan_open(cursor, "/opt/vade", &plan, &err), 0);
+    test_file("home/.cursor/mcp.json", "{\"theme\": 1}");
+    CHECK_INT(install_register(&plan, &t, &t), -1);
+    install_plan_free(&plan);
+
+    CHECK_INT(install_plan_open(cursor, "/opt/vade", &plan, &err), 0);
+    CHECK_INT(install_write(&plan, &t, &t), 0);
+    CHECK_INT(install_register(&plan, &t, &t), 0);
+    install_plan_free(&plan);
+    char *got = test_slurp("home/.cursor/mcp.json.vade-backup");
+    CHECK_STR(got, "{\"theme\": 1}");
+    free(got);
+
+    /* A kept server writes nothing. */
+    CHECK_INT(install_plan_open(cursor, "/opt/vade", &plan, &err), 0);
+    CHECK_INT(install_register(&plan, &t, &t), 0);
+    install_plan_free(&plan);
+
+    rewind(f);
+    read_all(f, 1u << 16, &said);
+    fclose(f);
+    CHECK(strstr(said.ptr, "/mcp.json changed since setup read it, so setup leaves it alone; run "
+                           "'vade setup cursor' again\n") != NULL);
+    CHECK(strstr(said.ptr, "/mcp.json, keeping the old file as ") != NULL);
+    buf_free(&path);
+    buf_free(&err);
+    buf_free(&said);
+    test_home_end();
+}
+
+/* The server alone, and the steps by hand, for a reader and for a client with no row. */
+static void test_server_steps(void)
+{
+    test_home_begin();
+    struct buf out = BUF_INIT, err = BUF_INIT;
+    CHECK_INT(install_json(NULL, "/opt/it's/vade", &out, &err), 0);
+    CHECK_STR(out.ptr, "{\n  \"mcpServers\": {\n    \"vade\": {\n      \"command\": "
+                       "\"/opt/it's/vade\",\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n"
+                       "  }\n}\n");
+    buf_reset(&out);
+    CHECK_INT(install_json(harness_named("claude-desktop"), "/opt/vade", &out, &err), 0);
+    CHECK(strstr(out.ptr, "\"type\"") == NULL);
+    buf_reset(&out);
+
+    CHECK_INT(install_steps(NULL, "/opt/vade", &out, &err), 0);
+    CHECK(strstr(out.ptr, "To let an MCP client vade has no row for read the knowledge base") !=
+          NULL);
+    CHECK(strstr(out.ptr, "      \"command\": \"/opt/vade\",\n") != NULL);
+    CHECK(strstr(out.ptr, "  \"args\": [\"mcp\", \"--project\", \"/path/to/project\"]\n") != NULL);
+    buf_reset(&out);
+
+    CHECK_INT(install_steps(harness_named("cursor"), "/opt/my vade", &out, &err), 0);
+    CHECK(strstr(out.ptr, "vade setup cursor adds this server itself. To add it by hand, put it "
+                          "next to\nany servers already in ~/.cursor/mcp.json:\n") != NULL);
+    CHECK(strstr(out.ptr, "\"type\": \"stdio\"") != NULL);
+    CHECK(strstr(out.ptr, "  '/opt/my vade' setup cursor --json > vade-mcp.json\n") != NULL);
+    CHECK(strstr(out.ptr, "quit and reopen") == NULL);
+    CHECK(strstr(out.ptr, "  '/opt/my vade' doctor\n") != NULL);
+    CHECK(strstr(out.ptr, "This lets Cursor read the knowledge base. vade has no hooks for it "
+                          "yet,\nso it captures none of the commands Cursor runs.\n") != NULL);
+    buf_free(&out);
+    buf_free(&err);
+    test_home_end();
+}
+
 void suite_install(void)
 {
     RUN(test_shell_init);
@@ -685,4 +898,7 @@ void suite_install(void)
     RUN(test_plan_open);
     RUN(test_mcp_status);
     RUN(test_mcp_status_claude_home);
+    RUN(test_server_plan);
+    RUN(test_server_register);
+    RUN(test_server_steps);
 }

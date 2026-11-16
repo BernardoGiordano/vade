@@ -17,6 +17,9 @@
  *   HARNESS_OWN_FILE    vade writes a plugin into a file of its own
  *   binary              the harness's own command registers vade's MCP server
  *   skill               vade writes a skill that tells the harness to call vade
+ *   mcp_file            vade's MCP server joins a JSON file the agent shares with others
+ *
+ * A reader row has no hooks, so setup only merges its MCP server.
  */
 
 struct harness;
@@ -67,9 +70,35 @@ int install_read(sqlite3 *db, const struct harness *h, const char *text, const c
                  struct install_hooks *hs, struct buf *why);
 void install_hooks_free(struct install_hooks *hs);
 
+/* Reading a merged MCP server ---------------------------------------------- */
+
+/* Whether row h reads through vade's entry, which setup merges into its MCP file. */
+int install_merges_mcp(const struct harness *h);
+
+/* The path of h's MCP file. Returns -1 with err set when its home is unknown. */
+int install_mcp_path(const struct harness *h, struct buf *out, struct buf *err);
+
+/* vade's entry in an MCP file. */
+struct install_server {
+    int found;     /* the file holds an entry at the row's path */
+    int serves;    /* its args start with mcp */
+    char *program; /* its command as written; NULL when it names none */
+    char *resolved;
+    enum install_runs runs;
+};
+
+/*
+ * vade's entry in text, the MCP file of row h, compared with this vade at path
+ * vade. Returns 0; 1 when the text is not JSON; 2 when its shape keeps the agent
+ * from reading its servers; or -1 when SQLite fails. why says how.
+ */
+int install_server_read(sqlite3 *db, const struct harness *h, const char *text, const char *vade,
+                        struct install_server *s, struct buf *why);
+void install_server_free(struct install_server *s);
+
 /* Setting a harness up ----------------------------------------------------- */
 
-/* What setup does to the vade hook on one event, or to a skill. */
+/* What setup does to the vade hook on one event, to a skill, or to a merged MCP server. */
 enum install_step { INSTALL_NONE, INSTALL_KEEP, INSTALL_ADD, INSTALL_UPDATE };
 
 struct install_plan {
@@ -90,6 +119,12 @@ struct install_plan {
     char *binary;       /* the program that registers the server; NULL for a skill */
     char *remove, *add; /* the commands it runs, as a person would type them; remove may be NULL */
     char *note;         /* a warning that does not stop setup */
+
+    enum install_step mcp_step;
+    struct install_server server; /* vade's entry as setup found it */
+    char *mcp_path;               /* the MCP file setup merges into; NULL for other read paths */
+    char *mcp_old;                /* what it holds now; NULL when there is none */
+    char *mcp_text;               /* the file as setup leaves it; NULL when nothing changes */
 };
 
 /*
@@ -102,7 +137,8 @@ struct install_plan {
 int install_plan_hooks(sqlite3 *db, const struct harness *h, const char *current, const char *vade,
                        struct install_plan *plan, struct buf *err);
 
-/* Plan all of setup for h, from its files and config. Returns -1 with err set. */
+/* Plan all of setup for h, from its files and config. A reader's plan has only its MCP
+   server. Returns -1 with err set. */
 int install_plan_open(const struct harness *h, const char *vade, struct install_plan *plan,
                       struct buf *err);
 void install_plan_free(struct install_plan *plan);
@@ -116,7 +152,7 @@ void install_plan_ask(const struct install_plan *plan, struct buf *out);
 /* Write the hooks file when the plan changes it. */
 int install_write(const struct install_plan *plan, struct term *out, struct term *err);
 
-/* Set up the harness's read path: run its MCP commands, or write its skill. */
+/* Set up the harness's read path: run its MCP commands, write its skill, or merge its server. */
 int install_register(const struct install_plan *plan, struct term *out, struct term *err);
 
 enum install_mcp_status { INSTALL_MCP_REGISTERED, INSTALL_MCP_MISSING };
@@ -130,11 +166,14 @@ enum install_mcp_status { INSTALL_MCP_REGISTERED, INSTALL_MCP_MISSING };
 int install_mcp_status(sqlite3 *db, const struct harness *h, enum install_mcp_status *status,
                        struct buf *err);
 
-/* How to set h up by hand, for the vade at path vade. */
+/* How to set h up by hand, for the vade at path vade. NULL for an MCP client with no row. */
 int install_steps(const struct harness *h, const char *vade, struct buf *out, struct buf *err);
 
-/* The hooks alone, as a settings object to save to a file. Returns -1 for a row with no JSON. */
-int install_hooks_json(const struct harness *h, const char *vade, struct buf *out, struct buf *err);
+/*
+ * What setup merges, alone, as an object to save to a file: the hooks, or a reader's
+ * MCP server. NULL for the server under mcpServers. Returns -1 for a row with no JSON.
+ */
+int install_json(const struct harness *h, const char *vade, struct buf *out, struct buf *err);
 
 /* Text a row points at. @VADE@ stands for vade's path. */
 extern const char install_pi_extension[];

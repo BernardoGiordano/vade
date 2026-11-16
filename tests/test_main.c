@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -15,7 +16,7 @@ int test_failures;
 
 static int tests_run, tests_failed;
 static const char *current, *filter;
-static char home[1024], saved_cwd[1024];
+static char home[1024], saved_cwd[1024], saved_home[1024];
 
 void test_fail(const char *file, int line, const char *fmt, ...)
 {
@@ -72,6 +73,16 @@ const char *test_home_begin(void)
     char opencode[1100];
     snprintf(opencode, sizeof opencode, "%s/opencode", home);
     setenv("OPENCODE_CONFIG_DIR", opencode, 1);
+
+    /* Nor a real reader, whose home only HOME moves. HOME/.vade must not be the test's project. */
+    char user[1100];
+    snprintf(user, sizeof user, "%s/home", home);
+    snprintf(saved_home, sizeof saved_home, "%s", getenv("HOME") ? getenv("HOME") : "");
+    if (mkdir(user, 0700) != 0) {
+        perror("mkdir");
+        exit(2);
+    }
+    setenv("HOME", user, 1);
     if (!getcwd(saved_cwd, sizeof saved_cwd) || chdir(home) != 0) {
         perror("chdir");
         exit(2);
@@ -125,6 +136,7 @@ void test_home_end(void)
     unsetenv("PI_CODING_AGENT_DIR");
     unsetenv("OPENCODE_CONFIG_DIR");
     unsetenv("CLAUDE_CONFIG_DIR");
+    setenv("HOME", saved_home, 1);
 }
 
 const char *test_file(const char *rel, const char *text)

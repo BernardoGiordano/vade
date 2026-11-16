@@ -21,6 +21,11 @@ OPENCODE_CONFIG_DIR=$VADE_HOME/no-opencode
 export CODEX_HOME PI_CODING_AGENT_DIR OPENCODE_CONFIG_DIR
 unset XDG_CONFIG_HOME
 
+# Nor a real reader, such as Cursor, whose home only HOME moves.
+HOME=$VADE_HOME/home
+mkdir -p "$HOME"
+export HOME
+
 # git must not read the developer's configuration, and needs an identity to commit.
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 GIT_AUTHOR_NAME='vade test' GIT_AUTHOR_EMAIL=test@vade.invalid
@@ -535,6 +540,17 @@ expect_has "$out" "runs this vade on PostToolUse, PostToolUseFailure, SessionEnd
 expect_has "$(cat "$SET/.claude/settings.json")" '"command": "true"' "setup keeps other hooks"
 expect_has "$(cat "$SET/claude.log")" "mcp add --scope user vade -- " \
     "setup registers the MCP server"
+
+# vade setup cursor merges its server beside others, and doctor reads it back.
+CUR=$VADE_HOME/cursor-home
+mkdir -p "$CUR/.cursor" "$CUR/vade"
+printf '{"mcpServers": {"other": {"command": "true"}}}\n' >"$CUR/.cursor/mcp.json"
+out=$(cd "$CUR" && HOME=$CUR VADE_HOME=$CUR/vade "$VADE" setup cursor --yes)
+expect_has "$out" "Cursor runs this vade's MCP server" "setup checks Cursor's server"
+expect_has "$(cat "$CUR/.cursor/mcp.json")" '"other": {' "setup keeps other servers"
+out=$(cd "$CUR" && HOME=$CUR VADE_HOME=$CUR/vade "$VADE" doctor 2>&1 || true)
+expect_has "$out" "Cursor runs this vade's MCP server" "doctor reads Cursor's server"
+expect_has "$("$VADE" setup --print)" '"--project"' "setup --print for any MCP client"
 
 # vade setup pi writes its own files and runs nothing, and doctor reads them back.
 PIH=$VADE_HOME/pi-home

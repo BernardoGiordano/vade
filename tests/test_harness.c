@@ -28,13 +28,30 @@ static sqlite3 *memdb(void)
     CODEX_TOOL("PostToolUse", "Bash", "{\"command\": \"make -j4 test\"}",                          \
                ", \"tool_response\": " response)
 
+/* A reader names where its agent keeps MCP servers, and nothing a hook would need. */
+static void check_reader(const struct harness *h)
+{
+    CHECK(harness_hooked(h->name) == NULL);
+    CHECK(h->home && h->mcp_file && h->mcp_json_path);
+    CHECK(strncmp(h->mcp_json_path, "$.", 2) == 0 && strchr(h->mcp_json_path + 2, '.'));
+    CHECK(!h->agent && !h->event && !h->binary && !h->skill_file && !h->plugin);
+    CHECK(!h->resume[0] && !h->promises && !h->project_files[0]);
+}
+
 static void test_table(void)
 {
-    size_t rows = 0;
+    size_t rows = 0, readers = 0;
     for (; harness_at(rows); rows++) {
         const struct harness *h = harness_at(rows);
         CHECK(harness_named(h->name) == h);
-        CHECK(h->label && h->agent && h->event && h->after && h->end && h->tool && h->shell_tool);
+        CHECK(h->label != NULL);
+        if (!harness_captures(h)) {
+            check_reader(h);
+            readers++;
+            continue;
+        }
+        CHECK(harness_hooked(h->name) == h);
+        CHECK(h->agent && h->event && h->after && h->end && h->tool && h->shell_tool);
         CHECK(h->command && h->cwd && h->session);
         CHECK(h->home_env && h->home && h->hooks_file);
         if (h->exit_rule == HARNESS_EXIT_EVENT_TEXT)
@@ -56,7 +73,9 @@ static void test_table(void)
             CHECK(strstr(h->plugin, h->after) && strstr(h->plugin, h->end));
     }
     CHECK(rows >= 4);
-    CHECK(harness_named("cursor") == NULL);
+    CHECK(readers >= 1);
+    CHECK(harness_named("zed") == NULL);
+    CHECK(harness_hooked("zed") == NULL);
 
     /* vade hook reads these words itself, so no row may take one. */
     CHECK(harness_named("shell") == NULL);
@@ -95,8 +114,8 @@ static void test_resume_recipes(void)
          {"bin", "run", "--pure", "-s", "s1", "--fork", "ask"}},
     };
     size_t rows = 0;
-    while (harness_at(rows))
-        rows++;
+    for (size_t k = 0; harness_at(k); k++)
+        rows += harness_captures(harness_at(k));
     CHECK_INT((int)rows, (int)ARRAY_LEN(cases));
 
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
@@ -169,11 +188,33 @@ static void test_home(void)
     unsetenv("OPENCODE_CONFIG_DIR");
     unsetenv("XDG_CONFIG_HOME");
 
+    /* A reader has no variable of its own, so only HOME, and XDG_CONFIG_HOME on Linux, move it. */
+    const struct harness *cursor = harness_named("cursor"),
+                         *desktop = harness_named("claude-desktop");
+    buf_reset(&b);
+    CHECK_INT(harness_home(cursor, &b), 0);
+    CHECK_STR(b.ptr, "/h/.cursor");
+    buf_reset(&b);
+    setenv("XDG_CONFIG_HOME", "/xdg", 1);
+    CHECK_INT(harness_mcp_home(desktop, &b), 0);
+#ifdef __APPLE__
+    CHECK_STR(b.ptr, "/h/Library/Application Support/Claude");
+#else
+    CHECK_STR(b.ptr, "/xdg/Claude");
+#endif
+    unsetenv("XDG_CONFIG_HOME");
+
     buf_reset(&b);
     unsetenv("CODEX_HOME");
     unsetenv("HOME");
     CHECK_INT(harness_home(codex, &b), -1);
     CHECK_INT(harness_home(opencode, &b), -1);
+    CHECK_INT(harness_home(cursor, &b), -1);
+    harness_home_unset(codex, &b);
+    CHECK_STR(b.ptr, "neither CODEX_HOME nor HOME is set");
+    buf_reset(&b);
+    harness_home_unset(cursor, &b);
+    CHECK_STR(b.ptr, "HOME is not set");
 
     if (saved_home)
         setenv("HOME", saved_home, 1);

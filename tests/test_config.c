@@ -94,6 +94,8 @@ static void test_values(void)
 
     /* The template names the program of every row, and only a row's program is a key. */
     for (size_t k = 0; harness_at(k); k++) {
+        if (!harness_at(k)->binary)
+            continue;
         struct buf line = BUF_INIT;
         buf_printf(&line, "# %s = \"%s\"\n", harness_at(k)->binary, harness_at(k)->binary);
         CHECK(strstr(config_template, line.ptr) != NULL);

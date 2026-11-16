@@ -52,7 +52,7 @@ static void sound_chain(const struct fixture *f)
     sqlite3 *db = NULL;
     struct buf json = BUF_INIT, err = BUF_INIT;
     sqlite3_open(":memory:", &db);
-    CHECK_INT(install_hooks_json(harness_named("claude-code"), f->vade, &json, &err), 0);
+    CHECK_INT(install_json(harness_named("claude-code"), f->vade, &json, &err), 0);
     sqlite3_close(db);
     test_file("claude/settings.json", json.ptr);
     test_file("claude/.claude.json", "{\"mcpServers\": {\"vade\": {\"command\": \"vade\"}}}");

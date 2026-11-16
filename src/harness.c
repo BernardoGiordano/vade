@@ -163,6 +163,31 @@ static const struct harness harnesses[] = {
         .mcp_file = "opencode.json",
         .mcp_json_path = "$.mcp.vade",
     },
+
+    /* Readers. Each file, key and entry shape comes from the agent's own docs. */
+    {
+        .name = "claude-desktop",
+        .label = "Claude Desktop",
+#ifdef __APPLE__
+        .home = "Library/Application Support/Claude",
+#else
+        .home = ".config/Claude",
+        .xdg_name = "Claude",
+#endif
+        .mcp_file = "claude_desktop_config.json",
+        .mcp_json_path = "$.mcpServers.vade",
+        .mcp_restart = 1,
+    },
+    {
+        .name = "cursor",
+        .label = "Cursor",
+        .home = ".cursor",
+        .mcp_file = "mcp.json",
+        .mcp_json_path = "$.mcpServers.vade",
+
+        /* Its docs list type as required for a stdio server, though their examples omit it. */
+        .mcp_type = "stdio",
+    },
 };
 
 const struct harness *harness_at(size_t k)
@@ -178,9 +203,20 @@ const struct harness *harness_named(const char *name)
     return NULL;
 }
 
+int harness_captures(const struct harness *h)
+{
+    return h->hooks_file != NULL;
+}
+
+const struct harness *harness_hooked(const char *name)
+{
+    const struct harness *h = harness_named(name);
+    return h && harness_captures(h) ? h : NULL;
+}
+
 static int resolve_home(const struct harness *h, const char *suffix, struct buf *out)
 {
-    const char *dir = getenv(h->home_env), *home = getenv("HOME");
+    const char *dir = h->home_env ? getenv(h->home_env) : NULL, *home = getenv("HOME");
     const char *xdg = h->xdg_name ? getenv("XDG_CONFIG_HOME") : NULL;
     if (dir && *dir)
         buf_puts(out, dir);
@@ -203,6 +239,14 @@ int harness_home(const struct harness *h, struct buf *out)
 int harness_mcp_home(const struct harness *h, struct buf *out)
 {
     return resolve_home(h, h->mcp_home ? h->mcp_home : h->home, out);
+}
+
+void harness_home_unset(const struct harness *h, struct buf *out)
+{
+    if (h->home_env)
+        buf_printf(out, "neither %s nor HOME is set", h->home_env);
+    else
+        buf_puts(out, "HOME is not set");
 }
 
 void harness_action_free(struct harness_action *a)

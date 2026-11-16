@@ -104,6 +104,8 @@ static void gather(const struct doctor_env *env, struct status *s)
     s->chain = doctor_run(env, NULL);
     for (size_t k = 0; harness_at(k); k++) {
         const struct harness *h = harness_at(k);
+        if (!harness_captures(h))
+            continue;
         enum doctor_presence p = doctor_harness(env, h);
         s->any_harness |= p != DOCTOR_ABSENT;
         if (p == DOCTOR_UNHOOKED && !s->unhooked)

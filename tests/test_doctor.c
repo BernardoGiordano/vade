@@ -333,7 +333,7 @@ static void test_settings_from_setup(void)
     fixture_begin(&f);
     healthy();
     mcp_registered("claude", "claude-code");
-    CHECK_INT(install_hooks_json(harness_named("claude-code"), f.vade, &json, &err), 0);
+    CHECK_INT(install_json(harness_named("claude-code"), f.vade, &json, &err), 0);
     test_file("claude/settings.json", json.ptr);
     char *out = run(&f, &lv);
     CHECK_INT(lv, DOCTOR_OK);
@@ -1173,6 +1173,161 @@ static void test_settings_alone(void)
     test_home_end();
 }
 
+/* doctor_settings for one harness, as a string. */
+static char *settings_alone(const struct fixture *f, const char *name, enum doctor_level *lv)
+{
+    FILE *out = test_tmpfile();
+    struct term t;
+    struct buf b = BUF_INIT;
+    struct doctor_env env = {f->vade, f->home, NOW_MS, 0};
+    term_open(&t, out);
+    *lv = doctor_settings(&env, harness_named(name), &t);
+    rewind(out);
+    read_all(out, 1u << 20, &b);
+    fclose(out);
+    return buf_detach(&b);
+}
+
+/* A reader says what vade's server in its MCP file runs, and nothing when it has none. */
+static void test_reader(void)
+{
+    static const struct {
+        const char *text; /* Cursor's mcp.json, with @VADE@ for this vade; NULL for no .cursor */
+        enum doctor_level lv;
+        const char *say; /* the mcp line, with @PATH@ for the file; NULL for none */
+        int hint;        /* it says to run vade setup cursor */
+    } cases[] = {
+        {NULL, DOCTOR_OK, NULL, 0},
+        {"{\"mcpServers\": {\"other\": {\"command\": \"x\"}}}", DOCTOR_OK, NULL, 0},
+        {"{\"mcpServers\": {\"vade\": {\"command\": \"@VADE@\", \"args\": [\"mcp\"]}}}", DOCTOR_OK,
+         "ok    mcp       Cursor runs this vade's MCP server, as @PATH@ says\n", 0},
+        {"{\"mcpServers\": {\"vade\": {\"command\": \"/bin/sh\", \"args\": [\"mcp\"]}}}",
+         DOCTOR_WARN,
+         "warn  mcp       vade's server in @PATH@ runs /bin/sh, not this vade (@VADE@)\n", 1},
+        {"{\"mcpServers\": {\"vade\": {\"command\": \"/gone/vade\", \"args\": [\"mcp\"]}}}",
+         DOCTOR_FAIL,
+         "fail  mcp       vade's server in @PATH@ runs /gone/vade, which is not an executable "
+         "file\n",
+         1},
+        {"{\"mcpServers\": {\"vade\": {\"command\": \"@VADE@\"}}}", DOCTOR_FAIL,
+         "fail  mcp       vade's server in @PATH@ does not run vade mcp, so Cursor cannot read the "
+         "knowledge base\n",
+         1},
+        {"{\"mcpServers\": {\"vade\": {}}}", DOCTOR_FAIL,
+         "fail  mcp       vade's server in @PATH@ names no command, so Cursor cannot start it\n",
+         1},
+        {"{\"mcpServers\": {\"vade\": {\"command\": \"${userHome}/vade\", \"args\": [\"mcp\"]}}}",
+         DOCTOR_WARN,
+         "warn  mcp       vade's server in @PATH@ runs ${userHome}/vade, which vade doctor cannot "
+         "resolve\n",
+         0},
+        {"{\n  // mine\n  \"mcpServers\": {\"vade\": {}}\n}", DOCTOR_WARN,
+         "warn  mcp       @PATH@ is not valid JSON, which allows no comments or trailing commas, "
+         "so "
+         "vade doctor cannot read vade's server there\n",
+         0},
+        {"{\n  // mine\n}", DOCTOR_OK, NULL, 0},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        struct fixture f;
+        struct buf path = BUF_INIT, text = BUF_INIT, both = BUF_INIT, want = BUF_INIT;
+        enum doctor_level lv;
+        fixture_begin(&f);
+        healthy();
+        buf_printf(&path, "%s/home/.cursor/mcp.json", f.home);
+        if (cases[k].text) {
+            buf_replace(cases[k].text, "@VADE@", f.vade, &text);
+            test_file("home/.cursor/mcp.json", text.ptr);
+        }
+        char *out = run(&f, &lv);
+        CHECK_INT(lv, cases[k].lv);
+        if (cases[k].say) {
+            buf_replace(cases[k].say, "@PATH@", path.ptr, &both);
+            buf_replace(both.ptr, "@VADE@", f.vade, &want);
+            CHECK(strstr(out, want.ptr) != NULL);
+        }
+        CHECK(!cases[k].say == !strstr(out, " mcp "));
+        CHECK(!strstr(out, "run 'vade setup cursor' to point it at this vade") == !cases[k].hint);
+        CHECK(strstr(out, "Cursor can resume") == NULL);
+        free(out);
+        buf_free(&path);
+        buf_free(&text);
+        buf_free(&both);
+        buf_free(&want);
+        test_home_end();
+    }
+}
+
+/* Right after setup, a reader whose file holds no server fails, and so does one doctor cannot read.
+ */
+static void test_reader_from_setup(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    healthy();
+
+    char *out = settings_alone(&f, "cursor", &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "/home/.cursor/mcp.json, so Cursor never reads the knowledge base\n") !=
+          NULL);
+    CHECK(strstr(out, "there is no ") != NULL);
+    free(out);
+
+    test_file("home/.cursor/mcp.json", "{\"mcpServers\": {}}");
+    out = settings_alone(&f, "cursor", &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "/mcp.json holds no server called vade, so Cursor never reads the "
+                      "knowledge base\n") != NULL);
+    free(out);
+
+    test_file("home/.cursor/mcp.json", "{\n  // mine\n}");
+    out = settings_alone(&f, "cursor", &lv);
+    CHECK_INT(lv, DOCTOR_WARN);
+    CHECK(strstr(out, "so vade doctor cannot read vade's server there\n") != NULL);
+    free(out);
+
+    /* A directory where the file should be cannot be read at all. */
+    unlink("home/.cursor/mcp.json");
+    mkdir("home/.cursor/mcp.json", 0700);
+    out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "fail  mcp       ") != NULL);
+    free(out);
+
+    char *saved = xstrdup(getenv("HOME"));
+    unsetenv("HOME");
+    out = settings_alone(&f, "cursor", &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK_STR(out, "fail  mcp       HOME is not set, so Cursor's mcp.json cannot be found\n");
+    free(out);
+    setenv("HOME", saved, 1);
+    free(saved);
+    test_home_end();
+}
+
+/* A reader set up is no harness that captures, so with nothing captured the chain still fails. */
+static void test_reader_captures_nothing(void)
+{
+    struct fixture f;
+    enum doctor_level lv;
+    fixture_begin(&f);
+    settings(&f, "home/.cursor/mcp.json",
+             "{\"mcpServers\": {\"vade\": {\"command\": \"@VADE@\", \"args\": [\"mcp\"]}}}");
+    struct doctor_env env = {f.vade, f.home, NOW_MS, 0};
+    CHECK_INT(doctor_harness(&env, harness_named("cursor")), DOCTOR_HOOKED);
+    CHECK_INT(doctor_harness(&env, harness_named("claude-desktop")), DOCTOR_ABSENT);
+    char *out = run(&f, &lv);
+    CHECK_INT(lv, DOCTOR_FAIL);
+    CHECK(strstr(out, "no agent vade can hook is on this machine") != NULL);
+    CHECK(strstr(out, "vade looks for Cursor") == NULL);
+    CHECK(strstr(out, "vade looks for Codex") != NULL);
+    free(out);
+    test_file("home/.cursor/mcp.json", "{}");
+    CHECK_INT(doctor_harness(&env, harness_named("cursor")), DOCTOR_UNHOOKED);
+    test_home_end();
+}
+
 void suite_doctor(void)
 {
     RUN(test_settings);
@@ -1184,6 +1339,9 @@ void suite_doctor(void)
     RUN(test_own_file);
     RUN(test_opencode_home);
     RUN(test_settings_alone);
+    RUN(test_reader);
+    RUN(test_reader_from_setup);
+    RUN(test_reader_captures_nothing);
     RUN(test_captures);
     RUN(test_wrap_captured_nothing);
     RUN(test_base_config);

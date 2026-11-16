@@ -332,7 +332,7 @@ static int captures_elsewhere(sqlite3 *db, const struct doctor_env *env, const s
     for (size_t k = 0; !found && harness_at(k); k++) {
         struct report quiet = {NULL, DOCTOR_OK};
         struct look lk;
-        if (harness_at(k) == self)
+        if (harness_at(k) == self || !harness_captures(harness_at(k)))
             continue;
         read_settings(&quiet, db, env, harness_at(k), &lk);
         found = lk.on[INSTALL_AFTER] || lk.on[INSTALL_FAILED];
@@ -355,7 +355,8 @@ static void nothing_captures(struct report *r)
         struct buf home = BUF_INIT;
         if (harness_home(h, &home) != 0)
             buf_printf(&home, "~/%s", h->home);
-        more(r, "vade looks for %s in %s", h->label, home.ptr);
+        if (harness_captures(h))
+            more(r, "vade looks for %s in %s", h->label, home.ptr);
         buf_free(&home);
     }
     more(r, "run 'vade shell-init zsh|bash' to log what you type, or start an agent with "
@@ -371,9 +372,34 @@ static sqlite3 *json_db(void)
     return NULL;
 }
 
+/* A reader is on this machine when its home is, and set up when its MCP file holds vade's server.
+ */
+static enum doctor_presence reader_presence(sqlite3 *db, const struct doctor_env *env,
+                                            const struct harness *h)
+{
+    struct buf home = BUF_INIT, path = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
+    struct install_server sv;
+    struct stat st;
+    enum doctor_presence p = DOCTOR_ABSENT;
+    memset(&sv, 0, sizeof sv);
+    if (harness_mcp_home(h, &home) == 0 && stat(home.ptr, &st) == 0 && S_ISDIR(st.st_mode))
+        p = DOCTOR_UNHOOKED;
+    if (p && install_mcp_path(h, &path, &e) == 0 && read_file(path.ptr, SETTINGS_MAX, &text) == 0 &&
+        install_server_read(db, h, text.ptr, env->vade, &sv, &e) == 0 && sv.found)
+        p = DOCTOR_HOOKED;
+    install_server_free(&sv);
+    buf_free(&home);
+    buf_free(&path);
+    buf_free(&text);
+    buf_free(&e);
+    return p;
+}
+
 static enum doctor_presence presence(sqlite3 *db, const struct doctor_env *env,
                                      const struct harness *h)
 {
+    if (!harness_captures(h))
+        return reader_presence(db, env, h);
     struct report quiet = {NULL, DOCTOR_OK};
     struct look lk;
     read_settings(&quiet, db, env, h, &lk);
@@ -409,6 +435,75 @@ static void check_mcp(struct report *r, sqlite3 *db, const struct harness *h)
     buf_free(&e);
 }
 
+/* What vade's server in a reader's MCP file runs. */
+static void server_lines(struct report *r, const struct harness *h, const char *path,
+                         const struct install_server *sv, const char *vade)
+{
+    if (!sv->program) {
+        say(r, DOCTOR_FAIL, "mcp", "vade's server in %s names no command, so %s cannot start it",
+            path, h->label);
+    } else if (sv->runs == INSTALL_RUNS_MISSING) {
+        say(r, DOCTOR_FAIL, "mcp", "vade's server in %s runs %s, which is not an executable file",
+            path, sv->program);
+    } else if (!sv->serves) {
+        say(r, DOCTOR_FAIL, "mcp",
+            "vade's server in %s does not run vade mcp, so %s cannot read the knowledge base", path,
+            h->label);
+    } else if (sv->runs == INSTALL_RUNS_OTHER) {
+        say(r, DOCTOR_WARN, "mcp", "vade's server in %s runs %s, not this vade (%s)", path,
+            sv->resolved, vade);
+    } else if (sv->runs == INSTALL_RUNS_UNKNOWN) {
+        say(r, DOCTOR_WARN, "mcp", "vade's server in %s runs %s, which vade doctor cannot resolve",
+            path, sv->program);
+        return;
+    } else {
+        say(r, DOCTOR_OK, "mcp", "%s runs this vade's MCP server, as %s says", h->label, path);
+        return;
+    }
+    more(r, "run 'vade setup %s' to point it at this vade", h->name);
+}
+
+/*
+ * Whether a reader runs this vade's MCP server. One whose file holds no server
+ * called vade says nothing, unless setup has just added it, when that fails.
+ */
+static void reader_lines(struct report *r, sqlite3 *db, const struct doctor_env *env,
+                         const struct harness *h, int added)
+{
+    struct buf path = BUF_INIT, text = BUF_INIT, why = BUF_INIT;
+    struct install_server sv;
+    memset(&sv, 0, sizeof sv);
+    if (install_mcp_path(h, &path, &why) != 0) {
+        if (added)
+            say(r, DOCTOR_FAIL, "mcp", "%s", why.ptr);
+    } else if (read_file(path.ptr, SETTINGS_MAX, &text) != 0) {
+        if (errno != ENOENT && errno != ENOTDIR)
+            say(r, DOCTOR_FAIL, "mcp", "%s: %s", path.ptr, strerror(errno));
+        else if (added)
+            say(r, DOCTOR_FAIL, "mcp", "there is no %s, so %s never reads the knowledge base",
+                path.ptr, h->label);
+    } else {
+        int rc = install_server_read(db, h, text.ptr, env->vade, &sv, &why);
+
+        /* The agent may read more than JSON, so a file vade cannot parse may still hold vade. */
+        if (rc < 0)
+            say(r, DOCTOR_FAIL, "mcp", "%s: %s", path.ptr, why.ptr);
+        else if (rc > 0 && (added || strstr(text.ptr, "\"vade\"")))
+            say(r, DOCTOR_WARN, "mcp", "%s %s, so vade doctor cannot read vade's server there",
+                path.ptr, why.ptr);
+        else if (rc == 0 && sv.found)
+            server_lines(r, h, path.ptr, &sv, env->vade);
+        else if (rc == 0 && added)
+            say(r, DOCTOR_FAIL, "mcp",
+                "%s holds no server called vade, so %s never reads the knowledge base", path.ptr,
+                h->label);
+    }
+    install_server_free(&sv);
+    buf_free(&path);
+    buf_free(&text);
+    buf_free(&why);
+}
+
 static void check_settings(struct report *r, const struct doctor_env *env)
 {
     sqlite3 *db = json_db();
@@ -419,6 +514,10 @@ static void check_settings(struct report *r, const struct doctor_env *env)
     int found = 0;
     for (size_t k = 0; harness_at(k); k++) {
         const struct harness *h = harness_at(k);
+        if (!harness_captures(h)) {
+            reader_lines(r, db, env, h, 0);
+            continue;
+        }
         if (presence(db, env, h) == DOCTOR_ABSENT)
             continue;
         found = 1;
@@ -584,7 +683,7 @@ static void check_resume(struct report *r, const struct doctor_env *env)
     sqlite3 *db = json_db();
     int readable = config_load(&cfg, &e) == 0;
     for (size_t k = 0; db && readable && harness_at(k); k++)
-        if (presence(db, env, harness_at(k)) == DOCTOR_HOOKED)
+        if (harness_captures(harness_at(k)) && presence(db, env, harness_at(k)) == DOCTOR_HOOKED)
             resume_line(r, harness_at(k), &cfg);
     config_free(&cfg);
     sqlite3_close(db);
@@ -745,7 +844,9 @@ enum doctor_level doctor_settings(const struct doctor_env *env, const struct har
 {
     struct report r = {out, DOCTOR_OK};
     sqlite3 *db = json_db();
-    if (db)
+    if (db && !harness_captures(h))
+        reader_lines(&r, db, env, h, 1);
+    else if (db)
         harness_lines(&r, db, env, h, DOCTOR_FAIL);
     else
         say(&r, DOCTOR_FAIL, "settings", "cannot open SQLite to read JSON");

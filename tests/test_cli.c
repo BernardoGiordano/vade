@@ -7,6 +7,7 @@
 #include "entry.h"
 #include "harness.h"
 #include "hook.h"
+#include "install.h"
 #include "kb.h"
 #include "quiz.h"
 #include "sig.h"
@@ -1130,17 +1131,26 @@ static void test_hook(void)
     CHECK(log && strstr(log, "vade hook contract: contract: unknown event 'tool.start'"));
     free(log);
 
-    /* Usage and completion name every row of the harness table. */
+    /* Usage and completion name every row that hooks its agent, and setup's every row. */
     r = CLI(NULL, "hook", "--help");
     struct result words = CLI(NULL, "__complete", "harnesses");
+    struct result setup = CLI(NULL, "setup", "--help");
+    struct result agents = CLI(NULL, "__complete", "agents");
     CHECK_INT(words.rc, 0);
     for (size_t k = 0; harness_at(k); k++) {
-        CHECK(strstr(r.out, harness_at(k)->name) != NULL);
-        CHECK(strstr(words.out, harness_at(k)->name) != NULL);
+        const char *name = harness_at(k)->name;
+        int hooked = harness_captures(harness_at(k));
+        CHECK(!strstr(r.out, name) == !hooked);
+        CHECK(!strstr(words.out, name) == !hooked);
+        CHECK(strstr(setup.out, name) != NULL);
+        CHECK(strstr(agents.out, name) != NULL);
     }
     CHECK(strstr(r.out, "<harness>") == NULL);
+    CHECK(strstr(setup.out, "<agent>") == NULL);
     result_free(&r);
     result_free(&words);
+    result_free(&setup);
+    result_free(&agents);
     test_home_end();
 }
 
@@ -1174,21 +1184,39 @@ static void test_shell_init_setup(void)
     CHECK(strstr(r.out, "claude mcp") == NULL);
     result_free(&r);
 
+    /* With no agent, the server for any MCP client. */
+    r = CLI(NULL, "setup", "--json");
+    CHECK_INT(r.rc, 0);
+    static const char any[] = "{\n  \"mcpServers\": {\n    \"vade\": {\n      \"command\": ";
+    CHECK(strncmp(r.out, any, strlen(any)) == 0);
+    CHECK(strstr(r.out, "\"args\": [\n        \"mcp\"\n      ]\n") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "setup", "--print");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "\"mcpServers\": {\n") != NULL);
+    CHECK(strstr(r.out, "\"--project\"") != NULL);
+    CHECK(strstr(r.out, "vade setup <agent> sets these agents up itself: claude-code, codex, pi, "
+                        "opencode, claude-desktop, cursor.\n") != NULL);
+    result_free(&r);
+
     static const struct {
         const char *args[3];
         const char *say; /* the line before the usage */
     } bad[] = {
-        {{"cursor", NULL, NULL}, ""},
+        {{NULL, NULL, NULL}, ""},
+        {{"zed", NULL, NULL}, ""},
+        {{"zed", "--print", NULL}, ""},
         {{"claude-code", "--json", "--json"}, "vade: --json is given twice\n"},
-        {{"--json", NULL, NULL}, ""},
+        {{"--yes", NULL, NULL}, ""},
         {{"claude-code", "--yes", "--print"}, ""},
-        {{"claude-code", "--print", "--json"}, ""},
+        {{"--print", "--json", NULL}, ""},
     };
     for (size_t k = 0; k < ARRAY_LEN(bad); k++) {
         struct buf want = BUF_INIT;
         buf_printf(&want,
-                   "%susage: vade setup claude-code|codex|pi|opencode [--yes | --print | "
-                   "--json]\n",
+                   "%susage: vade setup claude-code|codex|pi|opencode|claude-desktop|cursor "
+                   "[--yes | --print | --json]\n"
+                   "       vade setup --print | --json\n",
                    bad[k].say);
         r = cli(NULL, (const char *const[]){"vade", "setup", bad[k].args[0], bad[k].args[1],
                                             bad[k].args[2], NULL});
@@ -1513,6 +1541,129 @@ static void test_setup_opencode(void)
     buf_free(&vade);
     buf_free(&path);
     buf_free(&want);
+    test_home_end();
+}
+
+/* vade setup cursor merges its server into a file Cursor shares, and runs nothing. */
+static void test_setup_reader(void)
+{
+    const char *home = test_home_begin();
+    struct buf vade = BUF_INIT, mcp = BUF_INIT, want = BUF_INIT, e = BUF_INIT;
+    struct stat st;
+    const char *file = test_file("bin/vade", "#!/bin/sh\n");
+    chmod(file, 0755);
+    self_path(file, &vade);
+    buf_printf(&mcp, "%s/home/.cursor/mcp.json", home);
+    const char *const ask[] = {vade.ptr, "setup", "cursor", NULL};
+    const char *const yes[] = {vade.ptr, "setup", "cursor", "--yes", NULL};
+
+    static const char before[] = "{\"mcpServers\": {\"other\": {\"command\": \"other\"}}, "
+                                 "\"theme\": \"dark\"}";
+    test_file("home/.cursor/mcp.json", before);
+    chmod(mcp.ptr, 0600);
+
+    /* No changes nothing. */
+    struct result r = cli("n\n", ask);
+    CHECK_INT(r.rc, 1);
+    buf_printf(&want, "add     MCP server vade, in %s\nWrite %s? [y/N] ", mcp.ptr, mcp.ptr);
+    CHECK(strstr(r.out, want.ptr) != NULL);
+    CHECK_STR(r.err, "vade: setup changed nothing\n");
+    char *got = test_slurp(mcp.ptr);
+    CHECK_STR(got, before);
+    free(got);
+    result_free(&r);
+
+    /* Yes adds vade beside the other server, keeps the old file and its mode, and checks. */
+    r = cli("y\n", ask);
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.err, "");
+    CHECK(strstr(r.out, "/mcp.json, keeping the old file as ") != NULL);
+    CHECK(strstr(r.out, "Cursor runs this vade's MCP server, as ") != NULL);
+    CHECK(strstr(r.out, "shell-init") == NULL);
+    CHECK(strstr(r.out, "quit and reopen") == NULL);
+    result_free(&r);
+    buf_reset(&want);
+    buf_printf(
+        &want,
+        "{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"other\"\n    },\n"
+        "    \"vade\": {\n      \"type\": \"stdio\",\n      \"command\": \"%s\",\n"
+        "      \"args\": [\n        \"mcp\"\n      ]\n    }\n  },\n  \"theme\": \"dark\"\n}\n",
+        vade.ptr);
+    got = test_slurp(mcp.ptr);
+    CHECK_STR(got, want.ptr);
+    free(got);
+    got = test_slurp("home/.cursor/mcp.json.vade-backup");
+    CHECK_STR(got, before);
+    free(got);
+    CHECK(stat(mcp.ptr, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    /* A second run keeps it and writes nothing. */
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    buf_reset(&want);
+    buf_printf(&want, "keep    MCP server vade in %s, which runs %s\n", mcp.ptr, vade.ptr);
+    CHECK(strstr(r.out, want.ptr) != NULL);
+    CHECK(strstr(r.out, "wrote") == NULL);
+    result_free(&r);
+
+    /* A server that runs another vade is replaced, whatever its arguments. */
+    test_file("home/.cursor/mcp.json", "{\"mcpServers\": {\"vade\": {\"command\": \"/gone/vade\", "
+                                       "\"args\": [\"mcp\", \"--project\", \"/p\"]}}}");
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 0);
+    buf_reset(&want);
+    buf_printf(&want, "update  MCP server vade in %s, from /gone/vade to this vade\n", mcp.ptr);
+    CHECK(strstr(r.out, want.ptr) != NULL);
+    result_free(&r);
+    got = test_slurp(mcp.ptr);
+    CHECK(got && strstr(got, "/gone/vade") == NULL && strstr(got, "--project") == NULL);
+    free(got);
+
+    /* A file that is not strict JSON stays as it is. */
+    test_file("home/.cursor/mcp.json", "{\n  // mine\n}\n");
+    r = cli(NULL, yes);
+    CHECK_INT(r.rc, 1);
+    CHECK(strstr(r.err, "/mcp.json is not valid JSON") != NULL);
+    CHECK(strstr(r.err, ", so setup leaves it alone\n") != NULL);
+    result_free(&r);
+
+    /* Claude Desktop gets no type, and reads its servers only as it starts. */
+    const char *const desktop[] = {vade.ptr, "setup", "claude-desktop", "--yes", NULL};
+    buf_reset(&mcp);
+    CHECK_INT(install_mcp_path(harness_named("claude-desktop"), &mcp, &e), 0);
+    r = cli(NULL, desktop);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out,
+                 "Claude Desktop reads its MCP servers only as it starts, so quit and reopen "
+                 "it.\n") != NULL);
+    result_free(&r);
+    got = test_slurp(mcp.ptr);
+    CHECK(got && strstr(got, "\"vade\": {\n      \"command\": ") != NULL);
+    free(got);
+    r = cli(NULL, desktop);
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "quit and reopen") == NULL);
+    result_free(&r);
+
+    /* By hand: the server alone, and where it goes. */
+    r = CLI(NULL, "setup", "cursor", "--json");
+    CHECK_INT(r.rc, 0);
+    static const char typed[] =
+        "{\n  \"mcpServers\": {\n    \"vade\": {\n      \"type\": \"stdio\",\n";
+    CHECK(strncmp(r.out, typed, strlen(typed)) == 0);
+    result_free(&r);
+    r = CLI(NULL, "setup", "claude-desktop", "--print");
+    CHECK_INT(r.rc, 0);
+    CHECK(strstr(r.out, "/claude_desktop_config.json:\n") != NULL);
+    CHECK(strstr(r.out, "setup claude-desktop --json > vade-mcp.json\n") != NULL);
+    CHECK(strstr(r.out, "Claude Desktop reads its servers only as it starts") != NULL);
+    CHECK(strstr(r.out, "captures none of the commands Claude Desktop runs.\n") != NULL);
+    result_free(&r);
+
+    buf_free(&vade);
+    buf_free(&mcp);
+    buf_free(&want);
+    buf_free(&e);
     test_home_end();
 }
 
@@ -2848,8 +2999,9 @@ static void test_help(void)
     /* Plumbing waits for --all. */
     r = CLI(NULL, "help");
     CHECK(strstr(r.out, "\nbuild the knowledge base:\n  init [<git-url>]") != NULL);
-    CHECK(strstr(r.out, "  write [<signature>...]               draft entries") != NULL);
-    CHECK(strstr(r.out, "  setup claude-code|codex|pi|opencode  add vade's hooks") != NULL);
+    CHECK(strstr(r.out, "  write [<signature>...]     draft entries") != NULL);
+    CHECK(strstr(r.out, "  setup <agent>              let an agent read the knowledge base") !=
+          NULL);
     CHECK(strstr(r.out, "\nenvironment:\n  VADE_HOME") != NULL);
     CHECK(strstr(r.out, "plumbing:") == NULL);
     CHECK(strstr(r.out, "\n  capture ") == NULL);
@@ -2858,7 +3010,7 @@ static void test_help(void)
     r = CLI(NULL, "help", "--all");
     CHECK_INT(r.rc, 0);
     CHECK(strstr(r.out, "\nplumbing:\n  capture ") != NULL);
-    CHECK(strstr(r.out, "\n  hook claude-code") != NULL);
+    CHECK(strstr(r.out, "\n  hook <harness>") != NULL);
     CHECK(strstr(r.out, "__") == NULL);
     result_free(&r);
 
@@ -3106,6 +3258,7 @@ void suite_cli(void)
     RUN(test_setup_codex);
     RUN(test_setup_pi);
     RUN(test_setup_opencode);
+    RUN(test_setup_reader);
     RUN(test_doctor);
     RUN(test_mcp);
     RUN(test_add_stream);

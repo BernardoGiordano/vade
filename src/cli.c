@@ -1933,7 +1933,7 @@ static int cmd_hook(const struct cli_args *args, FILE *in, struct term *out, str
 {
     (void)out;
     const char *adapter = args->words[0];
-    const struct harness *h = harness_named(adapter);
+    const struct harness *h = harness_hooked(adapter);
     int shell = strcmp(adapter, "shell") == 0, wrap = strcmp(adapter, "wrap") == 0;
     int contract = strcmp(adapter, "contract") == 0;
     int agent = !cli_opt(args, "--no-agent"), code = 0;
@@ -1983,7 +1983,8 @@ static int cmd_hook(const struct cli_args *args, FILE *in, struct term *out, str
 
 /* vade wrap ---------------------------------------------------------------- */
 
-/* The row that already captures this program or this agent name, or NULL. */
+/* The row that already captures this program or this agent name, or NULL. A reader captures
+ * nothing. */
 static const struct harness *wrap_has_row(const char *program, const char *agent)
 {
     struct config cfg;
@@ -1995,6 +1996,8 @@ static const struct harness *wrap_has_row(const char *program, const char *agent
     config_load(&cfg, &e);
     for (size_t k = 0; !found && harness_at(k); k++) {
         const struct harness *h = harness_at(k);
+        if (!harness_captures(h))
+            continue;
         if (strcmp(base, h->binary) == 0 || strcmp(agent, h->agent) == 0 ||
             strcmp(base, sig_basename(config_binary(&cfg, h->binary))) == 0)
             found = h;
@@ -2129,6 +2132,14 @@ static void setup_hints(struct term *out)
     term_hint(out, "vade doctor", "checks the rest of the capture chain");
 }
 
+/* What to do after setting up a reader: start it again when it reads its servers only then. */
+static void setup_reader_hints(const struct install_plan *plan, struct term *out)
+{
+    if (plan->h->mcp_restart && plan->mcp_text)
+        term_line(out, "%s reads its MCP servers only as it starts, so quit and reopen it.",
+                  plan->h->label);
+}
+
 /* Plan h's setup, show it, and with a yes write its hooks, set up its read path and check both. */
 static int setup_harness(const struct harness *h, const char *self, int yes, FILE *in,
                          struct term *out, struct term *err)
@@ -2151,8 +2162,10 @@ static int setup_harness(const struct harness *h, const char *self, int yes, FIL
         struct doctor_env env = {self, getcwd(cwd, sizeof cwd), now_ms(), disabled()};
         if (doctor_settings(&env, h, out) == DOCTOR_FAIL)
             rc = 1;
-        if (rc == 0)
+        if (rc == 0 && harness_captures(h))
             setup_hints(out);
+        else if (rc == 0)
+            setup_reader_hints(&plan, out);
     }
     install_plan_free(&plan);
     buf_free(&e);
@@ -2160,12 +2173,14 @@ static int setup_harness(const struct harness *h, const char *self, int yes, FIL
     return rc;
 }
 
+/* With no agent, --print and --json show the server for an MCP client vade has no row for. */
 static int cmd_setup(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
-    const struct harness *h = harness_named(args->words[0]);
+    const char *name = args->words[0];
+    const struct harness *h = name ? harness_named(name) : NULL;
     int json = cli_opt(args, "--json") != NULL, print = cli_opt(args, "--print") != NULL;
     int yes = cli_opt(args, "--yes") != NULL;
-    if (!h || json + print + yes > 1)
+    if ((name && !h) || (!name && !json && !print) || json + print + yes > 1)
         return usage(args->cmd, err);
     struct buf self = BUF_INIT, text = BUF_INIT, e = BUF_INIT;
     int rc = 0;
@@ -2173,8 +2188,7 @@ static int cmd_setup(const struct cli_args *args, FILE *in, struct term *out, st
     if (!json && !print) {
         rc = setup_harness(h, self.ptr, yes, in, out, err);
     } else {
-        rc = print ? install_steps(h, self.ptr, &text, &e)
-                   : install_hooks_json(h, self.ptr, &text, &e);
+        rc = print ? install_steps(h, self.ptr, &text, &e) : install_json(h, self.ptr, &text, &e);
         if (rc == 0)
             term_raw(out, text.ptr);
         else
@@ -2570,14 +2584,15 @@ static const struct cli_command commands[] = {
     {
         .name = "setup",
         .group = CLI_SETUP,
-        .usage = "setup <harness> [--yes | --print | --json]",
-        .summary = "add vade's hooks and read path to an agent",
+        .usage = "setup <agent> [--yes | --print | --json]\n"
+                 "setup --print | --json",
+        .summary = "let an agent read the knowledge base, and log its commands where vade can",
         .flags = {{"--yes", NULL, "change the settings without asking"},
-                  {"--print", NULL, "show how to set it up by hand"},
-                  {"--json", NULL, "print the hooks alone"}},
-        .least = 1,
+                  {"--print", NULL,
+                   "show how to set it up by hand, or any MCP client with no agent"},
+                  {"--json", NULL, "print what setup merges into a shared file, alone"}},
         .most = 1,
-        .dynamic = "harnesses",
+        .dynamic = "agents",
         .fits = word_one,
         .run = cmd_setup,
     },
@@ -2728,13 +2743,21 @@ const struct cli_command *cli_command(size_t k)
     return k < ARRAY_LEN(commands) ? &commands[k] : NULL;
 }
 
+/* <harness> stands for the rows that hook their agent, and <agent> for every row. */
 void cli_usage(const struct cli_command *c, struct buf *out)
 {
-    struct buf names = BUF_INIT;
-    for (size_t k = 0; harness_at(k); k++)
-        buf_printf(&names, "%s%s", k ? "|" : "", harness_at(k)->name);
-    buf_replace(c->usage, "<harness>", names.ptr, out);
-    buf_free(&names);
+    struct buf hooked = BUF_INIT, all = BUF_INIT, half = BUF_INIT;
+    for (size_t k = 0; harness_at(k); k++) {
+        const char *name = harness_at(k)->name;
+        if (harness_captures(harness_at(k)))
+            buf_printf(&hooked, "%s%s", hooked.len ? "|" : "", name);
+        buf_printf(&all, "%s%s", all.len ? "|" : "", name);
+    }
+    buf_replace(c->usage, "<harness>", hooked.ptr, &half);
+    buf_replace(half.ptr, "<agent>", all.ptr, out);
+    buf_free(&hooked);
+    buf_free(&all);
+    buf_free(&half);
 }
 
 /* Whether word is one of the space-separated words in list. */
@@ -2809,7 +2832,10 @@ static void brief(const char *form, struct buf *out)
     }
 }
 
-/* The commands by group, the environment, and where to read more. */
+/*
+ * The commands by group, the environment, and where to read more. A form keeps
+ * <agent> and <harness>, which a command's own usage spells out.
+ */
 static void overview(int all, struct term *out)
 {
     struct term_table tb;
@@ -2820,11 +2846,9 @@ static void overview(int all, struct term *out)
         for (size_t k = 0; k < ARRAY_LEN(commands); k++) {
             if ((int)commands[k].group != g)
                 continue;
-            struct buf forms = BUF_INIT, b = BUF_INIT;
-            cli_usage(&commands[k], &forms);
-            brief(forms.ptr, &b);
+            struct buf b = BUF_INIT;
+            brief(commands[k].usage, &b);
             term_table_add(&tb, (const char *const[]){b.ptr, commands[k].summary});
-            buf_free(&forms);
             buf_free(&b);
         }
     }
@@ -2918,9 +2942,10 @@ static int cmd_complete(const struct cli_args *args, FILE *in, struct term *out,
         for (size_t k = 0; k < ARRAY_LEN(commands); k++)
             if (complete_offered(&commands[k]))
                 buf_printf(&words, "%s\n", commands[k].name);
-    } else if (strcmp(kind, "harnesses") == 0) {
+    } else if (strcmp(kind, "harnesses") == 0 || strcmp(kind, "agents") == 0) {
         for (size_t k = 0; harness_at(k); k++)
-            buf_printf(&words, "%s\n", harness_at(k)->name);
+            if (kind[0] == 'a' || harness_captures(harness_at(k)))
+                buf_printf(&words, "%s\n", harness_at(k)->name);
     } else if (kbset_open(&kbs, getcwd(cwd, sizeof cwd) ? cwd : NULL, &e) == 0) {
         if (strcmp(kind, "ids") == 0) {
             struct view v;

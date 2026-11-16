@@ -104,7 +104,7 @@ static const char *type_name(enum toml_type t)
 static int is_binary(const char *name)
 {
     for (size_t k = 0; harness_at(k); k++)
-        if (strcmp(harness_at(k)->binary, name) == 0)
+        if (harness_at(k)->binary && strcmp(harness_at(k)->binary, name) == 0)
             return 1;
     return 0;
 }
