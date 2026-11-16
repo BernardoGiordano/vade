@@ -2135,7 +2135,7 @@ static void test_digest_command(void)
     result_free(&r);
     r = CLI(NULL, "digest", "--frob");
     CHECK_INT(r.rc, 2);
-    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade digest [--once]\n");
+    CHECK_STR(r.err, "vade: unknown option '--frob'\nusage: vade digest [--once] [--json]\n");
     result_free(&r);
 
     r = CLI(NULL, "init");
@@ -2399,6 +2399,170 @@ static void test_lookup_marks_opened(void)
     test_home_end();
 }
 
+/* Each read has a JSON form, which a script gets on one line whatever the read found. */
+static void test_json_reads(void)
+{
+    const char *home = test_home_begin();
+    struct result r = CLI(NULL, "--json", "git", "merge");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.out, "");
+    CHECK(strstr(r.err, "run 'vade init'") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "--json");
+    CHECK_INT(r.rc, 2);
+    CHECK_STR(r.err, "usage: vade --json <query>\n");
+    result_free(&r);
+
+    r = CLI(NULL, "init");
+    result_free(&r);
+    r = CLI(NULL, "list", "--json");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "{\"entries\":[]}\n");
+    result_free(&r);
+    r = CLI(NULL, "new", "--json");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "{\"total\":0,\"queue\":[]}\n");
+    result_free(&r);
+
+    setenv("GIT_COMMITTER_DATE", "2026-11-01T09:00:00Z", 1);
+    r = CLI(merge_entry, "add");
+    result_free(&r);
+    setenv("GIT_COMMITTER_DATE", "2026-11-05T14:30:00Z", 1);
+    r = CLI(stale_entry, "add");
+    result_free(&r);
+    unsetenv("GIT_COMMITTER_DATE");
+
+    struct buf merge = BUF_INIT, jq = BUF_INIT, want = BUF_INIT;
+    buf_printf(&merge,
+               "{\"id\":\"git/merge-branch\",\"scope\":\"global\",\"project\":false,"
+               "\"path\":\"%s/kb/git/merge-branch.md\",\"tools\":[\"git\"],"
+               "\"aliases\":[\"merge two branches\"],"
+               "\"signatures\":[\"git:merge\",\"git:merge:--no-ff\"]",
+               home);
+    buf_printf(&jq,
+               "{\"id\":\"jq/raw-output\",\"scope\":\"global\",\"project\":false,"
+               "\"path\":\"%s/kb/jq/raw-output.md\",\"tools\":[\"jq\"],"
+               "\"aliases\":[\"print strings bare\"],\"signatures\":[\"jq::-r\"]",
+               home);
+
+    /* A lookup carries the card, and the words after --json are the query whatever they hold. */
+    r = CLI(NULL, "--json", "git", "merge", "--no-ff", "x");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.err, "");
+    buf_printf(&want,
+               "{\"query\":\"git merge --no-ff x\",\"tier\":\"signature\","
+               "\"several\":false,\"note\":null,\"suggest\":null,\"hits\":[%s,"
+               "\"exact\":true,\"fine\":\"git:merge:--no-ff\",\"card\":\"# git/merge-branch",
+               merge.ptr);
+    CHECK(strncmp(r.out, want.ptr, want.len) == 0);
+    CHECK(strstr(r.out, "- `--no-ff` keeps a merge commit.\\n") != NULL);
+    result_free(&r);
+
+    /* A miss exits 1 and still answers in JSON, with nothing on stderr. */
+    r = CLI(NULL, "--json", "frobnicate");
+    CHECK_INT(r.rc, 1);
+    CHECK_STR(r.err, "");
+    CHECK_STR(r.out, "{\"query\":\"frobnicate\",\"tier\":\"none\",\"several\":false,"
+                     "\"note\":\"No entry matches 'frobnicate'.\",\"suggest\":null,"
+                     "\"hits\":[]}\n");
+    result_free(&r);
+
+    /* A script's read teaches no alias, and counts as a lookup, never as the person's reading. */
+    r = CLI(NULL, "--json", "print", "strings", "without", "quotes");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.err, "");
+    CHECK(strstr(r.out, "\"id\":\"jq/raw-output\"") != NULL);
+    result_free(&r);
+    r = CLI(NULL, "list", "jq");
+    CHECK_STR(r.out, "jq/raw-output  print strings bare\n");
+    result_free(&r);
+    CHECK_INT(count("SELECT count(*) FROM lookups"), 2);
+    CHECK_INT(count("SELECT count(*) FROM opened"), 0);
+
+    /* list keeps its order and its filter, and --recent adds when each entry came. */
+    r = CLI(NULL, "list", "--json");
+    CHECK_INT(r.rc, 0);
+    buf_reset(&want);
+    buf_printf(&want, "{\"entries\":[%s},%s}]}\n", merge.ptr, jq.ptr);
+    CHECK_STR(r.out, want.ptr);
+    result_free(&r);
+    r = CLI(NULL, "list", "--json", "jq");
+    buf_reset(&want);
+    buf_printf(&want, "{\"entries\":[%s}]}\n", jq.ptr);
+    CHECK_STR(r.out, want.ptr);
+    result_free(&r);
+    r = CLI(NULL, "list", "--recent", "--json", "-n", "1");
+    CHECK_INT(r.rc, 0);
+    buf_reset(&want);
+    buf_printf(&want, "{\"entries\":[%s,\"added_ms\":1793889000000}]}\n", jq.ptr);
+    CHECK_STR(r.out, want.ptr);
+    result_free(&r);
+    r = CLI(NULL, "list", "--json", "-n", "1");
+    CHECK_INT(r.rc, 2);
+    result_free(&r);
+
+    /* new gives the queue whole, and -n cuts it while total still counts every row. */
+    r = CLI("{\"command\": \"tar -xzf a.tgz\", \"timestamp\": 1762437120}", "capture");
+    result_free(&r);
+    r = CLI("{\"command\": \"git gc\", \"timestamp\": 1762437180}", "capture");
+    result_free(&r);
+    r = CLI(NULL, "new", "--json", "-n", "1");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "{\"total\":2,\"queue\":[{\"signature\":\"git:gc\",\"tool\":\"git\","
+                     "\"example\":\"git gc\",\"count\":1,\"last_ms\":1762437180000,"
+                     "\"failed\":0,\"reason\":\"new command\"}]}\n");
+    result_free(&r);
+    r = CLI(NULL, "new", "--json", "--all");
+    CHECK(strstr(r.out, "\"signature\":\"tar::-f,-x,-z\"") != NULL);
+    result_free(&r);
+
+    /* digest answers with the week even when it holds nothing, except under --once. */
+    char week[DIGEST_WEEK_SIZE];
+    digest_week(now_ms(), week, sizeof week);
+    r = CLI(NULL, "digest", "--json");
+    CHECK_INT(r.rc, 0);
+    buf_reset(&want);
+    buf_printf(&want, "{\"week\":\"%s\",\"picks\":[]}\n", week);
+    CHECK_STR(r.out, want.ptr);
+    result_free(&r);
+    r = CLI(NULL, "digest", "--once", "--json");
+    CHECK_INT(r.rc, 0);
+    CHECK_STR(r.out, "");
+    result_free(&r);
+
+    /* A pick is its entry and what the digest says of it. No file gets the JSON. */
+    buf_reset(&want);
+    buf_printf(&want, "digest_file = \"%s/picks.md\"\n", home);
+    test_file("config.toml", want.ptr);
+    capture_recent("claude-code", "git merge --no-ff main", 0);
+    r = CLI(NULL, "digest", "--once", "--json");
+    CHECK_INT(r.rc, 0);
+    buf_reset(&want);
+    buf_printf(&want,
+               "{\"week\":\"%s\",\"picks\":[%s,\"signature\":\"git:merge:--no-ff\","
+               "\"example\":\"git merge --no-ff main\",\"runs\":1,\"flag\":\"--no-ff\","
+               "\"why\":\"`--no-ff` keeps a merge commit.\","
+               "\"goal\":\"Bring main into a feature branch.\"}]}\n",
+               week, merge.ptr);
+    CHECK_STR(r.out, want.ptr);
+    result_free(&r);
+    r = CLI(NULL, "digest", "--once", "--json");
+    CHECK_STR(r.out, "");
+    result_free(&r);
+    r = CLI(NULL, "digest", "--json");
+    CHECK_STR(r.out, want.ptr);
+    result_free(&r);
+    buf_reset(&want);
+    buf_printf(&want, "%s/picks.md", home);
+    CHECK(access(want.ptr, F_OK) != 0);
+    CHECK_INT(count("SELECT count(*) FROM opened"), 0);
+
+    buf_free(&merge);
+    buf_free(&jq);
+    buf_free(&want);
+    test_home_end();
+}
+
 static void test_sync_command(void)
 {
     const char *home = test_home_begin();
@@ -2626,7 +2790,7 @@ static void test_completion_command(void)
 
     /* vade help completes the commands it can describe, hidden ones left out. */
     r = CLI(NULL, "__complete", "commands");
-    CHECK(strncmp(r.out, "--full\n--raw\nlist\nwhy\n", 22) == 0);
+    CHECK(strncmp(r.out, "--full\n--raw\n--json\nlist\nwhy\n", 29) == 0);
     CHECK(strstr(r.out, "\nhelp\n") != NULL);
     CHECK(strstr(r.out, "\nmcp\n") != NULL);
     CHECK(strstr(r.out, "__") == NULL);
@@ -2732,8 +2896,8 @@ static void test_list_command(void)
     r = CLI(NULL, "list", "-n", "2");
     CHECK_INT(r.rc, 2);
     CHECK_STR(r.err, "vade: -n needs --recent\n"
-                     "usage: vade list [<tool>]\n"
-                     "       vade list --recent [-n N] [<tool>]\n");
+                     "usage: vade list [--json] [<tool>]\n"
+                     "       vade list --recent [-n N] [--json] [<tool>]\n");
     result_free(&r);
     r = CLI(NULL, "list", "--recent", "-n", "0");
     CHECK_INT(r.rc, 2);
@@ -2752,8 +2916,8 @@ static void test_list_command(void)
     r = CLI(NULL, "list", "--all");
     CHECK_INT(r.rc, 2);
     CHECK_STR(r.err, "vade: unknown option '--all'\n"
-                     "usage: vade list [<tool>]\n"
-                     "       vade list --recent [-n N] [<tool>]\n");
+                     "usage: vade list [--json] [<tool>]\n"
+                     "       vade list --recent [-n N] [--json] [<tool>]\n");
     result_free(&r);
 
     /* Entries from a project base come first, under titles that tell the bases apart. */
@@ -3270,6 +3434,7 @@ void suite_cli(void)
     RUN(test_digest_command);
     RUN(test_quiz_command);
     RUN(test_lookup_marks_opened);
+    RUN(test_json_reads);
     RUN(test_sync_command);
     RUN(test_completion_command);
     RUN(test_list_command);

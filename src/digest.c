@@ -102,15 +102,12 @@ int digest_peek(sqlite3 *db, const struct view *v, long long now_ms, const char 
     return picks->n ? 0 : choose(db, v, now_ms, picks, err);
 }
 
-/* One pick's section. Returns 0 when its entry can no longer be read. */
-static int render_pick(const struct view *v, const struct digest_pick *p, struct buf *out)
+/* Fill n for p. Returns 0 when its entry can no longer be read. */
+static int note_pick(const struct view *v, const struct digest_pick *p, struct digest_note *n)
 {
-    const struct view_item *it = NULL;
-    for (size_t k = 0; k < v->n && !it; k++)
-        if (strcmp(v->v[k].e->id, p->id) == 0)
-            it = &v->v[k];
+    const struct view_item *it = view_get(v, p->id);
     struct entry e;
-    struct buf ignored = BUF_INIT, example = BUF_INIT;
+    struct buf ignored = BUF_INIT;
     memset(&e, 0, sizeof e);
     int rc = it && kb_read_entry(it->kb, p->id, &e, &ignored) == 0;
     buf_free(&ignored);
@@ -118,23 +115,41 @@ static int render_pick(const struct view *v, const struct digest_pick *p, struct
         return 0;
 
     struct flag_note note;
-    one_line(p->example, EXAMPLE_MAX, &example);
-    buf_printf(out, "\n## %s\n\n- Command: `%s`, run %lld time%s\n", p->id, buf_str(&example),
-               p->runs, p->runs == 1 ? "" : "s");
+    char *goal = entry_section(e.body, "Goal");
+    memset(n, 0, sizeof *n);
+    n->pick = p;
+    n->item = it;
+    n->goal = goal ? entry_sentences(goal, 2) : NULL;
     if (entry_flag_note(e.body, p->fine, &note) == 0) {
-        buf_printf(out, "- Flag: `%s`\n- Why: %s\n", note.flag, note.why);
-        flag_note_free(&note);
-    } else {
-        char *goal = entry_section(e.body, "Goal");
-        char *brief = goal ? entry_sentences(goal, 2) : NULL;
-        if (brief)
-            buf_printf(out, "- Goal: %s\n", brief);
-        free(goal);
-        free(brief);
+        n->flag = note.flag;
+        n->why = note.why;
     }
-    buf_free(&example);
+    free(goal);
     entry_free(&e);
     return 1;
+}
+
+void digest_notes(const struct view *v, const struct digest_picks *picks, struct digest_notes *out)
+{
+    memset(out, 0, sizeof *out);
+
+    /* A stored week is read back with no limit, so the bound is kept here. */
+    for (size_t k = 0; k < picks->n && out->n < DIGEST_PICKS; k++) {
+        struct digest_note n;
+        if (note_pick(v, &picks->v[k], &n))
+            VEC_PUSH(out->v, out->n, out->cap, n);
+    }
+}
+
+void digest_notes_free(struct digest_notes *n)
+{
+    for (size_t k = 0; k < n->n; k++) {
+        free(n->v[k].flag);
+        free(n->v[k].why);
+        free(n->v[k].goal);
+    }
+    free(n->v);
+    memset(n, 0, sizeof *n);
 }
 
 void digest_render(const struct view *v, const char *week, const struct digest_picks *picks,
@@ -142,19 +157,25 @@ void digest_render(const struct view *v, const char *week, const struct digest_p
 {
     static const char *const counts[] = {"", "One operation", "Two operations", "Three operations"};
     _Static_assert(ARRAY_LEN(counts) == DIGEST_PICKS + 1, "a count for every number of picks");
-    struct buf sections = BUF_INIT;
-    size_t shown = 0;
-
-    /* A stored week is read back with no limit, so the bound is kept here. */
-    for (size_t k = 0; k < picks->n && shown < DIGEST_PICKS; k++)
-        shown += (size_t)render_pick(v, &picks->v[k], &sections);
-    if (shown > 0) {
+    struct digest_notes notes;
+    digest_notes(v, picks, &notes);
+    if (notes.n > 0)
         buf_printf(out,
                    "# vade digest %s\n\n"
                    "%s agents ran lately that vade has not seen you run.\n"
                    "`vade --full <id>` prints the whole entry.\n",
-                   week, counts[shown]);
-        buf_puts(out, sections.ptr);
+                   week, counts[notes.n]);
+    for (size_t k = 0; k < notes.n; k++) {
+        const struct digest_note *n = &notes.v[k];
+        struct buf example = BUF_INIT;
+        one_line(n->pick->example, EXAMPLE_MAX, &example);
+        buf_printf(out, "\n## %s\n\n- Command: `%s`, run %lld time%s\n", n->pick->id,
+                   buf_str(&example), n->pick->runs, n->pick->runs == 1 ? "" : "s");
+        if (n->flag)
+            buf_printf(out, "- Flag: `%s`\n- Why: %s\n", n->flag, n->why);
+        else if (n->goal)
+            buf_printf(out, "- Goal: %s\n", n->goal);
+        buf_free(&example);
     }
-    buf_free(&sections);
+    digest_notes_free(&notes);
 }

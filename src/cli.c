@@ -6,6 +6,7 @@
 #include "card.h"
 #include "complete.h"
 #include "config.h"
+#include "data.h"
 #include "digest.h"
 #include "doctor.h"
 #include "draft.h"
@@ -158,8 +159,9 @@ static int cmd_new(const struct cli_args *args, FILE *in, struct term *out, stru
         return 2;
     if (cli_opt(args, "--all"))
         limit = 0;
+    int json = cli_opt(args, "--json") != NULL;
 
-    struct buf e = BUF_INIT;
+    struct buf e = BUF_INIT, text = BUF_INIT;
     struct kbset kbs;
     sqlite3 *db = NULL;
     char cwd[PATH_MAX];
@@ -168,15 +170,19 @@ static int cmd_new(const struct cli_args *args, FILE *in, struct term *out, stru
         rc = capture_open(&db, &e);
         if (rc == 0)
             rc = worth_queue(db, &kbs, &rows, &e);
-        if (rc == 0 && rows.n == 0)
+        if (rc == 0 && rows.n == 0 && !json)
             rc = logdb_agents(db, add_count, &captured, &e);
         kbset_free(&kbs);
     }
     sqlite3_close(db);
+    if (rc == 0 && json)
+        rc = data_queue(&rows, limit, &text, &e);
     if (rc != 0)
         term_say(err, "%s", buf_str(&e));
 
-    if (rc == 0 && rows.n == 0 && captured == 0)
+    if (rc == 0 && json)
+        term_raw(out, text.ptr);
+    else if (rc == 0 && rows.n == 0 && captured == 0)
         term_line(
             out,
             "Nothing queued: vade has captured no commands yet. Run 'vade doctor' to see why.");
@@ -185,10 +191,11 @@ static int cmd_new(const struct cli_args *args, FILE *in, struct term *out, stru
                   "Nothing queued: vade has captured %lld command%s, and each has an entry, was "
                   "declined or is not worth one.",
                   captured, captured == 1 ? "" : "s");
-    if (rc == 0 && rows.n > 0)
+    if (rc == 0 && rows.n > 0 && !json)
         queue_table(&rows, limit, out);
     worth_list_free(&rows);
     buf_free(&e);
+    buf_free(&text);
     return rc == 0 ? 0 : 1;
 }
 
@@ -252,6 +259,7 @@ struct ctx {
     struct kbset kbs;
     struct model model;
     struct strlist opened; /* entries printed for the user to read */
+    struct strlist looked; /* entries a script read as JSON */
     int has_model;
     char today[16];
     char cwd[PATH_MAX];
@@ -276,18 +284,24 @@ static int ctx_open(struct ctx *c, struct term *err)
     return rc;
 }
 
-/* Remember what the user read, for vade quiz. Reading still works if this cannot. */
+/*
+ * Remember what the user read, for vade quiz, and count what a script read
+ * apart from it, as a lookup. Reading still works if this cannot.
+ */
 static void ctx_note_opened(struct ctx *c)
 {
     struct buf e = BUF_INIT;
     sqlite3 *db = NULL;
-    int rc = c->opened.n ? capture_open(&db, &e) : 0;
+    int rc = c->opened.n || c->looked.n ? capture_open(&db, &e) : 0;
     for (size_t k = 0; rc == 0 && k < c->opened.n; k++)
         rc = logdb_open_mark(db, c->opened.v[k], now_ms(), &e);
+    for (size_t k = 0; rc == 0 && k < c->looked.n; k++)
+        rc = logdb_lookup_mark(db, c->looked.v[k], now_ms(), &e);
     if (rc != 0)
         log_error("vade", buf_str(&e));
     sqlite3_close(db);
     strlist_free(&c->opened);
+    strlist_free(&c->looked);
     buf_free(&e);
 }
 
@@ -807,6 +821,43 @@ static int cmd_raw(const struct cli_args *args, FILE *in, struct term *out, stru
     return cmd_query(args, SHOW_RAW, in, out, err);
 }
 
+/*
+ * vade --json <query>: what lookup_query returns, for a script. It lists
+ * alternatives and never asks, and it teaches no alias, since a script may send
+ * a query as it is typed.
+ */
+static int cmd_json(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
+{
+    (void)in;
+    struct buf q = BUF_INIT;
+    struct ctx c;
+    join_words(args, &q);
+    if (q.len == 0) {
+        buf_free(&q);
+        return usage(args->cmd, err);
+    }
+    int rc = ctx_open(&c, err) == 0 && ctx_has_kb(&c, err) ? 0 : 1;
+    if (rc == 0) {
+        struct view v;
+        struct lookup l;
+        struct buf text = BUF_INIT, e = BUF_INIT;
+        kbset_view(&c.kbs, &v);
+        lookup_query(&v, q.ptr, &l);
+        if (data_lookup(&l, q.ptr, &c.looked, &text, &e) == 0)
+            term_raw(out, text.ptr);
+        else
+            term_say(err, "%s", buf_str(&e));
+        rc = text.len && l.n ? 0 : 1;
+        buf_free(&text);
+        buf_free(&e);
+        lookup_free(&l);
+        view_free(&v);
+    }
+    ctx_close(&c);
+    buf_free(&q);
+    return rc;
+}
+
 /* vade list ---------------------------------------------------------------- */
 
 /* An entry's aliases, "; " between them. */
@@ -863,27 +914,35 @@ static void recent_table(const struct view *v, const long long *added, size_t li
     term_table_free(&tb);
 }
 
-/* Print v newest first. Returns 0, or 1 with what went wrong said. */
-static int list_recent(struct ctx *c, struct view *v, size_t limit, struct term *out,
-                       struct term *err)
+/* Print v, newest first when recent is set, as a table or as JSON. Returns 0, or 1 with what
+   went wrong said. */
+static int list_print(struct ctx *c, struct view *v, int recent, size_t limit, int json,
+                      struct term *out, struct term *err)
 {
-    long long *added = xreallocarray(NULL, v->n + 1, sizeof *added);
-    struct buf e = BUF_INIT;
-    int rc = view_newest(v, &c->kbs, added, &e) == 0 ? 0 : 1;
-    if (rc == 0)
+    long long *added = recent ? xreallocarray(NULL, v->n + 1, sizeof *added) : NULL;
+    struct buf e = BUF_INIT, text = BUF_INIT;
+    int rc = recent ? view_newest(v, &c->kbs, added, &e) : 0;
+    if (rc == 0 && json)
+        rc = data_list(v, added, recent ? limit : 0, &text, &e);
+    if (rc != 0)
+        term_say(err, "%s", buf_str(&e));
+    else if (json)
+        term_raw(out, text.ptr);
+    else if (recent)
         recent_table(v, added, limit, out);
     else
-        term_say(err, "%s", buf_str(&e));
+        list_table(v, out);
     free(added);
     buf_free(&e);
-    return rc;
+    buf_free(&text);
+    return rc == 0 ? 0 : 1;
 }
 
 static int cmd_list(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
     const char *tool = args->n ? args->words[0] : NULL;
-    int recent = cli_opt(args, "--recent") != NULL;
+    int recent = cli_opt(args, "--recent") != NULL, json = cli_opt(args, "--json") != NULL;
     size_t limit = RECENT_SHOWN;
     if (count_opt(args, "-n", &limit, err) != 0)
         return 2;
@@ -897,13 +956,10 @@ static int cmd_list(const struct cli_args *args, FILE *in, struct term *out, str
         struct view all, v;
         kbset_view(&c.kbs, &all);
         view_involving(&all, tool, &v);
-        if (v.n && recent) {
-            rc = list_recent(&c, &v, limit, out, err);
-            if (rc == 0)
+        if (v.n || json) {
+            rc = list_print(&c, &v, recent, limit, json, out, err);
+            if (rc == 0 && !json)
                 term_hint(out, "vade <id>", "reads one");
-        } else if (v.n) {
-            list_table(&v, out);
-            term_hint(out, "vade <id>", "reads one");
         } else if (tool) {
             term_line(out, "No entry involves '%s'.", tool);
         } else {
@@ -1394,7 +1450,7 @@ static int digest_deliver(const char *file, const char *text, long long now, str
 static int cmd_digest(const struct cli_args *args, FILE *in, struct term *out, struct term *err)
 {
     (void)in;
-    int once = cli_opt(args, "--once") != NULL;
+    int once = cli_opt(args, "--once") != NULL, json = cli_opt(args, "--json") != NULL;
     if (once && disabled())
         return 0;
 
@@ -1422,16 +1478,26 @@ static int cmd_digest(const struct cli_args *args, FILE *in, struct term *out, s
             rc = digest_get(db, &v, now, week, &picks, &e);
         if (rc == 0 && picks.n)
             rc = logdb_digest_claim(db, week, now, &claimed, &e);
-        if (rc == 0)
+        if (rc == 0 && json)
+            rc = data_digest(&v, week, &picks, &text, &e);
+        else if (rc == 0)
             digest_render(&v, week, &picks, &text);
         if (rc != 0)
             term_say(err, "%s", buf_str(&e));
     }
-    if (rc == 0 && !text.len && !once)
+
+    /* A script gets the week as data, and its reads count as lookups. The file is the
+       person's copy, so only a digest a person reads lands there. */
+    if (rc == 0 && json && (claimed || !once)) {
+        term_raw(out, text.ptr);
+        for (size_t k = 0; k < picks.n; k++)
+            strlist_add(&c.looked, picks.v[k].id);
+    }
+    if (rc == 0 && !json && !text.len && !once)
         term_line(
             out, "Nothing for this week: agents ran nothing new that has an entry and has not been "
                  "in a digest.");
-    if (rc == 0 && text.len && (claimed || !once)) {
+    if (rc == 0 && !json && text.len && (claimed || !once)) {
         term_markdown(out, text.ptr);
         if (c.cfg.digest_file && digest_deliver(c.cfg.digest_file, text.ptr, now, err) != 0)
             rc = 1;
@@ -2434,12 +2500,24 @@ static const struct cli_command commands[] = {
         .run = cmd_raw,
     },
     {
+        .name = "--json",
+        .group = CLI_LOOKUP,
+        .usage = "--json <query>",
+        .summary = "what a query finds, as JSON for a script",
+        .read = CLI_TEXT,
+        .least = 1,
+        .most = CLI_MANY,
+        .dynamic = "ids",
+        .run = cmd_json,
+    },
+    {
         .name = "list",
         .group = CLI_LOOKUP,
-        .usage = "list [<tool>]\nlist --recent [-n N] [<tool>]",
+        .usage = "list [--json] [<tool>]\nlist --recent [-n N] [--json] [<tool>]",
         .summary = "the entries, or those that involve a tool",
         .flags = {{"--recent", NULL, "newest first, with when each entry was added"},
-                  {"-n", "N", "with --recent, show the newest N (default " STR(RECENT_SHOWN) ")"}},
+                  {"-n", "N", "with --recent, show the newest N (default " STR(RECENT_SHOWN) ")"},
+                  {"--json", NULL, "print the entries as JSON for a script"}},
         .most = 1,
         .dynamic = "tools",
         .fits = word_tool,
@@ -2460,19 +2538,21 @@ static const struct cli_command commands[] = {
     {
         .name = "new",
         .group = CLI_LOOKUP,
-        .usage = "new [-n N | --all]",
+        .usage = "new [-n N | --all] [--json]",
         .summary = "operations you run most and have never written up",
         .flags = {{"-n", "N", "show the first N (default " STR(QUEUE_SHOWN) ")"},
-                  {"--all", NULL, "show the whole queue"}},
+                  {"--all", NULL, "show the whole queue"},
+                  {"--json", NULL, "print the queue as JSON for a script"}},
         .fits = word_none,
         .run = cmd_new,
     },
     {
         .name = "digest",
         .group = CLI_LOOKUP,
-        .usage = "digest [--once]",
+        .usage = "digest [--once] [--json]",
         .summary = "this week's picks",
-        .flags = {{"--once", NULL, "print them only the first time they are asked for"}},
+        .flags = {{"--once", NULL, "print them only the first time they are asked for"},
+                  {"--json", NULL, "print them as JSON for a script"}},
         .fits = word_none,
         .run = cmd_digest,
     },

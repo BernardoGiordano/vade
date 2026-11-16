@@ -107,6 +107,7 @@ void suite_hook(void);
 void suite_install(void);
 void suite_mcp(void);
 void suite_digest(void);
+void suite_data(void);
 void suite_quiz(void);
 void suite_sync(void);
 void suite_complete(void);

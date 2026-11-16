@@ -165,6 +165,11 @@ expect_not "$("$VADE" git merge --no-ff topic)" "id: git/merge-branch" "a lookup
 expect_has "$("$VADE" --full git/merge-branch)" "## Why these flags" "--full prints every section"
 expect_has "$("$VADE" --raw git/merge-branch)" "id: git/merge-branch" "--raw prints the file"
 expect_has "$("$VADE" combine branches)" "# git/merge-branch" "lookup by alias"
+expect_has "$("$VADE" --json combine branches)" '"tier":"alias","several":false' "lookup as JSON"
+expect_has "$("$VADE" list --json)" '{"entries":[{"id":"git/merge-branch","scope":"global"' \
+    "list as JSON"
+expect_has "$("$VADE" new --json)" '"queue":[' "the queue as JSON"
+expect_has "$("$VADE" digest --json)" '"picks":[' "the digest as JSON"
 expect_has "$(cat "$VADE_HOME/kb/index.tsv")" \
     "git/merge-branch	git	merge two branches|combine branches	git:merge|git:merge:--no-ff" \
     "index.tsv row"
@@ -739,7 +744,8 @@ if command -v bash >/dev/null 2>&1; then
     ' sh "$VADE")
     expect_eq "$got" "sync
 tar/extract-archive
---once" "bash completes commands, ids and flags"
+--once
+--json" "bash completes commands, ids and flags"
 
     # A queued signature with a colon, and one that tries to run a command.
     printf '{"command": "git rebase --autosquash main", "agent": "t"}' | "$VADE" capture
@@ -763,7 +769,8 @@ if command -v zsh >/dev/null 2>&1; then
         _vade_words digest
     ' sh "$VADE")
     expect_eq "$got" "_vade: function
---once" "zsh loads the completion"
+--once
+--json" "zsh loads the completion"
 fi
 
 # Lookup: English after a tool, a near miss, and words that name commands.

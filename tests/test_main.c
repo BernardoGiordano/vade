@@ -261,6 +261,7 @@ int main(int argc, char *argv[])
     suite_mcp();
     suite_worth();
     suite_digest();
+    suite_data();
     suite_quiz();
     suite_sync();
     suite_complete();

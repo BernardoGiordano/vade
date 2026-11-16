@@ -28,7 +28,27 @@ int digest_get(sqlite3 *db, const struct view *v, long long now_ms, const char *
 int digest_peek(sqlite3 *db, const struct view *v, long long now_ms, const char *week,
                 struct digest_picks *picks, struct buf *err);
 
-/* The digest as Markdown. Leaves out picks whose entry is gone; empty when none remain. */
+/* What the digest says of one pick. */
+struct digest_note {
+    const struct digest_pick *pick;
+    const struct view_item *item;
+    char *flag; /* the flag that carries the meaning, or NULL when the entry names none */
+    char *why;  /* what the entry says of it */
+    char *goal; /* the first two sentences of the entry's goal, or NULL */
+};
+
+struct digest_notes {
+    struct digest_note *v;
+    size_t n;
+    size_t cap;
+};
+
+/* What a digest shows: up to DIGEST_PICKS picks, in order, leaving out any whose entry is gone.
+   The notes point into v and picks. */
+void digest_notes(const struct view *v, const struct digest_picks *picks, struct digest_notes *out);
+void digest_notes_free(struct digest_notes *n);
+
+/* The digest as Markdown, empty when it shows no pick. */
 void digest_render(const struct view *v, const char *week, const struct digest_picks *picks,
                    struct buf *out);
 
