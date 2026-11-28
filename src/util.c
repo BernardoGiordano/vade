@@ -395,14 +395,16 @@ void shell_quote(const char *s, struct buf *out)
 }
 
 /*
- * path made absolute against the working directory, when it names an executable.
- * Symlinks stay as written, so a link a package manager keeps in place, such as
- * /opt/homebrew/bin/vade, outlives the versioned file behind it. "." and ".." go
- * lexically.
+ * path made absolute against the working directory, when it names an executable
+ * file. Symlinks stay as written, so a link a package manager keeps in place,
+ * such as /opt/homebrew/bin/vade, outlives the versioned file behind it. "."
+ * goes lexically, and ".." after a link climbs from its target, as the kernel's
+ * lookup does.
  */
 static int resolve(const char *path, struct buf *out)
 {
-    char cwd[PATH_MAX];
+    char cwd[PATH_MAX], target[PATH_MAX];
+    struct stat st;
     if (path[0] != '/' && !getcwd(cwd, sizeof cwd))
         return -1;
     struct buf full = BUF_INIT, clean = BUF_INIT;
@@ -411,6 +413,11 @@ static int resolve(const char *path, struct buf *out)
         p += strspn(p, "/");
         size_t n = strcspn(p, "/");
         if (n == 2 && p[0] == '.' && p[1] == '.') {
+            if (clean.len && lstat(clean.ptr, &st) == 0 && S_ISLNK(st.st_mode) &&
+                realpath(clean.ptr, target)) {
+                buf_reset(&clean);
+                buf_puts(&clean, target);
+            }
             char *up = clean.len ? strrchr(clean.ptr, '/') : NULL;
             if (up) {
                 clean.len = (size_t)(up - clean.ptr);
@@ -424,7 +431,9 @@ static int resolve(const char *path, struct buf *out)
     }
     if (!clean.len)
         buf_putc(&clean, '/');
-    int rc = access(clean.ptr, X_OK) == 0 ? 0 : -1;
+    /* A directory passes access(X_OK) too, but exec skips it. */
+    int rc =
+        stat(clean.ptr, &st) == 0 && S_ISREG(st.st_mode) && access(clean.ptr, X_OK) == 0 ? 0 : -1;
     if (rc == 0)
         buf_puts(out, clean.ptr);
     buf_free(&full);

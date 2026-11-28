@@ -233,6 +233,13 @@ static void test_self_path(void)
     self_path("./bin/missing", &b);
     CHECK_STR(b.ptr, "./bin/missing");
 
+    /* ".." after a linked directory climbs from where the link points. */
+    test_file("deep/sub/.keep", "");
+    CHECK_INT(symlink("deep/sub", "hop"), 0);
+    buf_reset(&b);
+    self_path("hop/../../bin/tool", &b);
+    CHECK_STR(b.ptr, want.ptr);
+
     /* A link stays a link, as /opt/homebrew/bin/vade must outlive its Cellar version. */
     CHECK_INT(symlink(want.ptr, "bin/link"), 0);
     buf_reset(&b);
@@ -241,9 +248,11 @@ static void test_self_path(void)
     self_path("./bin/link", &b);
     CHECK_STR(b.ptr, want.ptr);
 
-    /* So does a linked directory on PATH, as a Nix profile's bin is. */
+    /* So does a linked directory on PATH, as a Nix profile's bin is. A directory
+       named like the program, earlier on PATH, is not the program. */
     CHECK_INT(symlink("bin", "profile"), 0);
-    buf_printf(&path, "/nonexistent::%s/profile", real);
+    test_file("shadow/tool/.keep", "");
+    buf_printf(&path, "/nonexistent:%s/shadow::%s/profile", real, real);
     setenv("PATH", path.ptr, 1);
     buf_reset(&b);
     buf_reset(&want);
