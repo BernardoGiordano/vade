@@ -1,4 +1,4 @@
-<h1 align="center">vade</h1>
+<h1 align="center">vade <i>mecum</i></h1>
 
 <p align="center">
   <strong>Your coding agent runs hundreds of shell commands a week.<br>vade writes down the ones you should know.</strong>
