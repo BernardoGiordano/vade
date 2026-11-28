@@ -274,7 +274,7 @@ static int sets_flag(const char *w, const char *opt)
 
 /*
  * Redact w[k] by the rows for the tool named at w[t]. *claimed says a row read
- * w[k] as a value, which keeps the generic rules away from it.
+ * w[k] as a value, which keeps the name rules away from it and the next word.
  */
 static char *by_rows(const char *const *w, size_t n, size_t t, size_t k, int *claimed)
 {
@@ -526,11 +526,18 @@ static int in_charset(char c, enum charset cs)
     return 0;
 }
 
-/* Length of a known token shape starting at s, or 0. */
-static size_t shape_at(const char *s)
+/*
+ * Length of a known token shape starting at s, or 0. Mid-word, as in xghp_...,
+ * only a prefix of four bytes or more that ends in a separator counts, since
+ * no identifier holds one; sk- would match inside mask-.
+ */
+static size_t shape_at(const char *s, int mid_word)
 {
     for (size_t k = 0; k < ARRAY_LEN(shapes); k++) {
         size_t plen = strlen(shapes[k].prefix), run = 0, dots = 0;
+        char last = shapes[k].prefix[plen - 1];
+        if (mid_word && (plen < 4 || (last != '_' && last != '-')))
+            continue;
         if (strncmp(s, shapes[k].prefix, plen) != 0)
             continue;
         while (s[plen + run] && in_charset(s[plen + run], shapes[k].cs))
@@ -549,7 +556,7 @@ static void rule_shapes(struct buf *cur)
     struct buf out = BUF_INIT;
     const char *s = cur->ptr;
     for (size_t i = 0; i < cur->len;) {
-        size_t len = (i == 0 || !isalnum((unsigned char)s[i - 1])) ? shape_at(s + i) : 0;
+        size_t len = shape_at(s + i, i > 0 && isalnum((unsigned char)s[i - 1]));
         if (len) {
             buf_puts(&out, REDACTED);
             i += len;
@@ -608,7 +615,7 @@ static int run_char(char c)
 
 static void rule_entropy(struct buf *cur)
 {
-    const char *s = cur->ptr;
+    const char *s = buf_str(cur);
     if (strpbrk(s, "/ \t\n"))
         return;
     struct buf out = BUF_INIT;
@@ -690,6 +697,13 @@ size_t redact_command(const char *const *w, size_t n, char **out)
             r = by_name(w[k], k && !prev_claimed ? w[k - 1] : NULL);
         if (!claimed && !r)
             r = redact_word(w[k]);
+
+        /* A row finds its value, not a token elsewhere in the word, as in -u ghp_...:x. */
+        char *more = claimed ? redact_word(r ? r : w[k]) : NULL;
+        if (more) {
+            free(r);
+            r = more;
+        }
         set_out(out, k, r, w[k], &changed);
         prev_claimed = claimed;
         if (has_rows(sig_basename(w[k])))

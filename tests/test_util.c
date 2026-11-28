@@ -1,6 +1,7 @@
 #include "test.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -215,7 +216,7 @@ static void test_self_path(void)
 {
     const char *home = test_home_begin();
     struct buf b = BUF_INIT, want = BUF_INIT, path = BUF_INIT;
-    char real[1024];
+    char real[PATH_MAX];
     char *saved = getenv("PATH") ? xstrdup(getenv("PATH")) : NULL;
     chmod(test_file("bin/tool", "#!/bin/sh\n"), 0755);
     test_file("bin/plain", "");

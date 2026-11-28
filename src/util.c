@@ -38,7 +38,8 @@ void *xreallocarray(void *p, size_t n, size_t size)
 {
     if (size && n > SIZE_MAX / size)
         die_oom();
-    p = realloc(p, n * size ? n * size : 1);
+    size_t bytes = n * size;
+    p = realloc(p, bytes ? bytes : 1);
     if (!p)
         die_oom();
     return p;

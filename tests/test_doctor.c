@@ -19,7 +19,7 @@
 struct fixture {
     char home[1024];
     char vade[1024];
-    char claude[1024];
+    char claude[1024 + sizeof "/.claude"]; /* home and its suffix always fit */
 };
 
 static void fixture_begin(struct fixture *f)

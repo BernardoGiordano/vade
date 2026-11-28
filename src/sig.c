@@ -674,9 +674,11 @@ int sig_embedded(const char *const *argv, size_t argc, size_t from, size_t *star
 static int global_option(const struct spec *sp, const char *w)
 {
     char f[64];
-    const char attached[3] = {w[0], w[1], '\0'};
     if (!sig_flag(w, f, sizeof f))
         return 0;
+
+    /* sig_flag holds w to two bytes at least. */
+    const char attached[3] = {w[0], w[1], '\0'};
     if (word_in(sp->valopts, f) || word_in(sp->valopts, attached))
         return 1;
     for (size_t k = 0; k < ARRAY_LEN(global_switches); k++)

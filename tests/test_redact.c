@@ -69,9 +69,11 @@ static void test_words(void)
         {"{\"password\":\"hunter2\"}", "{\"password\":\"<redacted>\"}"},
         {"{\"user\":\"bob\",\"api_key\":\"k1\"}", "{\"user\":\"bob\",\"api_key\":\"<redacted>\"}"},
 
-        /* Known token shapes, anywhere in a word but never mid-identifier. */
+        /* Known token shapes, anywhere in a word; mid-word only behind a distinctive prefix. */
         {GHP, "<redacted>"},
         {"url=" GHP, "url=<redacted>"},
+        {"x" GHP, "x<redacted>"},
+        {"xxoxb-1234567890-abcdef", "x<redacted>"},
         {"ghp_short", NULL},
         {"AKIAIOSFODNN7EXAMPLE", "<redacted>"},
         {"xoxb-1234567890-abcdef", "<redacted>"},
@@ -195,6 +197,9 @@ static void test_commands(void)
         {"curl -u user: x", NULL},
         {"curl -uuser:pw x", "curl -uuser:<redacted> x"},
         {"curl -uuser x", NULL},
+        {"curl -u " GHP ":x-oauth-basic x", "curl -u <redacted>:<redacted> x"},
+        {"curl -u " GHP " x", "curl -u <redacted> x"},
+        {"curl -u" GHP " x", "curl -u<redacted> x"},
         {"curl -d '{\"password\":\"hunter2\"}' x", "curl -d {\"password\":\"<redacted>\"} x"},
         {"docker login -u a -p secretvalue", "docker login -u a -p <redacted>"},
         {"docker login -psecretvalue r", "docker login -p<redacted> r"},

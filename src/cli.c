@@ -1427,6 +1427,15 @@ static int disabled(void)
     return off && *off && strcmp(off, "0") != 0;
 }
 
+/* The pattern comes from config.toml, so no compiler can check it. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+static size_t stamp(char *out, size_t n, const char *pattern, const struct tm *tm)
+{
+    return strftime(out, n, pattern, tm);
+}
+#pragma GCC diagnostic pop
+
 /* Write the digest to digest_file, whose strftime patterns take the time now, so %G-W%V names
    one file a week. */
 static int digest_deliver(const char *file, const char *text, long long now, struct term *err)
@@ -1436,7 +1445,7 @@ static int digest_deliver(const char *file, const char *text, long long now, str
     time_t t = (time_t)(now / 1000);
     struct tm tm;
     int rc = -1;
-    if (*file && (!localtime_r(&t, &tm) || strftime(named, sizeof named, file, &tm) == 0))
+    if (*file && (!localtime_r(&t, &tm) || stamp(named, sizeof named, file, &tm) == 0))
         term_say(err, "digest_file is longer than a path can be: %s", file);
     else if (config_path("digest_file", named, &path, &e) != 0)
         term_say(err, "%s", e.ptr);
