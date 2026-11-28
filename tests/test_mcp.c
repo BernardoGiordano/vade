@@ -70,7 +70,7 @@ static void test_protocol(void)
          NULL,
          "\"result\":{\"protocolVersion\":\"2025-06-18\","
          "\"capabilities\":{\"tools\":{\"listChanged\":false}},"
-         "\"serverInfo\":{\"name\":\"vade\",\"title\":\"vade\",\"version\":\"0.1.0\"},"
+         "\"serverInfo\":{\"name\":\"vade\",\"title\":\"vade\",\"version\":\"1.0.0\"},"
          "\"instructions\":\"vade is the user's handbook"},
         {"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\", \"params\":"
          " {\"protocolVersion\": \"2099-01-01\"}}",

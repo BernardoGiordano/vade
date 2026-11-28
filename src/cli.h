@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#define VADE_VERSION "0.1.0"
+#define VADE_VERSION "1.0.0"
 
 /* The hidden command that makes vade the detached worker of vade hook. */
 #define CLI_HOOK_WORKER "__hook-worker"

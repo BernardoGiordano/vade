@@ -53,7 +53,7 @@ wait_for() {
 
 # vade ------------------------------------------------------------------------
 
-expect_eq "$("$VADE" --version)" "vade 0.1.0" "version"
+expect_eq "$("$VADE" --version)" "vade 1.0.0" "version"
 
 # The command reference shows every command the table offers.
 COMMANDS_DOC="$(dirname "$0")/../docs/commands.md"
