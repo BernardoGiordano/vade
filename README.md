@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/BernardoGiordano/vade/actions/workflows/ci.yml"><img src="https://github.com/BernardoGiordano/vade/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-0.1.0-blue" alt="Version 0.1.0">
+  <img src="https://img.shields.io/badge/version-1.0.0-blue" alt="Version 1.0.0">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS and Linux">
   <img src="https://img.shields.io/badge/C11-one%20dependency%3A%20SQLite-555" alt="C11, one dependency: SQLite">
@@ -43,7 +43,13 @@ An agent that fixes your build often runs a command you have never seen, with fl
 
 ## Quick start
 
-vade builds from source on macOS and Linux. It needs a C11 compiler, `make` and SQLite 3.37 or newer, and `git` at run time.
+Install vade with Homebrew.
+
+```sh
+brew install bernardogiordano/tap/vade
+```
+
+Or build it from source on macOS and Linux, with a C11 compiler, `make` and SQLite 3.37 or newer. vade needs `git` at run time either way.
 
 ```sh
 git clone https://github.com/BernardoGiordano/vade.git
@@ -252,11 +258,11 @@ Set `VADE_DISABLE=1`. Hooks and `vade-sh` then capture nothing and write no entr
 
 ## Status
 
-vade 0.1.0 has no tagged release yet, so you build it from source. These parts are still missing or unconfirmed.
+These parts of vade 1.0.0 are still missing or unconfirmed.
 
 - Shell capture covers zsh and bash, not fish.
 - The Cursor and Claude Desktop setups follow those agents' docs, and no real run has confirmed them yet.
-- There are no release binaries or Homebrew formula yet.
+- The Homebrew formula is tested on macOS, not yet on Linux.
 
 ## Contributing
 

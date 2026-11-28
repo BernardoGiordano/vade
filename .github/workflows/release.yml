@@ -1,0 +1,64 @@
+name: release
+
+# A pushed tag vX.Y.Z publishes a GitHub release and points the Homebrew
+# formula in BernardoGiordano/homebrew-tap at the tag's source tarball.
+# HOMEBREW_TAP_TOKEN is a fine-grained token with write access to that
+# repository's contents.
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      TAP: bernardogiordano/tap
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test under ASan and UBSan
+        run: make WERROR=1 test
+
+      - name: Check the tag against VADE_VERSION
+        run: test "$(build/san/vade --version)" = "vade ${GITHUB_REF_NAME#v}"
+
+      - name: Point the formula at the tag
+        run: |
+          url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
+          brew tap "$TAP"
+          cd "$(brew --repository "$TAP")"
+          sed -i '' -e "s|^  url \".*\"|  url \"$url\"|" \
+                    -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" Formula/vade.rb
+          git diff
+
+      - name: Install, test and audit the formula
+        run: |
+          brew install --build-from-source "$TAP/vade"
+          brew test "$TAP/vade"
+          brew audit --strict "$TAP/vade"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+              --title "vade ${GITHUB_REF_NAME#v}"
+
+      - name: Push the formula
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          cd "$(brew --repository "$TAP")"
+          git diff --quiet && exit 0
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -am "vade ${GITHUB_REF_NAME#v}"
+          git push "https://x-access-token:$TAP_TOKEN@github.com/BernardoGiordano/homebrew-tap.git" HEAD:main
