@@ -55,14 +55,12 @@ wait_for() {
 
 expect_eq "$("$VADE" --version)" "vade 0.1.0" "version"
 
-# The README, kept out of git, shows every command the table offers.
-README="$(dirname "$0")/../README.md"
-if [ -f "$README" ]; then
-    for cmd in $("$VADE" __complete commands); do
-        grep -qF -- "\`vade $cmd" "$README" || fail "README never shows vade $cmd"
-        ok
-    done
-fi
+# The command reference shows every command the table offers.
+COMMANDS_DOC="$(dirname "$0")/../docs/commands.md"
+for cmd in $("$VADE" __complete commands); do
+    grep -qF -- "\`vade $cmd" "$COMMANDS_DOC" || fail "docs/commands.md never shows vade $cmd"
+    ok
+done
 expect_has "$("$VADE" write --help)" "  --dry-run " "write --help lists its options"
 
 set +e; "$VADE" --frob 2>/dev/null; rc=$?; set -e
