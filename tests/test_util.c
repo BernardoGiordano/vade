@@ -222,15 +222,31 @@ static void test_self_path(void)
     CHECK(realpath(home, real) != NULL);
     buf_printf(&want, "%s/bin/tool", real);
 
+    /* A relative path joins the working directory, with "." and ".." taken out. */
     self_path("./bin/tool", &b);
+    CHECK_STR(b.ptr, want.ptr);
+    buf_reset(&b);
+    self_path("bin/.//../bin/tool", &b);
     CHECK_STR(b.ptr, want.ptr);
     buf_reset(&b);
     self_path("./bin/missing", &b);
     CHECK_STR(b.ptr, "./bin/missing");
 
-    buf_printf(&path, "/nonexistent::%s/bin", home);
+    /* A link stays a link, as /opt/homebrew/bin/vade must outlive its Cellar version. */
+    CHECK_INT(symlink(want.ptr, "bin/link"), 0);
+    buf_reset(&b);
+    buf_reset(&want);
+    buf_printf(&want, "%s/bin/link", real);
+    self_path("./bin/link", &b);
+    CHECK_STR(b.ptr, want.ptr);
+
+    /* So does a linked directory on PATH, as a Nix profile's bin is. */
+    CHECK_INT(symlink("bin", "profile"), 0);
+    buf_printf(&path, "/nonexistent::%s/profile", real);
     setenv("PATH", path.ptr, 1);
     buf_reset(&b);
+    buf_reset(&want);
+    buf_printf(&want, "%s/profile/tool", real);
     self_path("tool", &b);
     CHECK_STR(b.ptr, want.ptr);
     buf_reset(&b);

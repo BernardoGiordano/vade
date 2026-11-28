@@ -124,7 +124,9 @@ void buf_replace_all(const char *text, const struct strlist *names, const char *
 /* s on one line, cut to at most max bytes on a UTF-8 boundary with "..." after the cut. */
 void one_line(const char *s, size_t max, struct buf *out);
 
-/* Absolute path of this program from argv[0], searching PATH for a bare name; argv0 if not found.
+/*
+ * Absolute path of this program from argv[0], searching PATH for a bare name; argv0 if not
+ * found. Symlinks stay unresolved, so the path survives a package manager's upgrade.
  */
 void self_path(const char *argv0, struct buf *out);
 

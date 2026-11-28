@@ -197,6 +197,17 @@ static void test_path(void)
     CHECK_INT(shim_path(vade.ptr, &out), 0);
     CHECK(strstr(out.ptr, "/beside/vade-sh") != NULL);
 
+    /* Then beside the file a lone link to vade points at. */
+    chmod(test_file("build/vade", "#!/bin/sh\n"), 0755);
+    chmod(test_file("build/vade-sh", "#!/bin/sh\n"), 0755);
+    test_file("links/.keep", "");
+    CHECK_INT(symlink("../build/vade", "links/vade"), 0);
+    buf_reset(&out);
+    buf_reset(&vade);
+    buf_printf(&vade, "%s/links/vade", home);
+    CHECK_INT(shim_path(vade.ptr, &out), 0);
+    CHECK(strstr(out.ptr, "/build/vade-sh") != NULL);
+
     /* Then PATH, for a vade with no shim beside it or no known directory. */
     buf_reset(&out);
     buf_reset(&vade);

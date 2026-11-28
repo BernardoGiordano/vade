@@ -56,15 +56,24 @@ const char *shim_real_shell(void)
     return "/bin/sh";
 }
 
-int shim_path(const char *vade, struct buf *out)
+static int beside(const char *vade, struct buf *out)
 {
     const char *slash = strrchr(vade, '/');
-    if (slash) {
-        buf_printf(out, "%.*s/vade-sh", (int)(slash - vade), vade);
-        if (access(out->ptr, X_OK) == 0)
-            return 0;
-        buf_reset(out);
-    }
+    if (!slash)
+        return -1;
+    buf_printf(out, "%.*s/vade-sh", (int)(slash - vade), vade);
+    if (access(out->ptr, X_OK) == 0)
+        return 0;
+    buf_reset(out);
+    return -1;
+}
+
+int shim_path(const char *vade, struct buf *out)
+{
+    /* A link to vade alone, such as ~/bin/vade into a build, finds the shim beside its target. */
+    char real[PATH_MAX];
+    if (beside(vade, out) == 0 || (realpath(vade, real) && beside(real, out) == 0))
+        return 0;
     self_path("vade-sh", out);
     if (strchr(buf_str(out), '/') && access(out->ptr, X_OK) == 0)
         return 0;

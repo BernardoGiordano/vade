@@ -30,7 +30,10 @@ int shim_worker(char *const argv[]);
 /* The work done by the worker. Returns 0 when the capture was handled. */
 int shim_capture(const char *script);
 
-/* vade-sh beside the vade at this path, else on PATH. Returns -1 when neither is there. */
+/*
+ * vade-sh beside the vade at this path, else beside the file it links to, else on PATH.
+ * Returns -1 when none has it.
+ */
 int shim_path(const char *vade, struct buf *out);
 
 /*

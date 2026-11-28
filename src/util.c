@@ -393,13 +393,42 @@ void shell_quote(const char *s, struct buf *out)
     buf_putc(out, '\'');
 }
 
+/*
+ * path made absolute against the working directory, when it names an executable.
+ * Symlinks stay as written, so a link a package manager keeps in place, such as
+ * /opt/homebrew/bin/vade, outlives the versioned file behind it. "." and ".." go
+ * lexically.
+ */
 static int resolve(const char *path, struct buf *out)
 {
-    char resolved[PATH_MAX];
-    if (access(path, X_OK) != 0 || !realpath(path, resolved))
+    char cwd[PATH_MAX];
+    if (path[0] != '/' && !getcwd(cwd, sizeof cwd))
         return -1;
-    buf_puts(out, resolved);
-    return 0;
+    struct buf full = BUF_INIT, clean = BUF_INIT;
+    buf_printf(&full, "%s/%s", path[0] == '/' ? "" : cwd, path);
+    for (const char *p = full.ptr; *p;) {
+        p += strspn(p, "/");
+        size_t n = strcspn(p, "/");
+        if (n == 2 && p[0] == '.' && p[1] == '.') {
+            char *up = clean.len ? strrchr(clean.ptr, '/') : NULL;
+            if (up) {
+                clean.len = (size_t)(up - clean.ptr);
+                *up = '\0';
+            }
+        } else if (n && !(n == 1 && p[0] == '.')) {
+            buf_putc(&clean, '/');
+            buf_put(&clean, p, n);
+        }
+        p += n;
+    }
+    if (!clean.len)
+        buf_putc(&clean, '/');
+    int rc = access(clean.ptr, X_OK) == 0 ? 0 : -1;
+    if (rc == 0)
+        buf_puts(out, clean.ptr);
+    buf_free(&full);
+    buf_free(&clean);
+    return rc;
 }
 
 void self_path(const char *argv0, struct buf *out)
