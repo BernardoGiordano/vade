@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/BernardoGiordano/vade/actions/workflows/ci.yml"><img src="https://github.com/BernardoGiordano/vade/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-1.0.0-blue" alt="Version 1.0.0">
+  <img src="https://img.shields.io/badge/version-1.0.1-blue" alt="Version 1.0.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS and Linux">
   <img src="https://img.shields.io/badge/C11-one%20dependency%3A%20SQLite-555" alt="C11, one dependency: SQLite">
@@ -258,7 +258,7 @@ Set `VADE_DISABLE=1`. Hooks and `vade-sh` then capture nothing and write no entr
 
 ## Status
 
-These parts of vade 1.0.0 are still missing or unconfirmed.
+These parts of vade 1.0.1 are still missing or unconfirmed.
 
 - Shell capture covers zsh and bash, not fish.
 - The Cursor and Claude Desktop setups follow those agents' docs, and no real run has confirmed them yet.
