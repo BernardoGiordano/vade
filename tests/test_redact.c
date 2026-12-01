@@ -21,6 +21,8 @@ static void test_words(void)
         {"PATH=/usr/bin", NULL},
         {"BYPASS_CACHE=1", NULL},
         {"TOKEN=", NULL},
+        {"API_TOKEN[prod]=abc", "API_TOKEN[prod]=<redacted>"},
+        {"TOKEN_FILE[prod]=/x", NULL},
         {"--token=abc", "--token=<redacted>"},
         {"--apiKey=abc", "--apiKey=<redacted>"},
         {"--token-file=/x", NULL},

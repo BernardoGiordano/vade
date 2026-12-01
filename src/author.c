@@ -842,13 +842,8 @@ static int note_duplicate(struct author *a, const struct view *v, const char *re
 }
 
 /* Overwrite the fields vade owns and keep the model's choices within the rules. */
-static int fix_fields(struct author *a, const struct sig_context *c, struct entry *e,
-                      struct buf *err)
+static void fix_fields(struct author *a, const struct sig_context *c, struct entry *e)
 {
-    if (!entry_valid_tool(c->tool)) {
-        buf_printf(err, "'%s' cannot name a directory; vade does not file entries for it", c->tool);
-        return -1;
-    }
     const char *proposed = e->id && *e->id ? e->id : c->coarse;
     const char *slash = strrchr(proposed, '/');
     char *slug = entry_slug(slash ? slash + 1 : proposed);
@@ -875,7 +870,6 @@ static int fix_fields(struct author *a, const struct sig_context *c, struct entr
     strlist_free(&tools);
     strlist_free(&aliases);
     strlist_free(&sigs);
-    return 0;
 }
 
 /* Scrub secrets from e and parse it again, so the frontmatter is what gets written. */
@@ -926,7 +920,7 @@ static int create(struct author *a, const struct view *v, const struct sig_conte
     } else {
         parsed = 1;
         drop_title(&e);
-        rc = fix_fields(a, c, &e, err);
+        fix_fields(a, c, &e);
     }
     if (rc == 0 && scrub_entry(&e, &r->scrubbed, &perr) != 0) {
         buf_printf(err, "the drafted entry does not parse once scrubbed: %s", perr.ptr);
@@ -1213,6 +1207,9 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
     int rc = 0;
     if (known) {
         result_known(known->kb, known->e->id, r);
+    } else if (!entry_valid_tool(c->tool)) {
+        buf_printf(err, "'%s' cannot name a directory; vade does not file entries for it", c->tool);
+        rc = -1;
     } else if (!a->model) {
         buf_puts(err, "no model is configured; set model in config.toml");
         rc = -1;

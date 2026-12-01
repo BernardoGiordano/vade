@@ -91,8 +91,9 @@ int author_signature(struct author *a, const struct sig_context *c, struct autho
  * Draft sigs in order until limit of them are stored, or all when limit is 0.
  * Each draft says on err what it drafts first. A bad draft is reported and
  * sinks in the queue, and the walk goes on until AUTHOR_STRIKES of them come
- * in a row. A model that cannot answer ends it at once. Returns -1 when
- * anything failed.
+ * in a row. Any other failure ends it at once: a model that cannot answer, or
+ * a tool that cannot name a directory, which the queue never offers. Returns
+ * -1 when anything failed.
  */
 int author_write(struct author *a, sqlite3 *db, const struct strlist *sigs, size_t limit,
                  struct term *out, struct term *err);

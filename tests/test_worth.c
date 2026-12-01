@@ -295,6 +295,9 @@ static void test_queue_rules(void)
     log_as(e.db, 4, AGENT, "s2", "pv big", 0);
     log_as(e.db, 5, AGENT, "s2", "socat a b", 0);
 
+    /* Entries live in a directory per tool, so this one never queues. */
+    log_as(e.db, 6, AGENT, "s3", "café --strong", 0);
+
     /* A failed draft sinks however often it ran, and a declined signature leaves. */
     CHECK_INT(logdb_draft_failed(e.db, "jq", &err), 0);
     CHECK_INT(logdb_decline(e.db, "socat", 500, &err), 0);

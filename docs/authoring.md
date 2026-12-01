@@ -51,6 +51,7 @@ One rule in `src/worth.c` decides what the write queue holds, what a session end
 | --- | --- |
 | Everyday commands | Never queued or taught, such as `git status`, `ls -la` and `cp -r`. A row in `src/sig.c` covers a command with the flags that keep it everyday, so `git log --oneline` is out and `git log --follow` stays in |
 | Local programs | Never queued or taught when run by path with no flags, as in `./build/app 3`. `./deploy.sh --prod` stays in |
+| Unfileable tools | Never queued or taught when the tool cannot name a directory, since entries live in one per tool. A program name with spaces files in lower case with hyphens, so `Google Chrome` is `google-chrome` |
 | Declined | An agent's decline, or `vade skip`, keeps a signature out of the queue while no entry lists it |
 | What you run | Your own captures that did not fail, compared by command and by flag |
 | Ranking | Commands you never ran, then flags you never ran on that command, then what you already run. Within a level, most used and then most recent. A signature whose drafts failed comes last |

@@ -339,7 +339,7 @@ static char *by_name(const char *word, const char *prev)
         secret_name(prev, strlen(prev)) && (r = with_value(word, 0, word, 0)) != NULL)
         return r;
     const char *eq = strchr(word, '=');
-    if (eq && (sig_is_assignment(word) || word[0] == '-') && secret_name(word, (size_t)(eq - word)))
+    if (eq && (sig_is_assignment(word) || word[0] == '-') && secret_name(word, strcspn(word, "[=")))
         r = with_value(word, (size_t)(eq + 1 - word), eq + 1, 0);
     return r;
 }

@@ -303,6 +303,29 @@ static void test_words(void)
     CHECK(!sig_is_assignment("a"));
     CHECK(!sig_is_assignment("=x"));
     CHECK(!sig_is_assignment("a-b=1"));
+    CHECK(sig_is_assignment("C[dyn]=aformat=mono"));
+    CHECK(sig_is_assignment("a[i+1]+=2"));
+    CHECK(!sig_is_assignment("a[b=1"));
+    CHECK(!sig_is_assignment("a[b]c=1"));
+}
+
+static void test_tool_names(void)
+{
+    static const struct {
+        const char *argv0, *tool;
+    } cases[] = {
+        {"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "google-chrome"},
+        {" Brave  Browser ", "brave-browser"},
+        {"   ", ""},
+        {"Xvfb", "Xvfb"},
+    };
+    for (size_t k = 0; k < ARRAY_LEN(cases); k++) {
+        const char *argv[] = {cases[k].argv0, "--headless"};
+        struct sig s;
+        sig_derive(argv, ARRAY_LEN(argv), &s);
+        CHECK_STR(s.tool, cases[k].tool);
+        sig_free(&s);
+    }
 }
 
 static void test_unwrap(void)
@@ -451,5 +474,6 @@ void suite_sig(void)
     RUN(test_embedded);
     RUN(test_flag);
     RUN(test_words);
+    RUN(test_tool_names);
     RUN(test_unwrap);
 }

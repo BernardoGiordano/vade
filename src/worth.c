@@ -1,5 +1,6 @@
 #include "worth.h"
 
+#include "entry.h"
 #include "sig.h"
 
 #include <stdlib.h>
@@ -90,7 +91,9 @@ struct gather {
 static int gather(const struct queue_item *it, void *ud)
 {
     struct gather *g = ud;
-    if (sig_everyday(it->coarse, it->fine) || local_program(it))
+
+    /* Entries live in a directory per tool, so a tool that cannot name one gets none. */
+    if (!entry_valid_tool(it->tool) || sig_everyday(it->coarse, it->fine) || local_program(it))
         return 0;
     enum worth_level level = level_of(g->known, it->coarse, it->fine);
     if (level == WORTH_KNOWN && !g->keep_known)

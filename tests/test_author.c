@@ -197,7 +197,6 @@ static void test_create_failures(void)
         {"curl", "curl::-s",
          "---\nid: curl/get\ntools: [curl]\naliases: []\n---\n## Goal\nG\n## Commands\nC\n",
          "the drafted entry is invalid: section '## Why these flags' is missing"},
-        {"a b", "a b", "---\nid: x/y\n---\n", "'a b' cannot name a directory"},
         {"curl", "curl::-s", "DUPLICATE git/nothing-here", "which does not exist"},
     };
     struct env e;
@@ -216,6 +215,16 @@ static void test_create_failures(void)
 
     struct author_result r;
     struct buf err = BUF_INIT;
+
+    /* A tool that cannot name a directory never reaches the model, so its draft is not bad. */
+    e.fake->calls = 0;
+    CHECK_INT(sig_run(&e, "a b", "a b", "a b", "", &r, &err), -1);
+    CHECK_STR(err.ptr, "'a b' cannot name a directory; vade does not file entries for it");
+    CHECK_INT(r.bad_draft, 0);
+    CHECK_INT(e.fake->calls, 0);
+    author_result_free(&r);
+    buf_reset(&err);
+
     e.a.model = NULL;
     CHECK_INT(sig_run(&e, "curl::-s", "curl", "curl", "", &r, &err), -1);
     CHECK_STR(err.ptr, "no model is configured; set model in config.toml");
@@ -1273,7 +1282,7 @@ static void test_write_bad_draft_kinds(void)
         {"nope", "jq", "jq", "jq", 1},
         {"---\ntools: [unclosed\n---\n", "jq", "jq", "jq", 1},
         {"---\nid: j/q\n---\n## Goal\nonly\n", "jq", "jq", "jq", 1},
-        {"---\nid: j/q\n---\n", "a b", "a b", "a b", 1},
+        {"---\nid: j/q\n---\n", "a b", "a b", "a b", 0},
         {"DUPLICATE jq/none", "jq", "jq", "jq", 1},
     };
     for (size_t k = 0; k < ARRAY_LEN(cases); k++) {

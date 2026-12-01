@@ -406,15 +406,45 @@ const char *sig_basename(const char *word)
     return slash ? slash + 1 : word;
 }
 
+int sig_assignment(const char *w, size_t n)
+{
+    size_t i = 0;
+    if (n == 0 || !(isalpha((unsigned char)w[0]) || w[0] == '_'))
+        return 0;
+    while (i < n && (isalnum((unsigned char)w[i]) || w[i] == '_'))
+        i++;
+    if (i < n && w[i] == '[') {
+        while (i < n && w[i] != ']')
+            i++;
+        i++;
+    }
+    if (i < n && w[i] == '+')
+        i++;
+    return i < n && w[i] == '=';
+}
+
 int sig_is_assignment(const char *w)
 {
-    if (!isalpha((unsigned char)*w) && *w != '_')
-        return 0;
-    while (isalnum((unsigned char)*w) || *w == '_')
-        w++;
-    if (*w == '+')
-        w++;
-    return *w == '=';
+    return sig_assignment(w, strlen(w));
+}
+
+/*
+ * The program argv0 runs. A name with spaces, as a macOS app's has, is lower
+ * case with hyphens, so Google Chrome is google-chrome, as on Linux.
+ */
+static char *tool_name(const char *argv0)
+{
+    const char *s = sig_basename(argv0);
+    if (!strchr(s, ' '))
+        return xstrdup(s);
+    struct buf b = BUF_INIT;
+    for (; *s; s++) {
+        if (*s != ' ')
+            buf_putc(&b, (char)tolower((unsigned char)*s));
+        else if (b.len && s[1] && s[1] != ' ')
+            buf_putc(&b, '-');
+    }
+    return buf_detach(&b);
 }
 
 int sig_flag(const char *w, char *out, size_t cap)
@@ -721,7 +751,7 @@ static const char *interpreter(const char *tool)
 void sig_derive(const char *const *argv, size_t argc, struct sig *out)
 {
     static const struct spec nested = {"", "", "", 1};
-    const char *tool = argc ? sig_basename(argv[0]) : "";
+    char *tool = argc ? tool_name(argv[0]) : xstrdup("");
     struct buf sub = BUF_INIT, path = BUF_INIT;
     unsigned char *skip = xcalloc(argc + 1, 1);
     buf_puts(&path, tool);
@@ -823,7 +853,7 @@ void sig_derive(const char *const *argv, size_t argc, struct sig *out)
     buf_free(&sub);
     buf_free(&path);
 
-    out->tool = xstrdup(tool);
+    out->tool = tool;
     out->coarse = buf_detach(&coarse);
     out->fine = buf_detach(&fine);
 }

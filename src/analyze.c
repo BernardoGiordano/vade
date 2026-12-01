@@ -5,7 +5,6 @@
 #include "sig.h"
 #include "util.h"
 
-#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -55,15 +54,7 @@ static int in_list(const char *const *list, size_t n, const char *w)
 /* NAME=value, with NAME unquoted in the source even when the value is quoted. */
 static int raw_assignment(const struct pass *p, const struct tok *t)
 {
-    const char *s = p->src + t->start;
-    size_t n = t->end - t->start, i = 0;
-    if (n == 0 || !(isalpha((unsigned char)s[0]) || s[0] == '_'))
-        return 0;
-    while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_'))
-        i++;
-    if (i < n && s[i] == '+')
-        i++;
-    return i < n && s[i] == '=';
+    return sig_assignment(p->src + t->start, t->end - t->start);
 }
 
 static void seg_finish(struct pass *p, struct seg *cur)

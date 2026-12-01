@@ -90,7 +90,11 @@ void sig_flags(const char *fine, struct strlist *out);
 /* Basename of a command word: "/usr/bin/git" -> "git". */
 const char *sig_basename(const char *word);
 
-/* NAME=value with a valid shell identifier as NAME. */
+/*
+ * Whether the n bytes at word open NAME=value, NAME[key]=value or either with
+ * +=, NAME being a valid shell identifier.
+ */
+int sig_assignment(const char *word, size_t n);
 int sig_is_assignment(const char *word);
 
 /* Normalized flag name, or 0 when word is not a flag. Writes at most cap bytes. */
