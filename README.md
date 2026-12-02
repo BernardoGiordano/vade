@@ -1,7 +1,7 @@
 <h1 align="center">vade <i>mecum</i></h1>
 
 <p align="center">
-  <strong>Your coding agent runs hundreds of shell commands a week.<br>vade writes down the ones you should know.</strong>
+  <strong>Your agents run hundreds of shell commands a week.<br>vade writes down the ones worth learning.</strong>
 </p>
 
 <p align="center">
@@ -25,21 +25,20 @@
   <img src="docs/assets/demo.gif" width="800" alt="vade shows where you stand, looks up how to check a branch for merge conflicts, and prints this week's digest">
 </p>
 
-vade logs every shell command your coding agents run, and the ones you type. It removes secrets before anything reaches disk. When a session ends, the agent or a drafting model writes a short Markdown entry for each command you have never run yourself. You can look an entry up from the terminal, your agents read the same entries over MCP, and each week a digest picks three for you to learn.
-
-The name comes from *vade mecum* ("go with me"), the Latin name for a handbook you carry.
-
 ## Why vade
 
-An agent that fixes your build often runs a command you have never seen, with flags you would not have guessed. The command scrolls past and the session ends. A month later you need the same thing, and you or a new session have to work it out again. vade saves what the agent found the first time and gives it back when you ask.
+I've been using AI agents a lot lately, not just for coding but for all kinds of other work, like driving complicated command line tools. The models and the harnesses have become really good at this, and I started to feel a bit behind. I kept asking myself whether I would have figured out these tasks quickly from the CLI, the old way.
 
-- For example, `vade check merge conflicts` prints the entry for that task. It shows the goal, the exact commands, the flags worth knowing and the gotchas the agent ran into. A query can be a phrase, a command line, a signature or an entry id.
-- `vade digest` picks three commands your agents ran this week that you have never run, and explains the flag that matters in each. `vade quiz` asks about them again later, at growing intervals.
-- Your agents read the same entries. Claude Code, Codex, OpenCode, Cursor and Claude Desktop query them over MCP, and pi uses a skill, so a new session can look up what an old one learned.
-- vade ranks commands by how new they are to you. It ignores everyday commands like `git status`, puts commands you have never run first, and puts new flags on familiar commands next.
-- Each entry is a plain Markdown file in a git repository, so GitHub, Obsidian or any editor can open it. `vade sync` keeps the base the same on every machine.
-- vade removes secrets before it logs a command, again before it saves an entry, and once more before `vade sync` pushes.
-- Hooks return in milliseconds and do their work in a background process, so a vade failure never blocks or slows an agent.
+So I thought about using the agents to learn how they did the tasks I gave them. I call this agentic learning. The agents do the work, use the CLI tools efficiently, and write down what they did and how in a human-readable knowledge base we share. That's the vademecum. *Vade mecum* is Latin for "go with me", the old name for a handbook you carry around.
+
+In practice, vade logs every shell command your agent runs, plus the ones you type yourself. When a session ends, the agent (or a model you pick) writes a short Markdown entry for each command you've never run yourself, with the goal, the exact commands, the flags that matter and the gotchas it hit.
+
+- `vade check merge conflicts` prints that entry in your terminal.
+- `vade digest` picks three commands from your week worth learning, and `vade quiz` asks about them again later.
+- Your agents read the same entries over MCP, so the next session doesn't have to figure it out again.
+- Entries are plain Markdown files in a git repository, so Obsidian or any editor can open them.
+
+I've been dogfooding vade with my own sessions for the last few weeks, and it does what I expected it to. There's surely a lot of room for improvement, so feedback and pull requests are welcome.
 
 ## Quick start
 
